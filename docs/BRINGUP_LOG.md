@@ -4162,5 +4162,5 @@ register headers.
        `wwu1u4i4`.
      - **Checked.** linux_check's U-Boot run checks the module's USB 3 layout, the
        drivers on each interface, ModemManager's ports, a GNSS fix read off
-       , and the call on . The full regression passes: the smoke
+       `ttyUSB1`, and the call on `wwu1u4i4`. The full regression passes: the smoke
        test (42 s), MaskROM (16 s), linux_check (398 s) and its U-Boot run (269 s).
