@@ -264,9 +264,11 @@ struct USBDevice;
 void mt7921_power(struct USBDevice *dev, bool on);
 
 /* the 5G modem in the M.2 slot (rm520n.c): on the hub's port 4 while the
- * slot's power and reset lines are released */
+ * slot's power and reset lines are released; its GNSS off while
+ * W_DISABLE2# is low */
 #define TYPE_RM520N "rm520n"
 void rm520n_power(struct USBDevice *dev, bool on);
+void rm520n_gnss_line(struct USBDevice *dev, bool high);
 
 /* ------------------------------------------- the battery, as it is */
 

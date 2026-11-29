@@ -102,9 +102,12 @@ Flipper's keys pick the Minimal profile of the build's kernel, and U-Boot
 boots it with the entry's own options, a seed for KASLR (from the TRNG) and
 all of the DRAM past TF-A's 2 MiB; Flipper OS reaches its login. A 5G modem
 is in the M.2 slot (`run --modem`; the default check has an NVMe there): a
-Quectel RM520N-GL on the hub's port 4 once Linux's tree powers the slot,
-qmi_wwan's, ModemManager registering it on its network, and with passt a
-call on it, NetworkManager's, the gateway answering through it. A reboot
+Quectel RM520N-GL on USB 3 (the hub's port 4) once Linux's tree powers the
+slot, its five interfaces as the module's (DIAG, NMEA and two AT ports on
+option, QMI on qmi_wwan), ModemManager registering it on its network, its
+GNSS started as on the device (gps-unmanaged) and a fix read off ttyUSB1,
+and with passt a call on it, NetworkManager's, the gateway answering
+through it. A reboot
 comes back to U-Boot's menu, and from there to the kernel and the login
 again; and a reboot with --reboot-argument=maskrom (the tree's reboot mode)
 leaves the RK3576 in its MaskROM, which the computer enumerates. A computer
@@ -1370,13 +1373,18 @@ def uboot_checks(check, d, out, port, net):
     cmdline = con.run("cat /proc/cmdline", 60) or [""]
     check("its command line: the boot entry's options, as U-Boot gave them",
           cmdline[0].strip() == info["options"], cmdline[0][:120])
-    # the 5G modem in the M.2 slot (run --modem): a Quectel RM520N-GL's QMI
-    # interface on the hub's port 4, on once Linux's tree has the slot's
-    # supply up and its power-off and reset lines released; qmi_wwan's;
-    # ModemManager registers it (LTE with an NR cell), NetworkManager lists it
+    # the 5G modem in the M.2 slot (run --modem): a Quectel RM520N-GL on USB
+    # 3, the hub's SuperSpeed port 4 (2-1.4), on once Linux's tree has the
+    # slot's supply up and its power-off and reset lines released; its five
+    # interfaces as the module's (DIAG, NMEA, AT, AT: option's ttyUSB0-3;
+    # QMI: qmi_wwan's), ModemManager's ports as on the device; it registers
+    # it (LTE with an NR cell), NetworkManager lists it
     modem = con.run(
         "lsusb -d 2c7c:0801 | grep -c RM520N; basename $(readlink "
-        "/sys/class/usbmisc/cdc-wdm0/device); for i in $(seq 60); do "
+        "/sys/class/usbmisc/cdc-wdm0/device); cat "
+        "/sys/bus/usb/devices/2-1.4/speed; for i in 0 1 2 3 4; do basename "
+        "$(readlink /sys/bus/usb/devices/2-1.4:1.$i/driver); done | xargs; "
+        "for i in $(seq 60); do "
         "mmcli -m 0 2>/dev/null | grep -q 'state: .*registered' && break; "
         "sleep 1; done; mmcli -L >/dev/null 2>&1 || { systemctl show "
         "ModemManager -p ActiveState -p SubState -p Result -p NRestarts | "
@@ -1385,13 +1393,36 @@ def uboot_checks(check, d, out, port, net):
         "m = json.load(sys.stdin)['modem']; g = m['generic']; "
         "print(g['state'], m['3gpp']['registration-state'], "
         "m['3gpp']['operator-name'], ','.join(g['access-technologies']), "
-        "g['signal-quality']['value'])\"; nmcli -t -f DEVICE,TYPE device "
-        "| grep -c '^cdc-wdm0:gsm$'", 150) or []
+        "g['signal-quality']['value']); print(' '.join(g['ports']))\"; "
+        "nmcli -t -f DEVICE,TYPE device | grep -c '^cdc-wdm0:gsm$'",
+        150) or []
     check("the 5G modem in the M.2 slot (run --modem): a Quectel RM520N-GL "
-          "on the hub's port 4, qmi_wwan's, that ModemManager registers "
-          "(FlipperOneEmu, LTE with 5G NR, 78 %) and NetworkManager lists",
-          modem == ["1", "1-1.4:1.0", "registered home FlipperOneEmu lte,5gnr "
-                    "78", "1"], str(modem))
+          "on USB 3 (2-1.4), its interfaces as the module's (ttyUSB0-3, "
+          "QMI), ModemManager's ports as on the device, registered "
+          "(FlipperOneEmu, LTE with 5G NR, 78 %), NetworkManager's",
+          modem == ["1", "2-1.4:1.4", "5000",
+                    "option option option option qmi_wwan",
+                    "registered home FlipperOneEmu lte,5gnr 78",
+                    "cdc-wdm0 (qmi) ttyUSB0 (ignored) ttyUSB1 (gps) ttyUSB2 "
+                    "(at) ttyUSB3 (at) wwu1u4i4 (net)", "1"], str(modem))
+    # ... its GNSS receiver, as the module's is used (ModemManager's
+    # gps-unmanaged: AT's +QGPS=1; the NMEA read off ttyUSB1, raw): no fix
+    # for its first 8 s, then $GPGGA and $GPRMC with one, where the launcher
+    # puts it (Greenwich unless told); stopped again
+    gnss = con.run(
+        "sudo mmcli -m any --location-enable-gps-unmanaged >/dev/null 2>&1; "
+        "echo $?; sudo stty -F /dev/ttyUSB1 raw -echo; sudo timeout 12 cat "
+        "/dev/ttyUSB1 | tr -d '\\r' | grep -E '^\\$GP(GGA|RMC),[0-9]' | "
+        "tail -2; sudo mmcli -m any --location-disable-gps-unmanaged "
+        ">/dev/null 2>&1; echo $?", 90) or []
+    fix = sorted(gnss[1:-1])
+    check("... its GNSS receiver, started as on the device (ModemManager's "
+          "gps-unmanaged), its NMEA on ttyUSB1: a fix (Greenwich: "
+          "51 28.6764 N, 0 00.0876 W), then stopped",
+          gnss[:1] == ["0"] and gnss[-1:] == ["0"] and len(fix) == 2 and
+          ",5128.676400,N,00000.087600,W,1,08," in fix[0] and
+          fix[1].startswith("$GPRMC,") and ",A,5128.676400,N," in fix[1],
+          str(gnss))
     if net:
         # ... its data (the launcher's -nic passt,model=rm520n): a call
         # (WDS's Start Network) on a gsm connection of NetworkManager's, raw
@@ -1418,7 +1449,8 @@ def uboot_checks(check, d, out, port, net):
         check("... its data (a call, raw IP through passt): NetworkManager "
               "connects it, an address on its interface, the gateway "
               "answering through it; hung up, registered again",
-              data == ["0", "wwu1u4", "1", "1", "connected", "registered"],
+              data == ["0", "wwu1u4i4", "1", "1", "connected",
+                       "registered"],
               str(data))
     qmark, lmark = len(text_of(qlog)), len(text_of(linux))
     con.send("systemctl reboot")

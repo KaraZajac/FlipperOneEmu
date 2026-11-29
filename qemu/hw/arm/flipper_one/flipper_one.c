@@ -714,6 +714,15 @@ static void flipper_one_rk_gpio(void *opaque, int bank, int pin, bool level)
         }
         return;
     }
+    if (bank == 4 && pin == 0) {                /* GPIO4_A0: the M.2 slot's
+                                                   W_DISABLE2# (rfkill's
+                                                   "M.2 WWAN (WDISABLE2)"):
+                                                   the modem's GNSS */
+        if (s->rm520n) {
+            rm520n_gnss_line(s->rm520n, level);
+        }
+        return;
+    }
     if ((bank == 0 && pin == 9) || (bank == 2 && pin == 11) ||
         (bank == 3 && pin == 16)) {
         /* GPIO0_B1, GPIO2_B3, GPIO3_C0: the M.2 slot's 3.3 V (vcc3v3_m2),
@@ -1766,12 +1775,13 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
         qemu_configure_nic_device(bt, false, "mt7921");
         qdev_realize_and_unref(bt, usb1, &error_fatal);
         s->mt7921 = USB_DEVICE(bt);
-        /* a 5G modem in the M.2 slot (Key B), its USB on the hub's port 4,
-         * its data a -nic of model rm520n, if any */
+        /* a 5G modem in the M.2 slot (Key B), its USB on the hub's port 4
+         * (USB 3: the SuperSpeed hub's), its data a -nic of model rm520n,
+         * if any */
         if (s->modem) {
             DeviceState *m = qdev_new(TYPE_RM520N);
 
-            qdev_prop_set_string(m, "port", "1.4");
+            qdev_prop_set_string(m, "port", "2.4");
             qemu_configure_nic_device(m, false, "rm520n");
             qdev_realize_and_unref(m, usb1, &error_fatal);
             s->rm520n = USB_DEVICE(m);

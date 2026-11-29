@@ -81,9 +81,12 @@ lends it to its Wi-Fi Scanner app, it hears the networks' clients at their work 
 phone, a laptop that joins and leaves, a speaker, a tablet, a TV), each at its own
 signal and rate and naming itself in its probes; the channel's survey is busy with
 them. With `--modem` a 5G modem is
-in its M.2 slot, a Quectel RM520N-GL's QMI interface on the board's hub: ModemManager
-registers it on a network of its own (LTE with an NR cell), NetworkManager's calls on it
-reach this PC's network (IPv4, through passt), and FlipCTL's 5G Modem page shows it. It also boots as the device does, through U-Boot from the card (its boot menu
+in its M.2 slot, the 5G module's Quectel RM520N-GL, on the board's hub at USB 3 with
+the module's five interfaces (DIAG, NMEA, two AT ports, QMI): ModemManager registers it
+on a network of its own (LTE with an NR cell), NetworkManager's calls on it reach this
+PC's network (IPv4, through passt), its AT ports answer Quectel's commands, its GNSS
+receiver gives a fix where `--gnss` puts it (NMEA on `ttyUSB1`, started as on the device:
+ModemManager's gps-unmanaged), and FlipCTL's 5G Modem page shows it. It also boots as the device does, through U-Boot from the card (its boot menu
 on the Flipper's screen; with KASLR, and so KPTI, about two minutes here), and Flipper
 OS installs onto it as the docs do it: in its MaskROM, rockusb's download-boot of the
 installer's loader (`scripts/fo_rockusb.py`, over USB/IP); the installer provisions the
@@ -167,9 +170,10 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
 ./flipperoneemu run --linux --mic FILE.wav ...  # ... and what its internal microphone
                                      # hears: a WAV file (16-bit PCM), looped
 ./flipperoneemu run --linux --modem ...  # ... and a 5G modem in the M.2 slot (a Quectel
-                                     # RM520N-GL, QMI, on the hub's port 4), which
-                                     # ModemManager registers on its network; its
-                                     # calls through passt
+                                     # RM520N-GL on the hub's port 4: ttyUSB0-3, QMI),
+                                     # which ModemManager registers on its network; its
+                                     # calls through passt; --gnss LAT,LON[,ALT]: where
+                                     # its GNSS receiver is (Greenwich unless told)
 ./flipperoneemu run --linux --speaker FILE.sbc ...  # ... what the Bluetooth speaker
                                      # near it plays (A2DP), raw SBC: ffmpeg -f sbc -i
                                      # FILE.sbc out.wav

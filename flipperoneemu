@@ -203,11 +203,16 @@ def cmd_run(args):
         cmd += ["-nic", "passt,model=mt7921",
                 "-global", f"mt7921.ap-psk={args.wifi_psk}"]
     if getattr(args, "modem", False):
-        # a 5G modem in the M.2 slot (a Quectel RM520N-GL's QMI interface, on
-        # the board's hub): ModemManager's; its data through passt, if there
+        # a 5G modem in the M.2 slot (a Quectel RM520N-GL, on the board's
+        # hub): ModemManager's; its data through passt, if there; its GNSS
+        # receiver's fix where told
         cmd += ["-machine", "modem=on"]
         if shutil.which("passt"):
             cmd += ["-nic", "passt,model=rm520n"]
+        if args.gnss:
+            cmd += ["-global", f"rm520n.gnss={args.gnss}"]
+    elif getattr(args, "gnss", None):
+        die("--gnss: the modem's (--modem)")
     if getattr(args, "lan", False):
         # a cable in the second port, to a socket: a LAN that another VM, or
         # scripts/lan_host.py, joins at the other end (no one there: no link)
@@ -925,6 +930,10 @@ def main():
                                 "which ModemManager and FlipCTL take; its "
                                 "calls on this PC's network (through passt, "
                                 "if installed)")
+            p.add_argument("--gnss", metavar="LAT,LON[,ALT]",
+                           help="... where the modem's GNSS receiver finds "
+                                "itself (degrees, metres; the Royal "
+                                "Observatory at Greenwich unless told)")
             p.add_argument("--wifi-psk", metavar="PASSPHRASE",
                            default="flipperone",
                            help="the WPA2 and WPA3 networks' passphrase (8-63 "

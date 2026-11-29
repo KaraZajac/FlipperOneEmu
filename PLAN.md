@@ -274,8 +274,9 @@ screen and its CLI.
       passt (the modem's addresses passt's, by DHCP), IPv4 (an IPv6 call refused), its
       rates and counters; a call dropped when the modem goes off line (2026-11-27,
       log 122); one card in the slot: `--nvme` or `--modem` (log 122); a reset takes
-      the card's power, and Linux's tree gives it back (2026-11-28, log 123). Not modelled:
-      its SMS, voice and GNSS, and its serial ports (AT, NMEA)
+      the card's power, and Linux's tree gives it back (2026-11-28, log 123); its
+      serial ports (AT, NMEA) and GNSS: M6, below (log 134). Not modelled: its SMS
+      and voice
 
 ## M6: apps against the modules ☐
 Goal: a Flipper One app (FlipCTL's: a script, `.fap.py`, or a `.fap.AppImage`) made and
@@ -305,9 +306,12 @@ same modules. The modules, as the Kickstarter (2026-11) and Flipper's posts give
       capture engine's I/Q events), and an RF scene to hear (tones, Wi-Fi's bursts, an
       analog FPV transmitter at 5.8 GHz): libbirriasdr, SoapyBirria and the FPV
       Receiver app unchanged
-- ☐ 5G as the RM520N-GL is: SuperSpeed on the hub's port 4 (`2-1.4`), its five
-      interfaces (DIAG, NMEA, two AT, QMI on 4: `wwu1u4i4`); Quectel's AT commands;
-      GNSS (NMEA, a position to report); SMS
+- ◐ 5G as the RM520N-GL is: SuperSpeed on the hub's port 4 (`2-1.4`), its five
+      interfaces (DIAG, NMEA, two AT, QMI on 4: `wwu1u4i4`); Quectel's AT commands,
+      as ModemManager and an app use them; GNSS: started by ModemManager's
+      gps-unmanaged, its NMEA on `ttyUSB1`, a fix where `--gnss` puts it
+      (2026-11-28, log 134). Not yet: SMS (QMI's WMS, AT's +CMGS ...), W_DISABLE1#'s
+      airplane mode
 - ☐ LoRa: the SX1262 and the NEO-6M as the module has them, once that is published or
       seen on the hardware, and a mesh around it (Meshtastic's, MeshCore's)
 - ☐ The SDR module, once its chip is published

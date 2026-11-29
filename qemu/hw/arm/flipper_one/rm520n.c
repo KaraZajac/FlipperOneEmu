@@ -1,11 +1,13 @@
 /*
  * A 5G modem in the Flipper One's M.2 slot: a Quectel RM520N-GL as Linux
- * sees one, its QMI interface on USB (the board's hub, port 4)
+ * sees one, on USB 3 (the board's hub, SuperSpeed port 4: 2-1.4)
  *
- * Its one interface is vendor-specific (ff/ff/ff), as the RM520N's QMI one
- * is, which Linux's qmi_wwan takes (2c7c:0801): an interrupt endpoint for
- * CDC-WDM's notifications, and bulk endpoints for its data. Its serial
- * ports (diagnostics, NMEA, AT) are not modelled.
+ * Its interfaces are the RM520N's (its configuration DIAG_SER_RMNET, all
+ * vendor-specific): 0, DIAG; 1, the GNSS receiver's NMEA; 2 and 3, AT
+ * commands, which Linux's option driver makes ttyUSB0-3; 4, QMI (ff/ff/ff),
+ * which qmi_wwan takes (2c7c:0801): an interrupt endpoint for CDC-WDM's
+ * notifications, and bulk endpoints for its data. Its serial ports are
+ * below.
  *
  * QMI, as CDC-WDM carries it: a message comes as SEND_ENCAPSULATED_COMMAND
  * (a QMUX frame: its service and client, then the message: a transaction,
@@ -31,6 +33,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qapi/error.h"
@@ -43,8 +46,23 @@
 
 OBJECT_DECLARE_SIMPLE_TYPE(RM520NState, RM520N)
 
-#define QMI_IFACE       0
+/* its interfaces, as the RM520N's (DIAG_SER_RMNET): 0 DIAG, 1 NMEA, 2 and 3
+ * AT, 4 QMI; and their endpoints */
+#define QMI_IFACE       4
+#define EP_DIAG         1               /* bulk, both ways */
+#define EP_NMEA_INT     3               /* (in) */
+#define EP_NMEA         2               /* bulk, both ways */
+#define EP_AT1_INT      5
+#define EP_AT1_IN       4
+#define EP_AT1_OUT      3
+#define EP_AT2_INT      7
+#define EP_AT2_IN       6
+#define EP_AT2_OUT      4
+#define EP_QMI_INT      8
+#define EP_QMI_IN       14
+#define EP_QMI_OUT      15
 #define INTR_MPS        8
+#define TTY_INTR_MPS    10
 #define RESP_MAX        64              /* answers waiting, at most */
 
 /* its services */
@@ -118,63 +136,106 @@ struct RM520NState {
     uint32_t dhcp_xid;
     uint8_t peer[6];                    /* passt's MAC */
     uint32_t ip, gw, mask, dns[2];      /* (network order) */
+
+    /* its serial ports: NMEA, AT, AT (TTY_*) */
+    GByteArray *tty[3];                 /* bytes for the host */
+    char at_line[2][512];               /* each AT port's line, typed */
+    int at_len[2];
+    bool at_echo[2];                    /* E1 */
+    uint8_t cmee;                       /* +CMEE */
+    /* its GNSS receiver */
+    char *gnss_prop;                    /* "gnss": "LAT,LON[,ALT]" */
+    double lat, lon, alt;
+    bool gnss;                          /* started (+QGPS=1) */
+    bool gnss_blocked;                  /* W_DISABLE2# low */
+    int64_t gnss_since;                 /* (its start, ns) */
+    QEMUTimer *nmea;
 };
 
 /* ------------------------------------------------------------ USB side */
 
-enum { STR_MANUFACTURER = 1, STR_PRODUCT, STR_SERIAL };
+enum { STR_MANUFACTURER = 1, STR_PRODUCT, STR_SERIAL, STR_CONFIG };
 
 static const USBDescStrings rm520n_strings = {
     [STR_MANUFACTURER]  = "Quectel",
     [STR_PRODUCT]       = "RM520N-GL",
     [STR_SERIAL]        = "f1e00001",
+    [STR_CONFIG]        = "DIAG_SER_RMNET",
 };
 
-#define QMI_IFACE_DESC(bulk, ival) {                                    \
-        .bInterfaceNumber = QMI_IFACE, .bNumEndpoints = 3,              \
-        .bInterfaceClass = 0xff, .bInterfaceSubClass = 0xff,            \
-        .bInterfaceProtocol = 0xff,                                     \
-        .eps = (USBDescEndpoint[]) {                                    \
-            { .bEndpointAddress = USB_DIR_IN | 1,                       \
-              .bmAttributes = USB_ENDPOINT_XFER_INT,                    \
-              .wMaxPacketSize = INTR_MPS, .bInterval = (ival) },        \
-            { .bEndpointAddress = USB_DIR_IN | 2,                       \
-              .bmAttributes = USB_ENDPOINT_XFER_BULK,                   \
-              .wMaxPacketSize = (bulk) },                               \
-            { .bEndpointAddress = USB_DIR_OUT | 2,                      \
-              .bmAttributes = USB_ENDPOINT_XFER_BULK,                   \
-              .wMaxPacketSize = (bulk) } } }
+/* an endpoint: interrupt (@mps), or bulk (its packet @bulk, its burst at
+ * SuperSpeed @burst) */
+#define EP_INT(n, mps, ival) {                                          \
+        .bEndpointAddress = USB_DIR_IN | (n),                           \
+        .bmAttributes = USB_ENDPOINT_XFER_INT, .wMaxPacketSize = (mps), \
+        .bInterval = (ival), .wBytesPerInterval = (mps) }
+#define EP_BULK(dir, n, bulk, burst) {                                  \
+        .bEndpointAddress = (dir) | (n),                                \
+        .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = (bulk), \
+        .bMaxBurst = (burst) }
+#define IFACE(n, sub, proto, neps, epsv) {                              \
+        .bInterfaceNumber = (n), .bNumEndpoints = (neps),               \
+        .bInterfaceClass = 0xff, .bInterfaceSubClass = (sub),           \
+        .bInterfaceProtocol = (proto), .eps = (epsv) }
 
-static const USBDescIface qmi_iface_fs = QMI_IFACE_DESC(64, 32);
-static const USBDescIface qmi_iface_hs = QMI_IFACE_DESC(512, 9);
+/* the interfaces, as the RM520N's (its lsusb -v): DIAG (ff/ff/30), NMEA
+ * (ff/00/40), AT, AT (ff/00/00), QMI (ff/ff/ff); at SuperSpeed QMI's bulk
+ * endpoints burst 6 in, 2 out */
+#define IFACES(bulk, ss) {                                              \
+    IFACE(0, 0xff, 0x30, 2, ((USBDescEndpoint[]) {                      \
+        EP_BULK(USB_DIR_OUT, EP_DIAG, bulk, 0),                         \
+        EP_BULK(USB_DIR_IN, EP_DIAG, bulk, 0) })),                      \
+    IFACE(1, 0x00, 0x40, 3, ((USBDescEndpoint[]) {                      \
+        EP_INT(EP_NMEA_INT, TTY_INTR_MPS, 9),                           \
+        EP_BULK(USB_DIR_IN, EP_NMEA, bulk, 0),                          \
+        EP_BULK(USB_DIR_OUT, EP_NMEA, bulk, 0) })),                     \
+    IFACE(2, 0x00, 0x00, 3, ((USBDescEndpoint[]) {                      \
+        EP_INT(EP_AT1_INT, TTY_INTR_MPS, 9),                            \
+        EP_BULK(USB_DIR_IN, EP_AT1_IN, bulk, 0),                        \
+        EP_BULK(USB_DIR_OUT, EP_AT1_OUT, bulk, 0) })),                  \
+    IFACE(3, 0x00, 0x00, 3, ((USBDescEndpoint[]) {                      \
+        EP_INT(EP_AT2_INT, TTY_INTR_MPS, 9),                            \
+        EP_BULK(USB_DIR_IN, EP_AT2_IN, bulk, 0),                        \
+        EP_BULK(USB_DIR_OUT, EP_AT2_OUT, bulk, 0) })),                  \
+    IFACE(QMI_IFACE, 0xff, 0xff, 3, ((USBDescEndpoint[]) {              \
+        EP_INT(EP_QMI_INT, INTR_MPS, 9),                                \
+        EP_BULK(USB_DIR_IN, EP_QMI_IN, bulk, (ss) ? 6 : 0),             \
+        EP_BULK(USB_DIR_OUT, EP_QMI_OUT, bulk, (ss) ? 2 : 0) })) }
 
-static const USBDescDevice rm520n_dev_fs = {
-    .bcdUSB = 0x0200, .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
+static const USBDescIface rm520n_ifaces_hs[5] = IFACES(512, 0);
+static const USBDescIface rm520n_ifaces_ss[5] = IFACES(1024, 1);
+
+/* (bus powered, remote wakeup; 896 mA at SuperSpeed, 500 mA at high) */
+static const USBDescDevice rm520n_dev_hs = {
+    .bcdUSB = 0x0210, .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
     .confs = (USBDescConfig[]) { {
-        .bNumInterfaces = 1, .bConfigurationValue = 1,
+        .bNumInterfaces = 5, .bConfigurationValue = 1,
+        .iConfiguration = STR_CONFIG,
         .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_WAKEUP,
         .bMaxPower = 250,
-        .nif = 1, .ifs = &qmi_iface_fs,
+        .nif = 5, .ifs = rm520n_ifaces_hs,
     } },
 };
-static const USBDescDevice rm520n_dev_hs = {
-    .bcdUSB = 0x0200, .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
+/* (USB 3: on the board, the hub's SuperSpeed port 4) */
+static const USBDescDevice rm520n_dev_ss = {
+    .bcdUSB = 0x0320, .bMaxPacketSize0 = 9, .bNumConfigurations = 1,
     .confs = (USBDescConfig[]) { {
-        .bNumInterfaces = 1, .bConfigurationValue = 1,
+        .bNumInterfaces = 5, .bConfigurationValue = 1,
+        .iConfiguration = STR_CONFIG,
         .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_WAKEUP,
-        .bMaxPower = 250,
-        .nif = 1, .ifs = &qmi_iface_hs,
+        .bMaxPower = 112,
+        .nif = 5, .ifs = rm520n_ifaces_ss,
     } },
 };
 
 static const USBDesc rm520n_desc = {
     .id = {
-        .idVendor = 0x2c7c, .idProduct = 0x0801, .bcdDevice = 0x0414,
+        .idVendor = 0x2c7c, .idProduct = 0x0801, .bcdDevice = 0x0504,
         .iManufacturer = STR_MANUFACTURER, .iProduct = STR_PRODUCT,
         .iSerialNumber = STR_SERIAL,
     },
-    .full = &rm520n_dev_fs,
     .high = &rm520n_dev_hs,
+    .super = &rm520n_dev_ss,
     .str = rm520n_strings,
 };
 
@@ -1137,6 +1198,452 @@ static void qmi_rx(RM520NState *s, const uint8_t *b, int n)
     }
 }
 
+/* --------------------------------------------------- its serial ports */
+
+/*
+ * Its serial ports, as Linux's option driver has them: ttyUSB0, DIAG (what
+ * comes there is dropped: nothing answers QCDM); ttyUSB1, the GNSS
+ * receiver's NMEA; ttyUSB2 and 3, AT commands. Bytes for the host wait on
+ * each port's bulk IN endpoint (16 KiB at most: a port nobody reads loses
+ * the oldest).
+ *
+ * The AT ports take Quectel's commands as ModemManager and an app use them,
+ * their answers the QMI side's: who it is (ATI, +CGMI, +CGMM, +CGMR,
+ * +QGMR, +CGSN, +CIMI, +QCCID), the SIM (+CPIN, +QSIMSTAT, +QSIMDET), the
+ * network (+CSQ, +CREG/+CGREG/+CEREG/+C5GREG, +COPS, +QNWINFO, +QSPN,
+ * +QENG="servingcell", +QRSRP, +QRSRQ, +QSINR), the radio (+CFUN, as DMS's
+ * operating mode), the PDP context (+CGDCONT, +CGACT, +CGPADDR), the
+ * clock (+CCLK, +CTZU), the module's temperatures (+QTEMP), and GNSS
+ * (+QGPS, +QGPSEND, +QGPSLOC, +QGPSCFG, +QGPSXTRA); echo as typed until
+ * ATE0, ERROR or +CME ERROR (+CMEE) for the rest, each logged (no SMS over
+ * AT: +CPMS, +CMGS ...).
+ *
+ * GNSS, started (+QGPS=1, as ModemManager's gps-unmanaged does), sends
+ * $GPGGA, $GPRMC, $GPVTG and $GPGSA once a second, as the RM520N does
+ * (GPS only, no GSV); no fix for its first 8 s, then one at "gnss" (LAT,LON
+ * and ALT: the Royal Observatory at Greenwich unless told), eight
+ * satellites. W_DISABLE2# low stops it, as on the module.
+ */
+enum { TTY_NMEA, TTY_AT1, TTY_AT2 };
+#define TTY_MAX         16384
+#define GNSS_TTFF_NS    (8 * NANOSECONDS_PER_SECOND)
+
+static int tty_ep(int port)
+{
+    return port == TTY_NMEA ? EP_NMEA : port == TTY_AT1 ? EP_AT1_IN :
+           EP_AT2_IN;
+}
+
+static void tty_out(RM520NState *s, int port, const char *str)
+{
+    GByteArray *t = s->tty[port];
+
+    g_byte_array_append(t, (const uint8_t *)str, strlen(str));
+    if (t->len > TTY_MAX) {
+        g_byte_array_remove_range(t, 0, t->len - TTY_MAX);
+    }
+    usb_wakeup(usb_ep_get(USB_DEVICE(s), USB_TOKEN_IN, tty_ep(port)), 0);
+}
+
+static void G_GNUC_PRINTF(3, 4) at_info(RM520NState *s, int port,
+                                       const char *fmt, ...)
+{
+    va_list ap;
+    g_autofree char *line = NULL;
+    g_autofree char *framed = NULL;
+
+    va_start(ap, fmt);
+    line = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    framed = g_strdup_printf("\r\n%s\r\n", line);
+    tty_out(s, port, framed);
+}
+
+/* a time of the host's clock (UTC): hhmmss and ddmmyy */
+static void gnss_time(char *hms, char *dmy, size_t n)
+{
+    g_autoptr(GDateTime) t = g_date_time_new_now_utc();
+
+    snprintf(hms, n, "%02d%02d%02d", g_date_time_get_hour(t),
+             g_date_time_get_minute(t), g_date_time_get_second(t));
+    snprintf(dmy, n, "%02d%02d%02d", g_date_time_get_day_of_month(t),
+             g_date_time_get_month(t), g_date_time_get_year(t) % 100);
+}
+
+static bool gnss_fixed(RM520NState *s)
+{
+    return s->gnss && !s->gnss_blocked &&
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->gnss_since >=
+           GNSS_TTFF_NS;
+}
+
+/* NMEA's ddmm.mmmmmm (or dddmm.mmmmmm) of @deg, and its hemisphere */
+static void nmea_angle(char *out, size_t n, double deg, bool lon)
+{
+    double a = fabs(deg);
+    int d = (int)a;
+
+    snprintf(out, n, lon ? "%03d%09.6f,%c" : "%02d%09.6f,%c", d,
+             (a - d) * 60, lon ? (deg < 0 ? 'W' : 'E') : (deg < 0 ? 'S' : 'N'));
+}
+
+/* a sentence, its checksum the XOR of what is between $ and * */
+static void nmea(RM520NState *s, const char *body)
+{
+    uint8_t x = 0;
+    g_autofree char *line = NULL;
+
+    for (const char *c = body; *c; c++) {
+        x ^= (uint8_t)*c;
+    }
+    line = g_strdup_printf("$%s*%02X\r\n", body, x);
+    tty_out(s, TTY_NMEA, line);
+}
+
+static void nmea_tick(void *opaque)
+{
+    RM520NState *s = opaque;
+    char hms[16], dmy[16], lat[32], lon[32];
+    g_autofree char *gga = NULL;
+    g_autofree char *rmc = NULL;
+
+    if (!s->gnss || s->gnss_blocked) {
+        return;
+    }
+    timer_mod(s->nmea, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              NANOSECONDS_PER_SECOND);
+    if (!gnss_fixed(s)) {                       /* (as the module's, empty) */
+        nmea(s, "GPGGA,,,,,,0,,,,,,,,");
+        nmea(s, "GPRMC,,V,,,,,,,,,,N");
+        nmea(s, "GPVTG,,T,,M,,N,,K,N");
+        nmea(s, "GPGSA,A,1,,,,,,,,,,,,,,,");
+        return;
+    }
+    gnss_time(hms, dmy, sizeof(hms));
+    nmea_angle(lat, sizeof(lat), s->lat, false);
+    nmea_angle(lon, sizeof(lon), s->lon, true);
+    gga = g_strdup_printf("GPGGA,%s.00,%s,%s,1,08,0.9,%.1f,M,47.0,M,,", hms,
+                          lat, lon, s->alt);
+    nmea(s, gga);
+    rmc = g_strdup_printf("GPRMC,%s.00,A,%s,%s,0.0,0.0,%s,,,A", hms, lat, lon,
+                          dmy);
+    nmea(s, rmc);
+    nmea(s, "GPVTG,0.0,T,,M,0.0,N,0.0,K,A");
+    nmea(s, "GPGSA,A,3,02,05,07,09,13,15,18,21,,,,,1.6,0.9,1.3");
+}
+
+static void gnss_start(RM520NState *s)
+{
+    s->gnss = true;
+    s->gnss_since = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    timer_mod(s->nmea, s->gnss_since + NANOSECONDS_PER_SECOND);
+}
+
+/* W_DISABLE2#: low, GNSS off (the cellular radio keeps on) */
+void rm520n_gnss_line(USBDevice *dev, bool high)
+{
+    RM520NState *s = RM520N(dev);
+
+    if (s->gnss_blocked == !high) {
+        return;
+    }
+    s->gnss_blocked = !high;
+    if (s->gnss_blocked) {
+        timer_del(s->nmea);
+    } else if (s->gnss) {
+        gnss_start(s);                          /* (a cold start again) */
+    }
+}
+
+/* one command (after AT): false for an error, @cme its +CME code */
+static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
+{
+    bool online = s->opmode == 0;
+    int k = port - TTY_AT1;
+    char hms[16], dmy[16];
+    const char *arg;
+
+    *cme = -1;
+#define IS(name)    (!g_ascii_strcasecmp(cmd, name))
+#define PREFIX(name) (!g_ascii_strncasecmp(cmd, name, strlen(name)))
+    if (!*cmd || IS("Q0") || IS("V1") || IS("&C1") || IS("&D2") ||
+        IS("Z") || IS("&F") || IS("X4") || IS("S0=0") || IS("&W")) {
+        return true;
+    }
+    if (IS("E0") || IS("E1")) {
+        s->at_echo[k] = cmd[1] == '1';
+        return true;
+    }
+    if (IS("I")) {
+        at_info(s, port, "Quectel\r\nRM520N-GL\r\nRevision: "
+                "RM520NGLAAR03A07M4G");
+        return true;
+    }
+    if (IS("+GMI") || IS("+CGMI")) {
+        at_info(s, port, "Quectel");
+    } else if (IS("+GMM") || IS("+CGMM")) {
+        at_info(s, port, "RM520N-GL");
+    } else if (IS("+GMR") || IS("+CGMR")) {
+        at_info(s, port, "RM520NGLAAR03A07M4G");
+    } else if (IS("+QGMR") || IS("+QGMR?")) {
+        at_info(s, port, "RM520NGLAAR03A07M4G_01.200.01.200");
+    } else if (IS("+GSN") || IS("+CGSN") || IS("+CGSN=1")) {
+        at_info(s, port, "866758040612340");
+    } else if (IS("+CIMI")) {
+        at_info(s, port, SIM_IMSI);
+    } else if (IS("+QCCID") || IS("+ICCID") || IS("+CCID")) {
+        at_info(s, port, "+QCCID: %s", SIM_ICCID);
+    } else if (IS("+GCAP")) {
+        at_info(s, port, "+GCAP: +CGSM");
+    } else if (IS("+CPIN?")) {
+        at_info(s, port, "+CPIN: READY");
+    } else if (IS("+QSIMSTAT?")) {
+        at_info(s, port, "+QSIMSTAT: 1,1");
+    } else if (IS("+QSIMDET?")) {
+        at_info(s, port, "+QSIMDET: 1,0");
+    } else if (PREFIX("+QSIMSTAT=") || PREFIX("+QSIMDET=") ||
+               PREFIX("+CREG=") || PREFIX("+CGREG=") || PREFIX("+CEREG=") ||
+               PREFIX("+C5GREG=") || PREFIX("+CSCS=") || PREFIX("+CMGF=") ||
+               PREFIX("+CNMI=") || PREFIX("+QURCCFG=") || PREFIX("+QCFG=") ||
+               PREFIX("+QNWPREFCFG=") || PREFIX("+CGEREP=") ||
+               PREFIX("+CTZR=") || PREFIX("+CGDCONT=") ||
+               PREFIX("+QINDCFG=")) {
+        return true;                            /* (taken, not kept) */
+    } else if (PREFIX("+CMEE=")) {
+        s->cmee = atoi(cmd + 6);
+    } else if (IS("+CMEE?")) {
+        at_info(s, port, "+CMEE: %d", s->cmee);
+    } else if (IS("+CSCS?")) {
+        at_info(s, port, "+CSCS: \"IRA\"");
+    } else if (IS("+CFUN?")) {
+        at_info(s, port, "+CFUN: %d", online ? 1 : 4);
+    } else if (PREFIX("+CFUN=")) {
+        arg = cmd + 6;
+        if (*arg != '0' && *arg != '1' && *arg != '4') {
+            return false;
+        }
+        s->opmode = *arg == '1' ? 0 : 1;        /* (DMS's: online, low power) */
+        if (s->opmode != 0) {                   /* (no service: no call) */
+            wds_drop(s, 3);
+        }
+    } else if (IS("+CSQ")) {
+        at_info(s, port, "+CSQ: %d,99", online ? (SIG_RSSI + 113) / 2 : 99);
+    } else if (IS("+CREG?") || IS("+CGREG?") || IS("+CEREG?") ||
+               IS("+C5GREG?")) {
+        g_autofree char *name = g_strndup(cmd, strlen(cmd) - 1);
+
+        at_info(s, port, "%s: 0,%d", name, online ? 1 : 0);
+    } else if (IS("+COPS?")) {
+        if (online) {
+            at_info(s, port, "+COPS: 0,0,\"%s\",13", NET_NAME);
+        } else {
+            at_info(s, port, "+COPS: 0");
+        }
+    } else if (IS("+COPS=?")) {
+        at_info(s, port, "+COPS: (2,\"%s\",\"%s\",\"%03d%02d\",13),,"
+                "(0,1,2,3,4),(0,1,2)", NET_NAME, NET_NAME, NET_MCC, NET_MNC);
+    } else if (PREFIX("+COPS=")) {
+        return true;
+    } else if (IS("+QNWINFO")) {
+        if (online) {
+            at_info(s, port, "+QNWINFO: \"FDD LTE\",\"%03d%02d\",\"LTE BAND "
+                    "3\",%d", NET_MCC, NET_MNC, NET_EARFCN);
+        } else {
+            at_info(s, port, "+QNWINFO: No Service");
+        }
+    } else if (IS("+QSPN")) {
+        at_info(s, port, "+QSPN: \"%s\",\"%s\",\"\",0,\"%03d%02d\"", NET_NAME,
+                NET_NAME, NET_MCC, NET_MNC);
+    } else if (IS("+QENG=\"SERVINGCELL\"")) {
+        if (!online) {
+            at_info(s, port, "+QENG: \"servingcell\",\"SEARCH\"");
+            return true;
+        }
+        at_info(s, port, "+QENG: \"servingcell\",\"%s\"\r\n"
+                "+QENG: \"LTE\",\"FDD\",%03d,%02d,%X,%d,%d,3,5,5,%X,%d,%d,%d,"
+                "%d,12,-,40\r\n+QENG: \"NR5G-NSA\",%03d,%02d,501,%d,%d,%d,%d,"
+                "78,12,1", s->connected ? "CONNECT" : "NOCONN", NET_MCC,
+                NET_MNC, NET_ECI, NET_PCI, NET_EARFCN, NET_TAC, SIG_RSRP,
+                SIG_RSRQ, SIG_RSSI, SIG_SNR, NET_MCC, NET_MNC, SIG_NR_RSRP,
+                SIG_NR_SNR, SIG_NR_RSRQ, NET_NR_ARFCN);
+    } else if (IS("+QRSRP")) {
+        at_info(s, port, "+QRSRP: %d,%d,%d,%d,LTE", SIG_RSRP, SIG_RSRP - 1,
+                SIG_RSRP - 3, SIG_RSRP - 2);
+    } else if (IS("+QRSRQ")) {
+        at_info(s, port, "+QRSRQ: %d,%d,%d,%d,LTE", SIG_RSRQ, SIG_RSRQ,
+                SIG_RSRQ - 1, SIG_RSRQ - 1);
+    } else if (IS("+QSINR")) {
+        at_info(s, port, "+QSINR: %d,%d,%d,%d,LTE", SIG_SNR, SIG_SNR - 1,
+                SIG_SNR - 2, SIG_SNR - 1);
+    } else if (IS("+QTEMP")) {
+        at_info(s, port, "+QTEMP:\"modem-lte-sub6-pa1\",\"38\"\r\n"
+                "+QTEMP:\"modem-sdr0-pa0\",\"0\"\r\n"
+                "+QTEMP:\"modem-mmw0\",\"-273\"\r\n"
+                "+QTEMP:\"aoss-0-usr\",\"44\"\r\n"
+                "+QTEMP:\"cpuss-0-usr\",\"45\"\r\n"
+                "+QTEMP:\"mdmq6-0-usr\",\"45\"");
+    } else if (IS("+CGDCONT?")) {
+        at_info(s, port, "+CGDCONT: 1,\"IP\",\"internet\",\"0.0.0.0\",0,0,0,0");
+    } else if (IS("+CGACT?")) {
+        at_info(s, port, "+CGACT: 1,%d", s->connected ? 1 : 0);
+    } else if (IS("+CGPADDR") || IS("+CGPADDR=1")) {
+        uint32_t ip = s->connected ? be32_to_cpu(s->ip) : 0;
+
+        at_info(s, port, "+CGPADDR: 1,\"%u.%u.%u.%u\"", ip >> 24,
+                (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff);
+    } else if (IS("+CCLK?")) {
+        gnss_time(hms, dmy, sizeof(hms));
+        at_info(s, port, "+CCLK: \"%.2s/%.2s/%.2s,%.2s:%.2s:%.2s+00\"",
+                dmy + 4, dmy + 2, dmy, hms, hms + 2, hms + 4);
+    } else if (IS("+QGPS?")) {
+        at_info(s, port, "+QGPS: %d", s->gnss);
+    } else if (IS("+QGPS=?")) {
+        at_info(s, port, "+QGPS: (0-1),(1-3),(1-1000),(1-65535),(0-1)");
+    } else if (PREFIX("+QGPS=")) {
+        if (cmd[6] != '1') {
+            return true;
+        }
+        if (s->gnss) {
+            *cme = 504;                         /* (session ongoing) */
+            return false;
+        }
+        gnss_start(s);
+    } else if (IS("+QGPSEND")) {
+        if (!s->gnss) {
+            *cme = 505;                         /* (session not active) */
+            return false;
+        }
+        s->gnss = false;
+        timer_del(s->nmea);
+    } else if (PREFIX("+QGPSLOC")) {
+        if (!s->gnss) {
+            *cme = 505;
+            return false;
+        }
+        if (!gnss_fixed(s)) {
+            *cme = 516;                         /* (not fixed now) */
+            return false;
+        }
+        gnss_time(hms, dmy, sizeof(hms));
+        at_info(s, port, "+QGPSLOC: %s.000,%.5f,%.5f,0.9,%.1f,3,0.00,0.0,0.0,"
+                "%s,08", hms, s->lat, s->lon, s->alt, dmy);
+    } else if (IS("+QGPSXTRA?")) {
+        at_info(s, port, "+QGPSXTRA: 0");
+    } else if (PREFIX("+QGPSXTRA=")) {         /* (assistance data: none to
+                                                   fetch here, taken) */
+        return true;
+    } else if (IS("+CTZU=?")) {
+        at_info(s, port, "+CTZU: (0,1)");
+    } else if (IS("+CTZU?")) {
+        at_info(s, port, "+CTZU: 1");
+    } else if (PREFIX("+CTZU=")) {
+        return true;
+    } else if (IS("+QGPSCFG=\"OUTPORT\"")) {
+        at_info(s, port, "+QGPSCFG: \"outport\",\"usbnmea\"");
+    } else if (PREFIX("+QGPSCFG=")) {
+        return true;
+    } else {
+        qemu_log("rm520n: AT%s: not supported\n", cmd);
+        return false;
+    }
+#undef IS
+#undef PREFIX
+    return true;
+}
+
+/* a line from the host: AT, then its commands (basic ones, or extended
+ * ones from a + to a ;), each answered; OK at the end, or the first error */
+static void at_line(RM520NState *s, int port, char *line)
+{
+    char *c = line;
+    bool quoted = false;
+    int cme = -1;
+
+    while (*c == ' ') {
+        c++;
+    }
+    if (g_ascii_strncasecmp(c, "AT", 2)) {
+        return;                                 /* (not a command) */
+    }
+    c += 2;
+    for (char *q = c; *q; q++) {                /* (upper case outside
+                                                   quotes) */
+        if (*q == '"') {
+            quoted = !quoted;
+        } else if (!quoted) {
+            *q = g_ascii_toupper(*q);
+        }
+    }
+    while (*c) {
+        char *end;
+
+        if (*c == '+') {                        /* +NAME...: to a ; */
+            end = strchr(c, ';');
+            if (end) {
+                *end++ = '\0';
+            } else {
+                end = c + strlen(c);
+            }
+        } else {                                /* a letter (or &x), digits */
+            char save;
+
+            end = c + 1 + (*c == '&');
+            while (g_ascii_isdigit(*end) || *end == '=') {
+                end++;
+            }
+            save = *end;
+            *end = '\0';
+            if (!at_command(s, port, c, &cme)) {
+                goto error;
+            }
+            *end = save;
+            c = end;
+            continue;
+        }
+        if (!at_command(s, port, c, &cme)) {
+            goto error;
+        }
+        c = end;
+    }
+    tty_out(s, port, "\r\nOK\r\n");
+    return;
+error:
+    if (s->cmee && cme >= 0) {
+        g_autofree char *e = g_strdup_printf("\r\n+CME ERROR: %d\r\n", cme);
+
+        tty_out(s, port, e);
+    } else {
+        tty_out(s, port, "\r\nERROR\r\n");
+    }
+}
+
+/* what the host typed on an AT port, echoed while E1 */
+static void at_rx(RM520NState *s, int port, const uint8_t *b, int n)
+{
+    int k = port - TTY_AT1;
+
+    for (int i = 0; i < n; i++) {
+        char ch = b[i];
+
+        if (s->at_echo[k]) {
+            char e[2] = { ch, 0 };
+
+            tty_out(s, port, e);
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (s->at_len[k]) {
+                s->at_line[k][s->at_len[k]] = '\0';
+                s->at_len[k] = 0;
+                at_line(s, port, s->at_line[k]);
+            }
+        } else if (ch == 8 || ch == 127) {
+            s->at_len[k] -= s->at_len[k] > 0;
+        } else if (s->at_len[k] < (int)sizeof(s->at_line[k]) - 1) {
+            s->at_line[k][s->at_len[k]++] = ch;
+        }
+    }
+}
+
 static void rm520n_handle_control(USBDevice *dev, USBPacket *p, int request,
                                   int value, int index, int length,
                                   uint8_t *data)
@@ -1176,8 +1683,39 @@ static void rm520n_handle_data(USBDevice *dev, USBPacket *p)
     if (p->pid == USB_TOKEN_IN && !p->iov.size) {
         return;                                 /* (no room: done, empty) */
     }
-    if (p->pid == USB_TOKEN_IN && p->ep->nr == 1) {     /* notifications */
-        if (!s->notify) {
+    if (p->pid == USB_TOKEN_IN && (p->ep->nr == EP_NMEA ||
+                                   p->ep->nr == EP_AT1_IN ||
+                                   p->ep->nr == EP_AT2_IN)) {
+        GByteArray *t = s->tty[p->ep->nr == EP_NMEA ? TTY_NMEA :
+                               p->ep->nr == EP_AT1_IN ? TTY_AT1 : TTY_AT2];
+        int n = MIN(t->len, p->iov.size);
+
+        if (!n) {
+            p->status = USB_RET_NAK;
+            return;
+        }
+        usb_packet_copy(p, t->data, n);
+        g_byte_array_remove_range(t, 0, n);
+        return;
+    }
+    if (p->pid == USB_TOKEN_OUT && p->ep->nr != EP_QMI_OUT) {
+        uint8_t b[1024];
+        int n = MIN(p->iov.size, sizeof(b));
+
+        usb_packet_copy(p, b, n);
+        if (p->ep->nr == EP_AT1_OUT || p->ep->nr == EP_AT2_OUT) {
+            at_rx(s, p->ep->nr == EP_AT1_OUT ? TTY_AT1 : TTY_AT2, b, n);
+        }                                       /* (DIAG's, NMEA's: dropped) */
+        return;
+    }
+    if (p->pid == USB_TOKEN_IN && p->ep->nr != EP_QMI_INT &&
+        p->ep->nr != EP_QMI_IN) {               /* (DIAG, the serial ports'
+                                                   line states: none) */
+        p->status = USB_RET_NAK;
+        return;
+    }
+    if (p->pid == USB_TOKEN_IN && p->ep->nr == EP_QMI_INT) {
+        if (!s->notify) {                       /* QMI's notifications */
             p->status = USB_RET_NAK;
             return;
         }
@@ -1233,6 +1771,11 @@ static void rm520n_flush(RM520NState *s)
         g_byte_array_unref(f);
     }
     s->notify = 0;
+    for (int i = 0; i < ARRAY_SIZE(s->tty); i++) {
+        if (s->tty[i]) {
+            g_byte_array_set_size(s->tty[i], 0);
+        }
+    }
 }
 
 static void rm520n_handle_reset(USBDevice *dev)
@@ -1244,6 +1787,11 @@ static void rm520n_handle_reset(USBDevice *dev)
     s->opmode = 0;                              /* online */
     s->link_layer = 1;                          /* 802.3, until told */
     s->connected = false;
+    s->at_len[0] = s->at_len[1] = 0;
+    s->at_echo[0] = s->at_echo[1] = true;       /* (E1, as it starts) */
+    s->cmee = 0;
+    s->gnss = false;
+    timer_del(s->nmea);
 }
 
 /* the M.2 slot's power and reset: on USB while both are released */
@@ -1271,9 +1819,26 @@ static void rm520n_realize(USBDevice *dev, Error **errp)
 {
     RM520NState *s = RM520N(dev);
 
+    s->lat = 51.47794;                          /* (Greenwich, unless told) */
+    s->lon = -0.00146;
+    s->alt = 46.0;
+    if (s->gnss_prop && sscanf(s->gnss_prop, "%lf,%lf,%lf", &s->lat, &s->lon,
+                               &s->alt) < 2) {
+        error_setg(errp, "rm520n: gnss: LAT,LON[,ALT] (degrees, metres)");
+        return;
+    }
+    if (fabs(s->lat) > 90 || fabs(s->lon) > 180) {
+        error_setg(errp, "rm520n: gnss: a latitude within 90, a longitude "
+                   "within 180");
+        return;
+    }
     usb_desc_init(dev);
-    s->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
-    s->bulk_in = usb_ep_get(dev, USB_TOKEN_IN, 2);
+    s->intr = usb_ep_get(dev, USB_TOKEN_IN, EP_QMI_INT);
+    s->bulk_in = usb_ep_get(dev, USB_TOKEN_IN, EP_QMI_IN);
+    for (int i = 0; i < ARRAY_SIZE(s->tty); i++) {
+        s->tty[i] = g_byte_array_new();
+    }
+    s->nmea = timer_new_ns(QEMU_CLOCK_VIRTUAL, nmea_tick, s);
     g_queue_init(&s->resp);
     g_queue_init(&s->down);
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
@@ -1290,6 +1855,10 @@ static void rm520n_unrealize(USBDevice *dev)
     RM520NState *s = RM520N(dev);
 
     rm520n_flush(s);
+    timer_free(s->nmea);
+    for (int i = 0; i < ARRAY_SIZE(s->tty); i++) {
+        g_byte_array_free(s->tty[i], true);
+    }
     if (s->nic) {
         qemu_del_nic(s->nic);
     }
@@ -1297,6 +1866,7 @@ static void rm520n_unrealize(USBDevice *dev)
 
 static const Property rm520n_props[] = {
     DEFINE_NIC_PROPERTIES(RM520NState, conf),
+    DEFINE_PROP_STRING("gnss", RM520NState, gnss_prop),
 };
 
 static void rm520n_class_init(ObjectClass *oc, const void *data)

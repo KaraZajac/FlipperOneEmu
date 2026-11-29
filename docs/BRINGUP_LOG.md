@@ -4115,3 +4115,52 @@ register headers.
      - **Checked.** By hand on build 2505: the installs, Ping, the Wi-Fi Scanner and
        the example, each on the panel. None of it is in the regression, which runs
        without the internet the catalogue needs.
+
+134. **The 5G module as the RM520N-GL is: its serial ports, AT, GNSS.** The model
+     was the module's QMI interface alone, on the hub's high-speed port 4. Flipper's
+     test page for the module (`testing/RM520N-GL.md`, with an `lsusb -v` of the
+     same layout on the RM530N page) shows the real one.
+     - **On USB.** It is a USB 3 device on the hub's SuperSpeed port 4 (`2-1.4`)
+       with five vendor interfaces (configuration DIAG_SER_RMNET):
+       - 0, DIAG; 1, the GNSS receiver's NMEA; 2 and 3, AT commands. Linux's
+         `option` makes these `ttyUSB0`-`3`.
+       - 4, QMI, with its data endpoints, `qmi_wwan`'s: `cdc-wdm0` and
+         `wwu1u4i4`.
+       - The model has those interfaces now, endpoint for endpoint (QMI's bulk ones
+         bursting 6 in and 2 out at SuperSpeed), with bcdDevice 5.04 and 896 mA.
+       - ModemManager's ports are the device's: `cdc-wdm0 (qmi)`, `ttyUSB0
+         (ignored)`, `ttyUSB1 (gps)`, `ttyUSB2 (at)`, `ttyUSB3 (at)`, `wwu1u4i4
+         (net)`. Its location capabilities are the device's too.
+     - **AT.** Both AT ports take Quectel's commands as ModemManager and an app use
+       them, answered from the QMI side's state:
+       - who it is: ATI, +CGMI/+CGMM/+CGMR, +QGMR, the IMEI, IMSI and ICCID;
+       - the SIM: +CPIN, +QSIMSTAT, +QSIMDET;
+       - the network: +CSQ, the four registrations, +COPS, +QNWINFO, +QSPN,
+         +QENG="servingcell" (the LTE cell and the NR5G-NSA one), +QRSRP, +QRSRQ,
+         +QSINR;
+       - the rest: +CFUN (DMS's operating mode; 4 drops the call), the PDP
+         context, +CCLK, +CTZU, +QTEMP, and GNSS's +QGPS, +QGPSEND, +QGPSLOC,
+         +QGPSCFG and +QGPSXTRA.
+       - Echo is on until ATE0, as on the module. What it does not know gets
+         ERROR (or +CME ERROR after +CMEE) and is logged: ModemManager's start
+         asks for SMS storage, a SIM file, cell broadcast and fast boot, and does
+         without them.
+     - **GNSS**, as Flipper's test page runs it:
+       - Only ModemManager's gps-unmanaged works on the module, so that is how it
+         starts. Its sequence is +QGPSXTRA=1 then +QGPS=1, and the first, refused at
+         first, failed the whole enable.
+       - The NMEA comes off `ttyUSB1`, read raw: $GPGGA, $GPRMC, $GPVTG and $GPGSA
+         once a second, GPS only as on the module. They are empty, with no fix, for
+         8 s, then carry a fix with eight satellites and the host's UTC time.
+       - The fix is where `run --gnss LAT,LON[,ALT]` puts it: the Royal Observatory
+         at Greenwich unless told, a public place and nobody's own.
+       - W_DISABLE2# low (rfkill's "M.2 WWAN (WDISABLE2)", GPIO4_A0) stops it, as on
+         the module.
+     - **Seen.** With `--gnss 48.85826,2.29450,35`, ModemManager's gps-unmanaged
+       enable succeeded and `ttyUSB1` gave `$GPGGA,...,4851.495600,N,00217.670000,
+       E,1,08,0.9,35.0,M,...`. Registration and the data call are as before, on
+       `wwu1u4i4`.
+     - **Checked.** linux_check's U-Boot run checks the module's USB 3 layout, the
+       drivers on each interface, ModemManager's ports, a GNSS fix read off
+       , and the call on . The full regression passes: the smoke
+       test (42 s), MaskROM (16 s), linux_check (398 s) and its U-Boot run (269 s).
