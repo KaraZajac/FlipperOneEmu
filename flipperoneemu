@@ -20,6 +20,12 @@
                                          RK3576's UART0: the debug port; UART4:
                                          the line to the MCU, watched, Flipper
                                          OS's ttyS1; --usb: its USB gadget's)
+    ./flipperoneemu app [-n NAME] install FILE|NAME [--folder DIR]  an app
+                                         into ~/Apps as FlipCTL's App Manager
+                                         puts it: a .fap.py or .fap.AppImage
+                                         from this PC, or one of its catalogue
+    ./flipperoneemu app [-n NAME] open PATH | list   on the panel; listed
+    ./flipperoneemu key [-n NAME] KEY...  front-panel keys (ok, back, up ...)
 
 A device is a folder, devices/NAME (default "one"): the MCU's flash image
 (flash.bin, made from a recovery .uf2 the first time, and written to as the
@@ -523,6 +529,156 @@ def terminal(args, sock, what, enter):
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
 
 
+def console_run(d, command, timeout=120):
+    """@command run in the shell on Linux's console (UART0): what it printed,
+    as lines (between markers, without the kernel's), or None"""
+    import re
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(str(d / "linux.sock"))
+    except OSError:
+        die(f"{d.name} is not running")
+    tag = f"{os.getpid() % 100000}"
+    begin, end = f"@@B{tag}", f"@@E{tag}"
+    # (kept open until the end: QEMU drops what is still on its way when the
+    # socket closes; the markers whole only in the output, not in the echo)
+    s.sendall(f'echo "@@"B{tag}; {command}; echo "@@"E{tag}\r'.encode())
+    s.settimeout(0.5)
+    buf, deadline = b"", time.time() + timeout
+    try:
+        while time.time() < deadline:
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                return None
+            buf += chunk
+            text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "",
+                          buf.decode("utf-8", "replace")).replace("\r", "")
+            lines = text.split("\n")
+            if any(line.strip() == end for line in lines):
+                out, inside = [], False
+                for line in lines:
+                    if line.strip() == begin:
+                        inside = True
+                    elif line.strip() == end:
+                        break
+                    elif inside and not re.match(r"\[\s*\d+\.\d+\]", line):
+                        out.append(line)
+                return out
+        return None
+    finally:
+        s.close()
+
+
+def guest_fo_app(d):
+    """scripts/fo_app.py in the device (/tmp/fo_app.py), sent in over the
+    console when it is not there already as it is here"""
+    import hashlib
+    src = (pathlib.Path(__file__).resolve().parent / "scripts" /
+           "fo_app.py").read_bytes()
+    want = hashlib.sha256(src).hexdigest()[:16]
+    if console_run(d, "sha256sum /tmp/fo_app.py 2>/dev/null | cut -c1-16",
+                   30) == [want]:
+        return
+    blob = base64.b64encode(src).decode()
+    console_run(d, "rm -f /tmp/fo_app.b64", 30)
+    for k in range(0, len(blob), 2000):
+        console_run(d, f"echo {blob[k:k + 2000]} >> /tmp/fo_app.b64", 30)
+    if console_run(d, "base64 -d /tmp/fo_app.b64 > /tmp/fo_app.py && "
+                   "sha256sum /tmp/fo_app.py | cut -c1-16", 30) != [want]:
+        die("scripts/fo_app.py did not reach the device whole")
+
+
+def cmd_app(args):
+    """FlipCTL's apps on a running device: installed in ~/Apps as its App
+    Manager puts them, opened on the panel, listed"""
+    import hashlib
+    import http.server
+    import shlex
+    import threading
+    d = device_dir(args.name)
+    if not pid_of(d):
+        die(f"{args.name} is not running")
+    guest_fo_app(d)
+
+    def fo_app(what, timeout=120):              # (its exit status last)
+        return console_run(d, f"python3 /tmp/fo_app.py {what}; echo @rc $?",
+                           timeout)
+
+    if args.action == "list":
+        out = fo_app("list")
+    elif args.action == "open":
+        out = fo_app("open " + shlex.quote(args.app), 60)
+    elif not os.path.isfile(args.app):          # one of the catalogue's
+        out = fo_app("catalogue " + shlex.quote(args.app), 900)
+    else:                                       # a file of this PC's
+        f = pathlib.Path(args.app).resolve()
+        data = f.read_bytes()
+        token = base64.b32encode(os.urandom(10)).decode().lower()
+
+        class One(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != f"/{token}":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        # (on this PC's loopback, one file at an unguessable path, for as
+        # long as the device takes to fetch it through passt's gateway)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), One)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        path = f"{args.folder}/{f.name}" if args.folder else f.name
+        try:
+            out = fo_app(f"fetch http://@gw:{srv.server_address[1]}/{token} "
+                         f"{shlex.quote(path)} "
+                         f"{hashlib.sha256(data).hexdigest()} {len(data)}", 900)
+        finally:
+            srv.shutdown()
+    if not out or not out[-1].startswith("@rc "):
+        die("no answer from the device's console")
+    if out[:-1]:
+        print("\n".join(out[:-1]))
+    if out[-1] != "@rc 0":
+        return 1
+    done = [x[len("installed: "):].rsplit(" (", 1)[0] for x in out
+            if x.startswith("installed: ")]
+    if args.action == "install" and args.open and done:
+        # (an open is also what makes FlipCTL list a file it did not install
+        # itself, or read one again that changed)
+        out = fo_app("open " + shlex.quote(done[-1]), 60)
+        if out and out[:-1]:
+            print("\n".join(out[:-1]))
+        return 0 if out and out[-1] == "@rc 0" else 1
+    return 0
+
+
+def cmd_key(args):
+    """keys pressed on the front panel, one after another"""
+    d = device_dir(args.name)
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(str(d / "panel.sock"))
+    except OSError:
+        die(f"{args.name} is not running")
+    s.sendall(b"hello flipperoneemu key\n")
+    for k in args.keys:
+        s.sendall(f"press {k}\n".encode())
+        time.sleep(args.hold)
+        s.sendall(f"release {k}\n".encode())
+        time.sleep(args.gap)
+    time.sleep(0.2)
+    s.close()
+    return 0
+
+
 def board_rev(d):
     """the board revision the device's MCU firmware is for (f0b0c1, f0b1c2)"""
     try:
@@ -852,7 +1008,32 @@ def main():
             p.add_argument("--usb", action="store_true",
                            help="Flipper OS's serial port on its USB gadget "
                                 "(a computer plugged in), not UART0")
+    p = sub.add_parser("app", help="FlipCTL's apps on a running device")
+    p.add_argument("-n", "--name", default="one", help="the device (devices/NAME)")
+    p.add_argument("action", choices=("install", "open", "list"))
+    p.add_argument("app", nargs="?", default="",
+                   help="install: a file on this PC (a .fap.py or a "
+                        ".fap.AppImage; the device fetches it through passt: "
+                        "run --net), or the name of an app in FlipCTL's "
+                        "catalogue (the device downloads it, and the runtime "
+                        "a script needs); open: its path under ~/Apps")
+    p.add_argument("--folder", default="Dev",
+                   help="install: the folder under ~/Apps, which FlipCTL's "
+                        "Apps lists it in (Dev unless told)")
+    p.add_argument("--open", action="store_true",
+                   help="install: ... and open it on the panel. (FlipCTL "
+                        "reads its folders again when an app is opened: a "
+                        "file installed or changed is listed from then)")
+    p = sub.add_parser("key", help="keys pressed on the front panel")
+    p.add_argument("-n", "--name", default="one", help="the device (devices/NAME)")
+    p.add_argument("keys", nargs="+",
+                   help="up, down, left, right, ok, back, esc, view, edit, "
+                        "run, switch (the app switcher), power, ptt")
+    p.add_argument("--hold", type=float, default=0.15, help="each press, s")
+    p.add_argument("--gap", type=float, default=0.4, help="between keys, s")
     args = ap.parse_args()
+    if args.cmd == "app" and args.action != "list" and not args.app:
+        ap.error(f"app {args.action}: which app?")
     return globals()["cmd_" + args.cmd](args)
 
 

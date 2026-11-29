@@ -4066,3 +4066,52 @@ register headers.
        - channel 36 at 80 MHz: the tablet's download at HE rates, the survey busy;
        -  gone, the sniffer off, and the interface NetworkManager's again.
        The full regression passes (log 131): linux_check in 435 s.
+
+133. **FlipCTL's apps in the emulator, and a way to make them.** M6's first two
+     items: apps as the device runs them, and a developer's loop.
+     - **What an app is** (flipctl-slint, `crates/flipper-ui`):
+       - an AppImage with `app.toml` at the root of its squashfs, or one Python file
+         with its manifest in a `# /// flipctl` block (name, an icon as a data URI);
+       - FlipCTL reads both without running them, from `~/Apps` (folders are the
+         Apps menu's);
+       - a script runs on the catalogue's Python Runtime, whose `flipctl` package
+         draws with the panel's own widgets.
+       - The App Manager installs from a catalogue (flipctl-apps' `apps.toml`: path,
+         url, SHA-256, size; a script's `runtime`, a runtime's `provides`).
+       - FlipCTL's socket (`/run/user/1000/flipctl.sock`) takes `open PATH`, which
+         also reads the folders again.
+     - **The Wi-Fi Scanner** (the catalogue's AppImage, put in `~/Apps/Network` as the
+       App Manager would) ran from the panel against log 132's monitor mode:
+       - It listed the four networks, with bands, channels, widths and security.
+       - Analyzing FlipperOneEmu claimed the Wi-Fi from FlipCTL; the sniffer came on,
+         on channel 6. Its traffic view: about 370 kbit/s down, the channel busy, "2
+         active, 2 seen" once the laptop had joined.
+       - Its clients: FlipperOneEmu Phone (Phone, random MAC, -55 dBm) and Laptop
+         (-62).
+       - Left, it gave the Wi-Fi back: the sniffer off, NetworkManager's interface
+         made anew.
+     - **The loop** (the launcher):
+       - `app install FILE` serves the file once on this PC's loopback, which the
+         device reaches through passt's gateway.
+       - `app install NAME` has the device fetch the catalogue's entry, and the
+         runtime a script needs, as the App Manager does. Both are checked against
+         the SHA-256 and size, and renamed into place only when whole.
+       - `app open`, `app list` and `key` complete it. The device's side is
+         scripts/fo_app.py, sent in over the console.
+       - Ping and the Python Runtime from the catalogue came in 5 s, and Ping ran
+         (2 ms to the gateway).
+     - **An example against a module.** `examples/modem-status.fap.py` reads the 5G
+       module through ModemManager, as an app on the device would. In the emulator,
+       with `run --modem`, it shows the RM520N-GL registered on FlipperOneEmu, LTE and
+       5G NR, its signal at 78 %.
+     - **What a developer meets here.**
+       - The Python Runtime takes about half a minute to draw its first frame on the
+         emulated cores. FlipCTL gives the panel back after 10 s and keeps its spinner
+         up until a key brings the app in front.
+       - A file changed in `~/Apps` is listed anew from the next `open`
+         (`install --open`).
+       - An icon is a 14x14 RGBA PNG, opaque white on transparent, as the
+         catalogue's are: a 1-bit grey one shows as a block.
+     - **Checked.** By hand on build 2505: the installs, Ping, the Wi-Fi Scanner and
+       the example, each on the panel. None of it is in the regression, which runs
+       without the internet the catalogue needs.

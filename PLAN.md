@@ -291,11 +291,15 @@ same modules. The modules, as the Kickstarter (2026-11) and Flipper's posts give
   not published.
 - 5G: the Quectel RM520N-GL (sub-6 GHz) in the M.2 slot (M5's model, below).
 
-- ☐ FlipCTL's published apps in the emulator (flipctl-apps' `apps.toml`, its releases):
-      installed in `~/Apps` as the App Manager does, run from the panel; first the Wi-Fi
-      Scanner, against monitor mode (log 132)
-- ☐ A developer's loop: an app from the PC into the emulated device (`run --ssh`), run
-      from the panel, its screen taken; documented
+- ☑ FlipCTL's published apps in the emulator (flipctl-apps' `apps.toml`, its releases):
+      installed in `~/Apps` as the App Manager does, run from the panel: the Wi-Fi
+      Scanner against monitor mode (its four networks; a watch: traffic, airtime, the
+      channel busy, its clients named and typed by their WPS), Ping on the Python
+      Runtime (2026-11-28, log 133)
+- ☑ A developer's loop: `app install` (a file of this PC's, through passt; or the
+      catalogue's, the runtime a script needs along), `app open` (FlipCTL's IPC),
+      `app list`, `key`, `shot`; `examples/modem-status.fap.py`, against the 5G module
+      through ModemManager (2026-11-28, log 133)
 - ☐ SDR, the MT7921 through BirriaSDR: the chip's side of its protocol (its own program
       by the boot ROM's download, the register transport, tuning, gain and filters, the
       capture engine's I/Q events), and an RF scene to hear (tones, Wi-Fi's bursts, an

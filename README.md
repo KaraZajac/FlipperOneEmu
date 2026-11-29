@@ -294,6 +294,35 @@ GPIO41). By hand: `-M flipper-one,flash=FILE -bios bootrom-combined.bin`;
 (80 % unless told); `-d unimp,guest_errors` logs every access to what is not modelled
 yet.
 
+## Making apps
+
+A Flipper One app is FlipCTL's: one Python file with its manifest in its head
+(`.fap.py`, drawn with the `flipctl` package that the catalogue's Python Runtime
+carries), or an AppImage (`.fap.AppImage`). FlipCTL lists what is in `~/Apps` and runs
+it on the panel. In the emulator it is the same FlipCTL on the same Flipper OS, so an
+app tried here talks to the same interfaces as on the device: ModemManager for the 5G
+module (`run --modem`), NetworkManager and nl80211 for the Wi-Fi (`run --wifi`),
+FlipCTL's claims for borrowing hardware. `examples/modem-status.fap.py` is one, against
+the 5G module.
+
+```sh
+./flipperoneemu run --linux --net --modem --detach   # --net: the device fetches over passt
+./flipperoneemu app install examples/modem-status.fap.py --open   # into ~/Apps/Dev, then
+                                     # FlipCTL opens it (the Python Runtime comes along)
+./flipperoneemu key run              # the panel's keys (ok, back, up ... esc, edit, run)
+./flipperoneemu shot app.png         # its screen
+./flipperoneemu app install "Wi-Fi Scanner"   # or an app of FlipCTL's catalogue, as
+                                     # its App Manager installs it
+./flipperoneemu app list
+```
+
+A file from this PC goes to the device through passt's gateway (a one-off server on
+this PC's loopback); a catalogue app the device downloads itself, checked against the
+catalogue's SHA-256. An app's first start takes a while here (the Python Runtime about
+half a minute): if FlipCTL's spinner stays after it has drawn, a key brings it in front.
+FlipCTL reads its folders again when an app is opened, so a file changed is listed
+anew from its next `open` (`install --open` does both).
+
 ## QEMU patches
 
 | Patch | What |
@@ -335,8 +364,9 @@ yet.
 |---|---|
 | `qemu/hw/arm/flipper_one/` | The machine and its devices, linked into QEMU's source tree |
 | `qemu/patches/` | Changes to QEMU itself |
-| `flipperoneemu` | The launcher: run, the window, stop, status, log, cli, shot, where |
-| `scripts/` | Setting up QEMU, fetching the firmware, the window (`fo_gui.py`, `fo_view.py`, `fo_link.py`), the launcher's parts, checks |
+| `flipperoneemu` | The launcher: run, the window, stop, status, log, cli, console, shot, where, app, key |
+| `scripts/` | Setting up QEMU, fetching the firmware, the window (`fo_gui.py`, `fo_view.py`, `fo_link.py`), the launcher's parts (`fo_app.py`: its `app` command's side in the device), checks |
+| `examples/` | Apps for the Flipper One against its modules, to install with `app install` |
 | `docs/BRINGUP_LOG.md` | What was found on the way, in order |
 | `docs/FIRMWARE_BUGS.md` | Bugs in the MCU firmware and Flipper OS that the emulator turned up |
 
