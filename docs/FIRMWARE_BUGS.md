@@ -36,6 +36,8 @@ keeps its row, with the build that fixed it.
 | OS-06 | FlipCTL's status bar never names a modem's technology (5G, LTE ...): it reads `mmcli --output-keyvalue`'s `modem.generic.access-technologies`, which mmcli prints as an array (`.length`, `.value[1]` ...), so the key is never there and the label stays `--` | Flipper OS 2501 | a status that never shows | no |
 | OS-07 | FlipCTL's 5G Modem page never shows the cell (TAC, cell ID, PLMN, PCI, channel, band, RSRP ...): it runs qmicli through qmi-proxy as the desktop's user, and qmi-proxy takes no client but root | Flipper OS 2501 | a page's details always empty | no |
 | OS-08 | FlipCTL's 5G Modem page never shows the link's rate (`Link`): it reads `/sys/class/net/IFACE/speed` for the modem's interface, which qmi_wwan, the QMI modem's driver, never has (EINVAL) | Flipper OS 2501 | a row always empty | no |
+| OS-09 | A monitor on the HDMI or DP port stays black: the boot entries still map every console to fb1 (`fbcon=map:1`), but the Flipper's own screen no longer has a framebuffer, so HDMI/DP's is fb0 and there is no fb1 | Flipper OS 2505 | no console on HDMI/DP | no |
+| OS-10 | A Bluetooth speaker or headphones never connect (`br-connection-profile-unavailable`): WirePlumber registers no A2DP endpoints, because its Bluetooth monitor waits for the user's seat to be active, and since FlipCTL runs outside a login session no session has a seat | Flipper OS 2505 | no Bluetooth audio | no |
 
 ### FW-01: the main bus after a NACK, with words still queued
 
@@ -469,3 +471,60 @@ keeps its row, with the build that fixed it.
   (`qmicli --wds-get-channel-rates`, which needs OS-07's fix too) gives the call's
   rates; or leave the row out for a WWAN interface.
 - **Log:** entry 122.
+
+### OS-09: a monitor on HDMI or DP stays black
+
+- **What happens:** with a monitor in the HDMI port from the start (in the emulator,
+  `run --hdmi`), Linux reads its EDID and lights it at 1280x720, but the picture stays
+  black from boot to login: no kernel messages, no login prompt.
+- **Why:** the kernel's Flipper One display driver dropped its fbdev client (kernel
+  3688a6740e11, "fixup! drm/tiny: Add driver for the Flipper One display"), so that
+  the MCU keeps the last frame across a kexec. Its message says the HDMI/DP outputs
+  "then become fb0, so the fbcon map override is no longer needed either". The boot
+  entries kept it: every 2505 entry's options still have `fbcon=map:1`. fbcon then
+  maps every console to fb1, which no longer exists, and maps none to fb0
+  (rockchipdrmfb, the HDMI/DP's), the only framebuffer there is.
+  - Mapping the consoles to fb0 by hand (`FBIOPUT_CON2FBMAP`) brings the console to
+    the monitor at once, with "Console: switching to colour frame buffer device 160x45"
+    and the login prompt.
+- **What of the emulator is in its path:** the HDMI output (VOP2, the HDMI's EDID),
+  which shows the console once it is mapped there. The kernel's framebuffers and the
+  boot entries' options are the build's own.
+- **Seen on:** Flipper OS build 2505 (kernel 7.4.0-rc4-g3688a6740e11), in the
+  emulator. Build 2501's kernel gave the Flipper's screen fb0 and the monitor fb1, and
+  showed the console there. Not tried on a real Flipper One, where the same kernel and
+  boot entries should do the same.
+- **A fix, for Flipper OS:** drop `fbcon=map:1` from the boot entries' options.
+- **Log:** entry 131.
+
+### OS-10: Bluetooth audio never connects
+
+- **What happens:** a Bluetooth speaker (in the emulator, `run --speaker`) is found and
+  pairs, and BlueZ finds its A2DP sink by SDP. A connect fails with
+  `org.bluez.Error.Failed br-connection-profile-unavailable`, and bluetoothd logs
+  "a2dp-sink profile connect failed for ...: Protocol not available". `bluetoothctl
+  show` lists no Audio Source or Audio Sink: nothing has registered an A2DP endpoint.
+- **Why:** PipeWire's Bluetooth endpoints are registered by WirePlumber's Bluetooth
+  monitor. In WirePlumber's `main` profile that monitor runs only while the user's seat
+  is active (`monitor.bluez.seat-monitoring`, through logind). FlipCTL 5339d64 ("Run
+  outside a login session") dropped the unit's `PAMName=login` session on seat1, and
+  the image now lingers the user so that PipeWire runs with nobody logged in. The user
+  then has only the manager session that lingering starts, which has no seat: logind
+  gives `SEATS=` empty, and WirePlumber logs "Seat state changed: online", never
+  "active", so the monitor never starts.
+  - A login on the serial console does not change it: its session has no seat either.
+  - With `monitor.bluez.seat-monitoring = disabled` in the `main` profile (a drop-in in
+    `~/.config/wireplumber/wireplumber.conf.d/`) and WirePlumber restarted, the
+    endpoints are there, and the speaker connects, plays and takes its volume.
+- **What of the emulator is in its path:** the MT7921's Bluetooth (HCI over USB) and
+  the speaker (SDP, AVDTP, SBC, AVRCP), which connect and play once WirePlumber has
+  its endpoints. The sessions and WirePlumber's setting are the build's own.
+- **Seen on:** Flipper OS build 2505 (FlipCTL 5339d64, WirePlumber 0.5.8), in the
+  emulator. On build 2501 (FlipCTL 6c8c74e), FlipCTL's own session on seat1 was
+  active, and the same speaker connected and played. Not tried on a real Flipper One.
+- **A fix, for Flipper OS:** ship a WirePlumber drop-in that turns seat monitoring off
+  for the `main` profile (`wireplumber.profiles = { main = {
+  monitor.bluez.seat-monitoring = disabled } }`), as WirePlumber's own
+  `main-systemwide` and `main-embedded` profiles do (through their
+  `mixin.systemwide-session`).
+- **Log:** entry 131.

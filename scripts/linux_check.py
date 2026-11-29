@@ -567,15 +567,27 @@ def checks(check, d, out, first_boot, off, net):
     check("... and 4 MiB written to it read back the same", rw == ["same"],
           str(rw))
     # the HDMI port, a monitor in it from the start (`run --hdmi`): Linux
-    # reads its EDID and lights it at 1280x720, the console on it (fbcon's
-    # map:1, fb1) and the Flipper's own screen still fb0; its picture,
-    # QEMU's console, is not black; pulled out and plugged in again
+    # reads its EDID and lights it at 1280x720, its framebuffer the RK3576
+    # display's (rockchipdrmfb: fb1 while the Flipper's screen had fb0, fb0
+    # since its driver left fbdev to HDMI and DP) with the console on it;
+    # its picture, QEMU's console, is not black; pulled out and plugged in
+    # again. (OS-09: build 2505's boot entries still map the console to
+    # fb1, which is gone; it is mapped to the HDMI's here, FBIOPUT_CON2FBMAP)
     hdmi = "/sys/class/drm/card1-HDMI-A-1"
+    fbs = con.run("for f in /sys/class/graphics/fb*; do echo ${f##*/} "
+                  "$(cat $f/name); done") or []
+    fb = next((x.split()[0] for x in fbs if x.endswith(" rockchipdrmfb")),
+              "fb?")
+    con.run("sudo python3 -c \"import fcntl, os, struct; "
+            f"fd = os.open('/dev/{fb}', os.O_RDWR); "
+            "[fcntl.ioctl(fd, 0x4610, struct.pack('II', c, "
+            f"{fb[2:] if fb[2:].isdigit() else 0})) for c in range(1, 7)]\"",
+            30)
     seen = con.run(f"cat {hdmi}/status; head -1 {hdmi}/modes; cat "
-                   "/sys/class/graphics/fb0/name /sys/class/graphics/fb1/name")
-    check("HDMI: a monitor, at 1280x720 with the console on it (fb1), the "
-          "Flipper's screen still fb0", seen == ["connected", "1280x720",
-          "flipper_one_dis", "rockchipdrmfb"], str(seen))
+                   f"/sys/class/graphics/{fb}/virtual_size")
+    check(f"HDMI: a monitor, at 1280x720, the RK3576 display's framebuffer "
+          f"({fb}) with the console on it",
+          seen == ["connected", "1280x720", "1280,720"], f"{fbs} {seen}")
     subprocess.run([sys.executable, str(st.LAUNCHER), "shot", "-n", d.name,
                     "--hdmi", str(out / "hdmi.png")], stdout=subprocess.DEVNULL)
     size, lit = png_lit(out / "hdmi.png")
@@ -663,6 +675,22 @@ def checks(check, d, out, first_boot, off, net):
           any("Powered: yes" in x for x in show) and
           any("Manufacturer: 0x0046" in x for x in show),
           " / ".join(show[:4]))
+    # OS-10: build 2505's WirePlumber starts its Bluetooth monitor only
+    # while the user has an active session on a seat, and none has since
+    # FlipCTL runs outside a login session: BlueZ gets no A2DP endpoints and
+    # nothing connects to the speaker. When it has none, seat monitoring is
+    # turned off for the user, as one would on the device, and WirePlumber
+    # restarted (the setting's file removed after the speaker's checks)
+    wp_conf = "~/.config/wireplumber/wireplumber.conf.d/90-no-seat.conf"
+    seatless = con.run("timeout 20 bluetoothctl show | grep -c "
+                       "'Audio Source'", 60) != ["1"]
+    if seatless:
+        con.run(f"mkdir -p {wp_conf.rsplit('/', 1)[0]}; printf "
+                "'wireplumber.profiles = {\\n  main = {\\n    "
+                "monitor.bluez.seat-monitoring = disabled\\n  }\\n}\\n' > "
+                f"{wp_conf}; systemctl --user restart wireplumber; for i in "
+                "$(seq 30); do timeout 10 bluetoothctl show | grep -q "
+                "'Audio Source' && break; sleep 1; done", 120)
     scan = con.run("timeout 30 bluetoothctl --timeout 10 scan on", 60) or []
     found = sorted(x[x.index("Device"):] for x in scan if "[NEW] Device" in x)
     check("... a scan (inquiry and LE) finds the beacon and the sensor near "
@@ -715,9 +743,12 @@ def checks(check, d, out, first_boot, off, net):
                    "sleep 2; timeout 20 bluetoothctl disconnect $A >/dev/null "
                    "2>&1; timeout 20 bluetoothctl remove $A >/dev/null 2>&1; "
                    "echo $?", 200) or []
+    if seatless:
+        con.run(f"rm -f {wp_conf}", 30)
     tone = sbc_tone(d / "speaker.sbc")
     check("... and plays to it (A2DP, SBC): PipeWire's Bluetooth sink, a "
-          "440 Hz tone, the speaker's stream decoded; then removed",
+          "440 Hz tone, the speaker's stream decoded; then removed" +
+          (" (OS-10: WirePlumber's seat monitoring off)" if seatless else ""),
           play[:3] == ["1", "bluez_output.C0_FE_46_4F_42_03.1", "0"] and
           play[-1:] == ["0"] and tone is not None and
           abs(tone[0] - 440) < 5 and tone[1] > 2.5, f"{play} {tone}")
@@ -726,8 +757,13 @@ def checks(check, d, out, first_boot, off, net):
           play[3:4] == ["q 51"] and "the speaker's volume: 51 of 127" in
           text_of(d / "qemu.log"), f"{play[3:4]}")
     # its Wi-Fi: mt7921u on interface 3 of the same chip, its firmware
-    # running; NetworkManager's; a scan that finds nothing (no radio)
-    wifi = con.run("W=$(ls /sys/class/ieee80211/phy0/device/net/ | head -1); "
+    # running; NetworkManager's; a scan that finds nothing (no radio). (No
+    # network saved: a kept card is the first run's after its checks, which
+    # forget what they join, but one kept before they did remembers them)
+    wifi = con.run("nmcli -t -f UUID,TYPE connection show | awk -F: "
+                   "'$2 == \"802-11-wireless\" {print $1}' | xargs -r sudo "
+                   "nmcli connection delete >/dev/null 2>&1; sleep 2; "
+                   "W=$(ls /sys/class/ieee80211/phy0/device/net/ | head -1); "
                    "echo $W; sudo dmesg -t | grep -c 'WM Firmware Version'; "
                    "nmcli -t -f DEVICE,TYPE,STATE dev | grep \"^$W:\"; "
                    "for i in 1 2 3 4 5; do out=$(sudo timeout 60 iw dev $W "
@@ -1229,19 +1265,24 @@ def uboot_checks(check, d, out, port, net):
         # ... its data (the launcher's -nic passt,model=rm520n): a call
         # (WDS's Start Network) on a gsm connection of NetworkManager's, raw
         # IP through passt, which gave the modem its address; the gateway
-        # answers through it; hung up, the modem is registered again
+        # answers through it; hung up, the modem is registered again. (Its
+        # own name: a kept card may remember the 5 GHz Wi-Fi network,
+        # FlipperOneEmu-5G, which `up` by that name would start instead.
+        # Not autoconnected: only the `up` starts it)
         data = con.run(
             "sudo nmcli connection add type gsm ifname '*' con-name "
-            "FlipperOneEmu-5G apn internet >/dev/null 2>&1; sudo timeout 90 "
-            "nmcli connection up FlipperOneEmu-5G >/dev/null 2>&1; echo $?; "
+            "FlipperOneEmu-Modem apn internet autoconnect no >/dev/null 2>&1; "
+            "sudo timeout 90 "
+            "nmcli connection up FlipperOneEmu-Modem >/dev/null 2>&1; echo $?; "
             "W=$(nmcli -g GENERAL.IP-IFACE device show cdc-wdm0); echo $W; "
             "G=$(nmcli -g IP4.GATEWAY device show cdc-wdm0); "
             "ip -4 -o addr show dev $W | wc -l; ping -c 3 -W 3 -I $W $G | "
             "grep -c ' 0% packet loss'; S='import json, sys; print(json.load("
             "sys.stdin)[\"modem\"][\"generic\"][\"state\"])'; "
             "mmcli -m 0 -J | python3 -c \"$S\"; sudo nmcli connection down "
-            "FlipperOneEmu-5G >/dev/null 2>&1; sudo nmcli connection delete "
-            "FlipperOneEmu-5G >/dev/null 2>&1; sleep 2; mmcli -m 0 -J | "
+            "FlipperOneEmu-Modem >/dev/null 2>&1; sudo nmcli connection "
+            "delete FlipperOneEmu-Modem >/dev/null 2>&1; sleep 2; mmcli -m 0 "
+            "-J | "
             "python3 -c \"$S\"", 200) or []
         check("... its data (a call, raw IP through passt): NetworkManager "
               "connects it, an address on its interface, the gateway "

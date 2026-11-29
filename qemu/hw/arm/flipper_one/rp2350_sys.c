@@ -206,9 +206,10 @@ static void accessctrl_write(RP2Block *b, hwaddr reg, uint32_t value)
 
 /*
  * OTP's registers: the 64 pages' software locks (SW_LOCKn: SEC in bits 1:0,
- * NSEC in 3:2; a write is ORed in, a lock only tightens), which the boot
- * ROM sets from the OTP's page settings and reads back before its USB boot.
- * The rest keep what is written.
+ * NSEC in 3:2; a write is ORed in, a lock only tightens), each from its
+ * page's lock row at reset, which the boot ROM tightens from the OTP's page
+ * settings and reads back before its USB boot. The rest keep what is
+ * written.
  *
  * The OTP itself: 4096 rows of 24 bits, the device's own (the "otp" file:
  * each row's raw value, 32-bit little-endian), read through its four
@@ -996,7 +997,19 @@ void rp2350_sys_reset(RP2350State *s)
     memset(s->rosc.regs, 0, sizeof(s->rosc.regs));
     s->rosc.regs[0] = 0xaa0;                        /* CTRL */
     memset(s->trng.regs, 0, sizeof(s->trng.regs));
+    /*
+     * SW_LOCKn start as its page's lock row has it (PAGEn_LOCK1: LOCK_S in
+     * bits 1:0, LOCK_NS in 3:2, the byte three times over, each bit taken
+     * by two of its three copies): a page locked is so from the next reset
+     * on. (PAGEn_LOCK0's key locks are not modelled.)
+     */
     memset(s->otp.regs, 0, sizeof(s->otp.regs));
+    for (int n = 0; n < 64; n++) {
+        uint32_t row = s->otp_rows[0xf81 + 2 * n];
+        uint32_t a = row & 0xff, b = row >> 8 & 0xff, c = row >> 16 & 0xff;
+
+        s->otp.regs[n] = ((a & b) | (a & c) | (b & c)) & 0xf;
+    }
     memset(s->otp_dap, 0, sizeof(s->otp_dap));
     memset(s->otp_pmc, 0, sizeof(s->otp_pmc));
     accessctrl_reset_values(&s->accessctrl);

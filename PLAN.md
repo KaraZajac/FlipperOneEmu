@@ -24,7 +24,10 @@ screen and its CLI.
       the device's own: its IDs (CHIPID: the MCU's hardware UID, BOOTSEL's USB
       serial), random per device, its GPIOs, their CRC (2026-11-28, log 128); its
       programming through SBPI, as the boot ROM's otp_access does it: the firmware's
-      `otp whitelabel`, BOOTSEL's USB as the white label has it (2026-11-28, log 129)
+      `otp whitelabel`, BOOTSEL's USB as the white label has it (2026-11-28, log 129);
+      the newer firmware's blocks (`otp program OTP1`: the board, the white label
+      with it), the pages it locks locked again at each reset, from their lock
+      rows (2026-11-28, log 131)
 - ☑ The firmware's settings (its key-value store in the flash's NVM partition):
       written through the boot ROM's program and erase, kept across restarts
       (2026-11-24)

@@ -3923,3 +3923,61 @@ register headers.
      - **Checked.** The smoke test (45 s) and linux_check (402 s), whose
        runs all go through the launcher's changed start; no failures. The
        regression does not use `--audio pc`: it plays sound on the PC.
+
+131. **Flipper OS build 2505 and MCU firmware dev-27112026-ecad3c03.** The emulator
+     had been run on build 2501 and an older MCU firmware. Both newest builds were
+     fetched and the full regression run on them. Four things in them are new to the
+     emulator.
+     - **The MCU firmware's OTP blocks.** `otp whitelabel` is gone.
+       - The firmware keeps three blocks in the OTP: the board, the device, and
+         signatures of both (its docs/OTP.md). They are built off the device (its
+         scripts/otp.py) and written with `otp program OTP<n> <hex>`, after a y/n.
+       - Block 1, the board, must carry this chip's ID. Writing it also writes the
+         USB white label, and the firmware locks the pages it wrote: their lock rows
+         (read only to Secure, Non-secure and the bootloader), and `SW_LOCKn` until
+         the next reset.
+       - All of it goes through the boot ROM's otp_access, which the model already
+         ran (log 129).
+       - **The model:** the chip loads `SW_LOCKn` from the pages' lock rows at reset.
+         The model had cleared them, so a locked page was open again at the next
+         start. It now loads them, each bit by two of its three copies (`PAGEn_LOCK1`;
+         the key locks of `PAGEn_LOCK0` are not modelled).
+       - **The smoke test** builds block 1 for its chip and writes it. `device_info`
+         reads it back: valid, `1.F1.B1.C1`, the chip's ID, the white label too.
+         After the restart with BOOTSEL held, pages 3, 16 and 17 read 5 (read only)
+         and page 4 is open. The boot ROM's USB is then as the label has it.
+     - **No console on HDMI (OS-09).**
+       - 2505's kernel took the fbdev client out of the Flipper's display driver.
+         The HDMI/DP framebuffer is fb0 now, and there is no fb1.
+       - The boot entries still have `fbcon=map:1`, which maps every console to the
+         missing fb1, so the monitor stayed black (0 % lit).
+       - The check now finds the framebuffer named rockchipdrmfb and maps the
+         consoles there itself (`FBIOPUT_CON2FBMAP`); the console then shows on the
+         monitor.
+     - **No Bluetooth audio (OS-10).**
+       - FlipCTL 5339d64 runs outside a login session. Until then its unit's
+         `PAMName=login` on seat1 was the user's active seat.
+       - WirePlumber's Bluetooth monitor waits for an active seat ("Seat state
+         changed: online"), so it registered no A2DP endpoints, and the speaker's
+         connect failed (`br-connection-profile-unavailable`).
+       - When BlueZ has no Audio Source, the check now turns seat monitoring off
+         for the user and restarts WirePlumber. The check's line says so, and the
+         drop-in is removed after the speaker's checks.
+       - The speaker then connects and plays as on 2501: 440 Hz for 3.96 s, its
+         volume 51 of 127.
+     - **The checks' kept card**, not 2505's doing. The Linux check keeps its
+       first run's card, as it is after its checks, for the runs after it. The
+       2501 card was kept before the Wi-Fi checks joined networks; the new 2505
+       card remembered them.
+       - In the next Linux run, NetworkManager joined one at boot, so the Wi-Fi
+         checks found it connected. The check now forgets saved networks before
+         them (and, with log 132's step, the ones it joined after them).
+       - The U-Boot run's modem call failed (`nmcli connection up
+         FlipperOneEmu-5G`, exit 4): NetworkManager started the remembered 5 GHz
+         Wi-Fi network of that name, not the modem's connection. Its journal
+         from that boot shows the activation on the Wi-Fi interface. Once, the
+         modem's connection still came up through autoconnect.
+       - The modem's connection is FlipperOneEmu-Modem now, without autoconnect.
+     - **Checked.** The full regression on build 2505 and dev-27112026-ecad3c03
+       (with log 132's model) passes: the smoke test (42 s), MaskROM (16 s),
+       linux_check (435 s, from the kept card) and its U-Boot run (254 s).
