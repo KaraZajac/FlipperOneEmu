@@ -104,6 +104,10 @@
  * KDF-SHA256, AES-CMAC MICs). A wrong passphrase fails SAE's confirm
  * (status 15).
  *
+ * In monitor mode (the firmware's sniffer) it hears the rest of the
+ * channel too: its networks' clients at their work, as the air has them
+ * (below); the channel's survey, its busy time.
+ *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -125,6 +129,8 @@
 OBJECT_DECLARE_SIMPLE_TYPE(MT7921State, MT7921)
 
 #define EVQ_MAX         8192            /* HCI events waiting, in bytes */
+#define AP_NETS         4               /* the access point's networks */
+#define AIR_STAS        5               /* the clients a monitor hears */
 #define INTR_MPS        16              /* the event endpoint's packets */
 #define WMT_MAX         64              /* a WMT event at most */
 #define HCI_EV_WMT      0xe4
@@ -253,6 +259,22 @@ struct MT7921State {
     GByteArray *ap_pending;
     bool ap_pending_sec;                /* (protected: as the chip
                                            decrypted it) */
+    /* the air, as a monitor hears it (the firmware's sniffer) */
+    QEMUTimer *air;
+    uint32_t devs;                      /* the devices active, by OMAC */
+    bool sniffing;                      /* the sniffer on */
+    uint8_t sniff_ch;                   /* ... on this channel */
+    int64_t air_beacon[AP_NETS];        /* each network's next beacon, ns */
+    int64_t air_next[AIR_STAS];         /* each client's next doing */
+    uint32_t air_n[AIR_STAS];           /* ... how many it has done */
+    uint16_t air_seq[AIR_STAS];         /* ... its sequence numbers */
+    uint64_t air_pn[AIR_STAS];          /* ... its CCMP packet numbers */
+    uint32_t air_rand;
+    bool air_deaf;                      /* (the host not taking them) */
+    uint32_t rfcr;                      /* RMAC's RFCR: the RX filter */
+    uint64_t air_busy, air_obss;        /* airtime, us, since MIB's last
+                                           read of each */
+    int64_t air_busy_at, air_obss_at;   /* (those reads, ns) */
 };
 
 enum { AP_NONE, AP_AUTH, AP_ASSOC };
@@ -2528,10 +2550,34 @@ static uint32_t reg_get(MT7921State *s, uint32_t a)
                                                 GUINT_TO_POINTER(a)));
 }
 
+/* MIB's busy time (SDR9) or other BSSs' airtime (RMAC's AIRTIME14), us
+ * since it was last read, which clears it: while the sniffer is on, the
+ * airtime of what it hears, and a share of the time from networks too far
+ * to be heard (6 % on 2.4 GHz, 2 % on 5 GHz); else none */
+static uint32_t air_mib(MT7921State *s, uint64_t *us, int64_t *at)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t v = *us;
+
+    if (s->sniffing && *at) {
+        v += (now - *at) / SCALE_US * (s->sniff_ch > 14 ? 2 : 6) / 100;
+    }
+    *us = 0;
+    *at = now;
+    return MIN(v, 0xffffff);
+}
+
 /* what a register reads: what was written, but for these */
 static uint32_t mt7921_reg(MT7921State *s, uint32_t a)
 {
     switch (a) {
+    case 0x820e5000:                            /* RMAC's RFCR */
+        return s->rfcr;
+    case 0x820ed02c:                            /* MIB's SDR9: busy, us */
+        return air_mib(s, &s->air_busy, &s->air_busy_at);
+    case 0x820e53b8:                            /* RMAC's AIRTIME14: other
+                                                   BSSs', us */
+        return air_mib(s, &s->air_obss, &s->air_obss_at);
     case 0x70010200:                            /* its ID */
         return 0x7961;
     case 0x70010204:                            /* its revision */
@@ -2567,6 +2613,9 @@ static void mt7921_reg_write(MT7921State *s, uint32_t a, uint32_t v)
     g_hash_table_insert(s->regs, GUINT_TO_POINTER(a), GUINT_TO_POINTER(v));
     if (a == 0x70002600 && (old & 1) && !(v & 1)) {    /* WF_SUBSYS_RST, */
         wifi_reset(s);                                  /* pulsed */
+    }
+    if (a == 0x820e5000) {                      /* RMAC's RFCR */
+        s->rfcr = v;
     }
 }
 
@@ -2646,9 +2695,13 @@ static void wifi_reset(MT7921State *s)
     timer_del(s->beacon);
     timer_del(s->ap_reply);
     timer_del(s->eapol);
+    timer_del(s->air);
     s->sta_state = AP_NONE;
     s->sta_secure = false;
     s->sae_state = SAE_NONE;
+    s->sniffing = false;
+    s->devs = 0;
+    s->rfcr = 0;
 }
 
 static void scan_done(void *opaque)
@@ -2666,10 +2719,9 @@ static bool ap_on(MT7921State *s)
     return s->nic && qemu_get_queue(s->nic)->peer;
 }
 
-/* its networks: 0, open (2.4 GHz, 802.11n); 1, WPA2 beside it (with a
- * passphrase); 2, open on 5 GHz (802.11ax); 3, WPA3 beside that (the same
- * passphrase) */
-#define AP_NETS         4
+/* its networks (AP_NETS): 0, open (2.4 GHz, 802.11n); 1, WPA2 beside it
+ * (with a passphrase); 2, open on 5 GHz (802.11ax); 3, WPA3 beside that
+ * (the same passphrase) */
 #define AP_WPA2         1
 #define AP_5G           2
 #define AP_WPA3         3
@@ -2858,6 +2910,56 @@ static void aes_wrap(const uint8_t *kek, const uint8_t *in, int n,
  * 2; TXS0's BW 2), LDPC, the 0.8 us guard interval: 1201 Mbit/s) */
 #define RXV_HE_MCS11    (0x08000000 | 2 << 12 | 1 << 11 | 1 << 7 | 11)
 #define TXS_HE_MCS11    (2u << 29 | 1 << 10 | 8 << 6 | 11)
+/* ... and the other clients' (the air, below): HT MCS 7 on one stream,
+ * short GI (72.2 Mbit/s); HT MCS 4 (39); HE-MCS 9 and 7 on two streams at
+ * 80 MHz (1080.6, 720.6) */
+#define RXV_HT_MCS7     (0x02000000 | 1 << 15 | 7)
+#define RXV_HT_MCS4     (0x02000000 | 4)
+#define RXV_HE_MCS9     (0x08000000 | 2 << 12 | 1 << 11 | 1 << 7 | 9)
+#define RXV_HE_MCS7     (0x08000000 | 2 << 12 | 1 << 11 | 1 << 7 | 7)
+
+/* a frame's airtime, us: its preamble (legacy, HT, HE) and @n bytes at
+ * @rxv's rate */
+static uint32_t air_us(uint32_t rxv, int n)
+{
+    int mode = rxv >> 24 & 0xf;
+    uint32_t kbps;
+
+    switch (rxv) {
+    case RXV_HT_MCS15:
+        kbps = 144400;
+        break;
+    case RXV_HT_MCS7:
+        kbps = 72200;
+        break;
+    case RXV_HT_MCS4:
+        kbps = 39000;
+        break;
+    case RXV_HE_MCS11:
+        kbps = 1201000;
+        break;
+    case RXV_HE_MCS9:
+        kbps = 1080600;
+        break;
+    case RXV_HE_MCS7:
+        kbps = 720600;
+        break;
+    default:                                    /* OFDM, 6 Mbit/s */
+        kbps = 6000;
+        break;
+    }
+    return (mode >= 8 ? 48 : mode >= 2 ? 36 : 20) +
+           (uint64_t)n * 8000 / kbps;
+}
+
+/* ... counted, while the sniffer is on, as the channel busy */
+static void air_count(MT7921State *s, uint32_t rxv, int n)
+{
+    if (s->sniffing) {
+        s->air_busy += air_us(rxv, n);
+        s->air_obss += air_us(rxv, n);
+    }
+}
 
 /* a frame as the chip receives it, on 0x84: its RXD (type 2, group 3: the
  * rate, and RCPI 0x82 on two chains: -42 dBm), the channel of its
@@ -2870,13 +2972,15 @@ static void ap_rx_sec(MT7921State *s, const uint8_t *f, int n, int addr_type,
     uint8_t h[32] = { 0 };
     bool data = n >= 2 && (f[0] & 0x0c) == 0x08;
     int net = n >= 16 ? MAX(ap_net_of(s, f + 10), 0) : 0;
+    uint32_t rxv = !data || addr_type != 1 ? RXV_OFDM6 :
+                   ap_five(net) ? RXV_HE_MCS11 : RXV_HT_MCS15;
 
     stl_le_p(h, 0x10000000 | (32 + n));
     stl_le_p(h + 4, BIT(13) | (decrypted ? 4 << 16 : 0));  /* (CCMP) */
     stl_le_p(h + 12, ap_chan_of(s, net) << 8 | addr_type << 16);
-    stl_le_p(h + 24, !data || addr_type != 1 ? RXV_OFDM6 :
-                     ap_five(net) ? RXV_HE_MCS11 : RXV_HT_MCS15);
+    stl_le_p(h + 24, rxv);
     stl_le_p(h + 28, 0x8282);
+    air_count(s, rxv, n);
     wifi_in(s, 0, h, 32, f, n);
 }
 
@@ -3055,6 +3159,616 @@ static void ap_beacon(void *opaque)
         if (s->scan_nets & BIT(i)) {
             ap_beacon_of(s, i);
         }
+    }
+}
+
+/* ------------------------------------------- the air, as a monitor hears */
+
+/*
+ * In monitor mode (the firmware's sniffer, on the channel its config
+ * gives) the radio hears all that is on that channel, not only what is
+ * the station's: each network's beacon, every 102.4 ms, and the networks'
+ * clients at their work, as a monitor beside them would hear them. Each
+ * client has its own address (locally administered, as phones' are),
+ * signal and rate, and says what it is in its probes (WPS's element: its
+ * name, maker, model and kind; the TV's Wi-Fi Direct's):
+ *   - on the open 2.4 GHz network a phone streams video (the AP's bursts,
+ *     its Block Acks, its TCP ACKs), and a laptop browses, asleep between
+ *     pages (power save: null data), its mDNS to the network; it joins
+ *     (authentication, association) 15 s after the sniffer comes on and
+ *     leaves (disassociation) at 100 s, every two minutes;
+ *   - on the WPA2 one a speaker plays (video-class data; one in eight of
+ *     the AP's frames sent again);
+ *   - on the 5 GHz one a tablet downloads (HE-MCS 9, 80 MHz);
+ *   - on the WPA3 one a TV sleeps, waking every 30 s.
+ * Data on a network with a passphrase is protected: CCMP's header, then
+ * what passes for ciphertext. The AP's frames come at its signal (-42
+ * dBm). None of it comes while the sniffer is off (its SNIFFER command
+ * says so, or the driver has no device left: mt76 sends no SNIFFER off
+ * when the last monitor goes), and what the host is not taking (half the
+ * queue waiting) is not heard.
+ *
+ * The RX filter (RMAC's RFCR, 0x820e5000) is set up as a station's when
+ * the RAM firmware starts. SET_RX_FILTER's flags let in what they name
+ * (FCS failures, control frames, other BSSs) and its bit operations set
+ * and clear bits; a scan sets DROP_OTHER_UC (bit 18), which no flag
+ * clears. While it is set, unicast to other stations is dropped, the
+ * clients' to their AP and its to them: a register write clears it
+ * (FlipCTL's wifi-monitor claim does, through mt76's debugfs). Of its
+ * bits only that one is applied.
+ */
+#define AIR_TICK_NS     (10 * SCALE_MS)
+#define BEACON_NS       (102400 * SCALE_US)     /* 100 TU */
+#define RFCR_DROP_OTHER_UC BIT(18)
+/* a station's filter: STBC multicast, FCS failures, other versions, probe
+ * requests, filtered multicast, others' (by A3, A3 and A2 as BSSID),
+ * frame reports, reserved control frames, CTS, RTS, duplicates, other
+ * BSSs, other stations' unicast, other BSSs' TIMs, NDPAs, unwanted control
+ * frames: dropped */
+#define RFCR_STATION    (BIT(0) | BIT(1) | BIT(3) | BIT(4) | BIT(7) |      \
+                         BIT(8) | BIT(9) | BIT(10) | BIT(12) | BIT(13) |   \
+                         BIT(14) | BIT(15) | BIT(16) | BIT(17) |           \
+                         RFCR_DROP_OTHER_UC | BIT(19) | BIT(20) | BIT(21))
+
+/* SET_RX_FILTER: mode 1, its flags (FCSFAIL, CONTROL, OTHER_BSS: what each
+ * names let in, else dropped); mode 2, bits set (operation 1) or cleared
+ * (2) */
+static void rx_filter(MT7921State *s, const uint8_t *pl, int n)
+{
+    static const struct {
+        uint32_t fif, drops;
+    } let[] = {
+        { BIT(2), BIT(1) },
+        { BIT(5), BIT(13) | BIT(14) | BIT(15) | BIT(20) | BIT(21) },
+        { BIT(6), BIT(8) | BIT(9) | BIT(10) | BIT(17) | BIT(19) },
+    };
+
+    if (n < 17) {
+        return;
+    }
+    if (pl[4] == 1) {
+        for (int i = 0; i < ARRAY_SIZE(let); i++) {
+            if (ldl_le_p(pl + 8) & let[i].fif) {
+                s->rfcr &= ~let[i].drops;
+            } else {
+                s->rfcr |= let[i].drops;
+            }
+        }
+    } else if (pl[4] == 2 && pl[16] == 1) {
+        s->rfcr |= ldl_le_p(pl + 12);
+    } else if (pl[4] == 2 && pl[16] == 2) {
+        s->rfcr &= ~ldl_le_p(pl + 12);
+    }
+}
+
+enum { AIR_PHONE, AIR_LAPTOP, AIR_SPEAKER, AIR_TABLET, AIR_TV };
+enum { AIR_UP = 1, AIR_GROUP = 2, AIR_RETRY = 4 };
+
+typedef struct AirSta {
+    uint8_t mac[6];
+    int8_t net;                         /* its network */
+    int8_t dbm;                         /* its signal here */
+    uint32_t rxv;                       /* its frames' rate, and the AP's
+                                           to it */
+    uint16_t cat, sub;                  /* its kind: WPS's primary device
+                                           type */
+    const char *model;
+    int every_ms;                       /* how often it does something */
+} AirSta;
+
+static const AirSta air_stas[AIR_STAS] = {
+    [AIR_PHONE]   = { { 0x0a, 0x46, 0x4f, 0x45, 0x00, 0x01 }, 0, -55,
+                      RXV_HT_MCS7, 10, 5, "Phone", 200 },
+    [AIR_LAPTOP]  = { { 0x0a, 0x46, 0x4f, 0x45, 0x00, 0x02 }, 0, -63,
+                      RXV_HT_MCS15, 1, 5, "Laptop", 1000 },
+    [AIR_SPEAKER] = { { 0x0a, 0x46, 0x4f, 0x45, 0x00, 0x03 }, AP_WPA2, -71,
+                      RXV_HT_MCS4, 11, 2, "Speaker", 40 },
+    [AIR_TABLET]  = { { 0x0a, 0x46, 0x4f, 0x45, 0x00, 0x04 }, AP_5G, -58,
+                      RXV_HE_MCS9, 1, 9, "Tablet", 200 },
+    [AIR_TV]      = { { 0x0a, 0x46, 0x4f, 0x45, 0x00, 0x05 }, AP_WPA3, -66,
+                      RXV_HE_MCS7, 7, 1, "TV", 1000 },
+};
+
+/* extended capabilities, as a client's: BSS transition, interworking,
+ * operating mode notification */
+static const uint8_t air_ext_caps[] = { 127, 8, 0x04, 0, 0x08, 0x80, 0, 0,
+                                        0, 0x40 };
+
+/* network @i is on the sniffer's channel */
+static bool air_here(MT7921State *s, int i)
+{
+    return ap_on(s) && ap_net_on(s, i) && ap_chan_of(s, i) == s->sniff_ch;
+}
+
+static uint8_t air_byte(MT7921State *s)
+{
+    s->air_rand = s->air_rand * 1103515245 + 12345;
+    return s->air_rand >> 16;
+}
+
+/* a frame's header (no duration), @seq's next number */
+static int air_hdr(uint8_t *f, uint16_t fc, const uint8_t *a1,
+                   const uint8_t *a2, const uint8_t *a3, uint16_t *seq)
+{
+    stw_le_p(f, fc);
+    stw_le_p(f + 2, 0);
+    memcpy(f + 4, a1, 6);
+    memcpy(f + 10, a2, 6);
+    memcpy(f + 16, a3, 6);
+    stw_le_p(f + 22, (*seq)++ << 4);
+    return 24;
+}
+
+/* a frame the sniffer hears, at @rxv's rate and about @dbm (a decibel or
+ * two either way; on two chains, which mt76 makes 3 dB more), its address
+ * type addr1's (0: unicast to another station) */
+static void air_rx(MT7921State *s, const uint8_t *f, int n, uint32_t rxv,
+                   int dbm)
+{
+    uint8_t h[32] = { 0 };
+    int type = !(f[4] & 1) ? !memcmp(f + 4, s->wifi_mac, 6) :
+               memcmp(f + 4, bcast, 6) ? 2 : 3;
+    int rcpi = 2 * (dbm + air_byte(s) % 5 - 2 - 3) + 220;
+
+    air_count(s, rxv, n);
+    if (!type && (s->rfcr & RFCR_DROP_OTHER_UC)) {
+        return;                                 /* (filtered out) */
+    }
+    stl_le_p(h, 0x10000000 | (32 + n));
+    stl_le_p(h + 4, BIT(13));
+    stl_le_p(h + 12, s->sniff_ch << 8 | type << 16);
+    stl_le_p(h + 24, rxv);
+    stl_le_p(h + 28, rcpi << 8 | rcpi);
+    wifi_in(s, 0, h, 32, f, n);
+}
+
+/* an MSDU on an open network, @len bytes: IPv4 in LLC/SNAP, TCP between
+ * client @c (192.168.46.10 on) and a server (203.0.113.80, of the
+ * documentation's range), or (@group) the client's mDNS to its group */
+static int air_msdu(int c, uint8_t *p, int len, bool up, bool group)
+{
+    static const uint8_t snap[8] = { 0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0 };
+    const uint8_t me[4] = { 192, 168, 46, 10 + c };
+    const uint8_t server[4] = { 203, 0, 113, 80 };
+    const uint8_t mdns[4] = { 224, 0, 0, 251 };
+    int ip = MAX(len, 48) - 8;
+    uint8_t *q = p + 8;
+    uint32_t sum = 0;
+
+    memset(p, 0, ip + 8);
+    memcpy(p, snap, 8);
+    q[0] = 0x45;
+    stw_be_p(q + 2, ip);
+    q[8] = group ? 255 : 64;
+    q[9] = group ? 17 : 6;
+    memcpy(q + 12, up || group ? me : server, 4);
+    memcpy(q + 16, group ? mdns : up ? server : me, 4);
+    for (int i = 0; i < 20; i += 2) {
+        sum += lduw_be_p(q + i);
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    stw_be_p(q + 10, ~(sum + (sum >> 16)));
+    if (group) {
+        stw_be_p(q + 20, 5353);
+        stw_be_p(q + 22, 5353);
+        stw_be_p(q + 24, ip - 20);
+    } else {
+        stw_be_p(q + 20, up ? 50000 + c : 443);
+        stw_be_p(q + 22, up ? 443 : 50000 + c);
+        q[32] = 0x50;
+        q[33] = 0x10;                           /* (ACK) */
+        stw_be_p(q + 34, 0xffff);
+    }
+    return ip + 8;
+}
+
+/* QoS data (@tid's) of client @c's: to its AP (AIR_UP) or from it; to a
+ * group (AIR_GROUP: its mDNS, the AP's relay of it); or sent again
+ * (AIR_RETRY: the last, its Retry bit set). Its MSDU @len bytes, on a
+ * network with a passphrase protected */
+static void air_data(MT7921State *s, int c, int how, int len, int tid)
+{
+    static const uint8_t mdns[6] = { 0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb };
+    const AirSta *a = &air_stas[c];
+    const uint8_t *bssid = ap_bssid(s, a->net);
+    bool up = how & AIR_UP, group = how & AIR_GROUP;
+    uint16_t *seq = up ? &s->air_seq[c] : &s->ap_seq;
+    uint8_t f[1600];
+    int n;
+
+    if (how & AIR_RETRY) {
+        (*seq)--;
+    }
+    n = up ? air_hdr(f, 0x0188, bssid, a->mac, group ? mdns : bssid, seq) :
+        air_hdr(f, 0x0288, group ? mdns : a->mac, bssid,
+                group ? a->mac : bssid, seq);
+    f[1] |= how & AIR_RETRY ? 0x08 : 0;
+    stw_le_p(f + n, tid);                       /* its QoS control */
+    n += 2;
+    len = MIN(len, 1500);
+    if (ap_secure(a->net)) {
+        uint64_t pn = how & AIR_RETRY ? s->air_pn[c] : ++s->air_pn[c];
+
+        f[1] |= 0x40;
+        f[n] = pn;
+        f[n + 1] = pn >> 8;
+        f[n + 2] = 0;
+        f[n + 3] = 0x20;                        /* (ExtIV, key 0) */
+        stl_le_p(f + n + 4, pn >> 16);
+        n += 8;
+        for (int i = 0; i < len + 8; i++) {     /* (and its MIC) */
+            f[n++] = air_byte(s);
+        }
+    } else {
+        n += air_msdu(c, f + n, len, up, group);
+    }
+    air_rx(s, f, n, group && !up ? RXV_OFDM6 : a->rxv, up ? a->dbm : -42);
+}
+
+/* a Block Ack (compressed, @tid's) of client @c's to its AP (@up), or of
+ * the AP's to it */
+static void air_ba(MT7921State *s, int c, bool up, int tid)
+{
+    const AirSta *a = &air_stas[c];
+    const uint8_t *bssid = ap_bssid(s, a->net);
+    uint8_t f[28] = { 0x94 };
+
+    memcpy(f + 4, up ? bssid : a->mac, 6);
+    memcpy(f + 10, up ? a->mac : bssid, 6);
+    stw_le_p(f + 16, tid << 12 | BIT(2));
+    stw_le_p(f + 18, (uint16_t)((up ? s->ap_seq : s->air_seq[c]) - 8) << 4);
+    memset(f + 20, 0xff, 8);
+    air_rx(s, f, sizeof(f), RXV_OFDM6, up ? a->dbm : -42);
+}
+
+/* client @c's null data: awake, or asleep from now on (its power
+ * management bit) */
+static void air_null(MT7921State *s, int c, bool asleep)
+{
+    const AirSta *a = &air_stas[c];
+    const uint8_t *bssid = ap_bssid(s, a->net);
+    uint8_t f[24];
+
+    air_hdr(f, 0x0148 | (asleep ? 0x1000 : 0), bssid, a->mac, bssid,
+            &s->air_seq[c]);
+    air_rx(s, f, sizeof(f), RXV_OFDM6, a->dbm);
+}
+
+/* a WPS attribute: a string */
+static int air_wps_str(uint8_t *e, uint16_t type, const char *str)
+{
+    int l = strlen(str);
+
+    stw_be_p(e, type);
+    stw_be_p(e + 2, l);
+    memcpy(e + 4, str, l);
+    return 4 + l;
+}
+
+/* WPS's element, as a client's probe or association request has it: its
+ * name ("FlipperOneEmu" and its model), maker, model and kind */
+static int air_wps(const AirSta *a, bool five, uint8_t *e)
+{
+    static const uint8_t head[] = {
+        221, 0, 0x00, 0x50, 0xf2, 0x04,
+        0x10, 0x4a, 0, 1, 0x10,                 /* version 1.0 */
+        0x10, 0x3a, 0, 1, 0x00,                 /* an enrollee, asking */
+        0x10, 0x08, 0, 2, 0x00, 0x80,           /* push button */
+        0x10, 0x02, 0, 2, 0, 0,                 /* not associated */
+        0x10, 0x09, 0, 2, 0, 0,                 /* no error */
+        0x10, 0x12, 0, 2, 0, 0,                 /* the default password */
+    };
+    char name[32];
+    int n = sizeof(head);
+
+    memcpy(e, head, n);
+    stw_be_p(e + n, 0x1054);                    /* its primary device type */
+    stw_be_p(e + n + 2, 8);
+    stw_be_p(e + n + 4, a->cat);
+    memcpy(e + n + 6, (const uint8_t[]){ 0x00, 0x50, 0xf2, 0x04 }, 4);
+    stw_be_p(e + n + 10, a->sub);
+    n += 12;
+    stw_be_p(e + n, 0x103c);                    /* its band */
+    stw_be_p(e + n + 2, 1);
+    e[n + 4] = five ? 2 : 1;
+    n += 5;
+    snprintf(name, sizeof(name), "FlipperOneEmu %s", a->model);
+    n += air_wps_str(e + n, 0x1021, "FlipperOneEmu");
+    n += air_wps_str(e + n, 0x1023, a->model);
+    n += air_wps_str(e + n, 0x1024, "1");
+    n += air_wps_str(e + n, 0x1011, name);
+    e[1] = n - 2;
+    return n;
+}
+
+/* Wi-Fi Direct's element, as the TV's probe has it: its capability, and
+ * its device info (its address, config methods, kind and name) */
+static int air_p2p(const AirSta *a, uint8_t *e)
+{
+    char name[32];
+    int l = snprintf(name, sizeof(name), "FlipperOneEmu %s", a->model);
+    int n = 6;
+
+    memcpy(e, (const uint8_t[]){ 221, 0, 0x50, 0x6f, 0x9a, 0x09 }, 6);
+    e[n++] = 2;                                 /* capability: the device's, */
+    stw_le_p(e + n, 2);                         /* the group's */
+    e[n + 2] = 0x25;
+    e[n + 3] = 0x00;
+    n += 4;
+    e[n++] = 13;                                /* device info */
+    stw_le_p(e + n, 6 + 2 + 8 + 1 + 4 + l);
+    n += 2;
+    memcpy(e + n, a->mac, 6);
+    stw_be_p(e + n + 6, 0x0188);                /* (display, PBC, keypad) */
+    stw_be_p(e + n + 8, a->cat);
+    memcpy(e + n + 10, (const uint8_t[]){ 0x00, 0x50, 0xf2, 0x04 }, 4);
+    stw_be_p(e + n + 14, a->sub);
+    e[n + 16] = 0;                              /* (no secondary kinds) */
+    n += 17;
+    n += air_wps_str(e + n, 0x1011, name);
+    e[1] = n - 2;
+    return n;
+}
+
+/* client @c's probe request (for @ssid, or any network): its rates and
+ * capabilities, and what it is (WPS's element; the TV's Wi-Fi Direct's) */
+static void air_probe(MT7921State *s, int c, const char *ssid)
+{
+    const AirSta *a = &air_stas[c];
+    bool five = ap_five(a->net);
+    int l = ssid ? MIN(strlen(ssid), 32) : 0;
+    uint8_t f[512];
+    int n = air_hdr(f, 0x0040, bcast, a->mac, bcast, &s->air_seq[c]);
+
+    f[n++] = 0;
+    f[n++] = l;
+    if (l) {
+        memcpy(f + n, ssid, l);
+        n += l;
+    }
+    memcpy(f + n, five ? ap_rates5 : ap_rates, sizeof(ap_rates));
+    n += sizeof(ap_rates);
+    if (!five) {
+        memcpy(f + n, ap_xrates, sizeof(ap_xrates));
+        n += sizeof(ap_xrates);
+        f[n++] = 3;                             /* its channel */
+        f[n++] = 1;
+        f[n++] = s->sniff_ch;
+    }
+    memcpy(f + n, ht_cap_ie, sizeof(ht_cap_ie));
+    n += sizeof(ht_cap_ie);
+    if (five) {
+        memcpy(f + n, vht_cap_ie, sizeof(vht_cap_ie));
+        n += sizeof(vht_cap_ie);
+    }
+    memcpy(f + n, air_ext_caps, sizeof(air_ext_caps));
+    n += sizeof(air_ext_caps);
+    n += c == AIR_TV ? air_p2p(a, f + n) : air_wps(a, five, f + n);
+    air_rx(s, f, n, RXV_OFDM6, a->dbm);
+}
+
+/* the laptop joining the open 2.4 GHz network: authentication (open
+ * system) and the AP's answer, its association request (its rates and
+ * capabilities, WMM's, WPS's element) and the AP's answer; or leaving it
+ * (disassociated: leaving) */
+static void air_join(MT7921State *s, int c, bool join)
+{
+    static const uint8_t wmm_info[] = { 221, 7, 0x00, 0x50, 0xf2, 2, 0, 1,
+                                        0 };
+    const AirSta *a = &air_stas[c];
+    const uint8_t *bssid = ap_bssid(s, a->net);
+    int l = MIN(strlen(s->ap_ssid), 32);
+    uint8_t f[512];
+    int n;
+
+    if (!join) {
+        n = air_hdr(f, 0x00a0, bssid, a->mac, bssid, &s->air_seq[c]);
+        stw_le_p(f + n, 8);
+        air_rx(s, f, n + 2, RXV_OFDM6, a->dbm);
+        return;
+    }
+    for (int i = 0; i < 2; i++) {               /* open system: 1, 2 */
+        n = i ? air_hdr(f, 0x00b0, a->mac, bssid, bssid, &s->ap_seq) :
+                air_hdr(f, 0x00b0, bssid, a->mac, bssid, &s->air_seq[c]);
+        stw_le_p(f + n, 0);
+        stw_le_p(f + n + 2, i + 1);
+        stw_le_p(f + n + 4, 0);
+        air_rx(s, f, n + 6, RXV_OFDM6, i ? -42 : a->dbm);
+    }
+    n = air_hdr(f, 0x0000, bssid, a->mac, bssid, &s->air_seq[c]);
+    stw_le_p(f + n, ap_capab(a->net));
+    stw_le_p(f + n + 2, 10);                    /* its listen interval */
+    n += 4;
+    f[n++] = 0;
+    f[n++] = l;
+    memcpy(f + n, s->ap_ssid, l);
+    n += l;
+    memcpy(f + n, ap_rates, sizeof(ap_rates));
+    n += sizeof(ap_rates);
+    memcpy(f + n, ap_xrates, sizeof(ap_xrates));
+    n += sizeof(ap_xrates);
+    memcpy(f + n, ht_cap_ie, sizeof(ht_cap_ie));
+    n += sizeof(ht_cap_ie);
+    memcpy(f + n, air_ext_caps, sizeof(air_ext_caps));
+    n += sizeof(air_ext_caps);
+    memcpy(f + n, wmm_info, sizeof(wmm_info));
+    n += sizeof(wmm_info);
+    n += air_wps(a, false, f + n);
+    air_rx(s, f, n, RXV_OFDM6, a->dbm);
+    n = air_hdr(f, 0x0010, a->mac, bssid, bssid, &s->ap_seq);
+    stw_le_p(f + n, ap_capab(a->net));
+    stw_le_p(f + n + 2, 0);                     /* success */
+    stw_le_p(f + n + 4, 0xc000 | (c + 2));      /* its AID */
+    n += 6;
+    memcpy(f + n, ap_rates, sizeof(ap_rates));
+    n += sizeof(ap_rates);
+    memcpy(f + n, ap_xrates, sizeof(ap_xrates));
+    n += sizeof(ap_xrates);
+    n += ap_ht_ies(s, a->net, f + n);
+    air_rx(s, f, n, RXV_OFDM6, -42);
+}
+
+/* what client @c does, the @k-th time (every_ms apart) */
+static void air_do(MT7921State *s, int c, uint32_t k)
+{
+    uint32_t t;
+
+    switch (c) {
+    case AIR_PHONE:             /* video, every 200 ms: the AP's burst, its
+                                   Block Ack, two TCP ACKs, the AP's; a
+                                   probe every 10 s, the first at 5 s */
+        for (int i = 0; i < 6; i++) {
+            air_data(s, c, 0, 1460, 0);
+        }
+        air_ba(s, c, true, 0);
+        air_data(s, c, AIR_UP, 60, 0);
+        air_data(s, c, AIR_UP, 60, 0);
+        air_ba(s, c, false, 0);
+        if (k % 50 == 25) {
+            air_probe(s, c, NULL);
+        }
+        break;
+    case AIR_LAPTOP:            /* every second, two minutes round: joined
+                                   from 15 s to 100 s, probing else; a page
+                                   every 4 s (awake, its requests, the
+                                   AP's answer in two bursts, asleep a
+                                   second later), its mDNS every 10 s */
+        t = k % 120;
+        if (t == 15 || t == 100) {
+            air_join(s, c, t == 15);
+        } else if (t < 15 || t > 100) {
+            if (t % 5 == 0 || t == 13) {
+                air_probe(s, c, t == 13 ? s->ap_ssid : NULL);
+            }
+            break;
+        }
+        if (t % 4 == 3) {
+            air_null(s, c, false);
+            air_data(s, c, AIR_UP, 420, 0);
+            air_data(s, c, AIR_UP, 380, 0);
+            for (int b = 0; b < 2; b++) {
+                for (int i = 0; i < 8; i++) {
+                    air_data(s, c, 0, 1460, 0);
+                }
+                air_ba(s, c, true, 0);
+            }
+            air_data(s, c, AIR_UP, 60, 0);
+            air_ba(s, c, false, 0);
+        } else if (t % 4 == 0) {
+            air_null(s, c, true);
+        }
+        if (t % 10 == 5) {
+            air_data(s, c, AIR_UP | AIR_GROUP, 180, 0);
+            air_data(s, c, AIR_GROUP, 180, 0);
+        }
+        break;
+    case AIR_SPEAKER:           /* music, every 40 ms: the AP's frame (one
+                                   in eight sent again), its Block Ack
+                                   every fifth, its own every tenth; a
+                                   probe every 10 s, the first at 7 s */
+        air_data(s, c, 0, 640, 5);
+        if (k % 8 == 7) {
+            air_data(s, c, AIR_RETRY, 640, 5);
+        }
+        if (k % 5 == 4) {
+            air_ba(s, c, true, 5);
+        }
+        if (k % 10 == 9) {
+            air_data(s, c, AIR_UP, 120, 5);
+        }
+        if (k % 250 == 175) {
+            air_probe(s, c, NULL);
+        }
+        break;
+    case AIR_TABLET:            /* a download, every 200 ms: the AP's burst
+                                   of ten, its Block Ack, three TCP ACKs,
+                                   the AP's; a probe every 10 s, the first
+                                   at 8 s */
+        for (int i = 0; i < 10; i++) {
+            air_data(s, c, 0, 1460, 0);
+        }
+        air_ba(s, c, true, 0);
+        for (int i = 0; i < 3; i++) {
+            air_data(s, c, AIR_UP, 60, 0);
+        }
+        air_ba(s, c, false, 0);
+        if (k % 50 == 40) {
+            air_probe(s, c, NULL);
+        }
+        break;
+    case AIR_TV:                /* asleep, every 30 s awake (the first at
+                                   4 s): the AP's four frames, its Block
+                                   Ack, one of its own, asleep again; its
+                                   probe 5 s later */
+        t = k % 30;
+        if (t == 4) {
+            air_null(s, c, false);
+            for (int i = 0; i < 4; i++) {
+                air_data(s, c, 0, 1200, 0);
+            }
+            air_ba(s, c, true, 0);
+            air_data(s, c, AIR_UP, 200, 0);
+            air_null(s, c, true);
+        } else if (t == 9) {
+            air_probe(s, c, NULL);
+        }
+        break;
+    }
+}
+
+static void air_tick(void *opaque)
+{
+    MT7921State *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool heard = g_queue_get_length(&s->wq[0]) < WIFI_Q_MAX / 2;
+
+    if (heard == s->air_deaf) {
+        qemu_log("mt7921: the sniffer's frames %s (%u waiting)\n",
+                 heard ? "taken again" : "not taken: none heard until they are",
+                 g_queue_get_length(&s->wq[0]));
+        s->air_deaf = !heard;
+    }
+    for (int i = 0; i < AP_NETS; i++) {
+        if (air_here(s, i) && now >= s->air_beacon[i]) {
+            if (heard) {
+                ap_beacon_of(s, i);
+            }
+            s->air_beacon[i] = MAX(s->air_beacon[i] + BEACON_NS, now);
+        }
+    }
+    for (int c = 0; c < AIR_STAS; c++) {
+        if (now >= s->air_next[c]) {
+            if (heard && air_here(s, air_stas[c].net)) {
+                air_do(s, c, s->air_n[c]);
+            }
+            s->air_n[c]++;
+            s->air_next[c] = MAX(s->air_next[c] +
+                                 air_stas[c].every_ms * SCALE_MS, now);
+        }
+    }
+    timer_mod(s->air, now + AIR_TICK_NS);
+}
+
+/* the sniffer on or off, or on another channel: its air on (the clients
+ * from the start, the first time) or off */
+static void air_update(MT7921State *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->sniffing || !s->sniff_ch || !ap_on(s)) {
+        timer_del(s->air);
+        return;
+    }
+    for (int i = 0; i < AP_NETS; i++) {         /* (each in its own time) */
+        s->air_beacon[i] = now + (11 + 23 * i) * SCALE_MS;
+    }
+    if (!timer_pending(s->air)) {
+        for (int c = 0; c < AIR_STAS; c++) {
+            s->air_next[c] = now + (3 + 7 * c) * SCALE_MS;
+            s->air_n[c] = 0;
+        }
+        s->air_busy_at = s->air_obss_at = now;
+        timer_mod(s->air, now + AIR_TICK_NS);
     }
 }
 
@@ -3565,6 +4279,7 @@ static void wifi_legacy(MT7921State *s, uint8_t cid, uint8_t seq,
     case 0x02:                                  /* FW_START_REQ: running */
         wifi_event(s, 0x01, seq, 0, NULL, 0);
         s->conn_on_misc = (s->conn_on_misc & ~3) | 3;
+        s->rfcr = RFCR_STATION;
         break;
     default:
         wifi_unknown("legacy", cid, n);
@@ -3590,6 +4305,8 @@ static void wifi_ce(MT7921State *s, uint8_t cid, bool set, uint8_t seq,
         }
         break;
     case 0x03:                                  /* START_HW_SCAN: the */
+        s->rfcr |= RFCR_DROP_OTHER_UC;          /* (the RX filter as it
+                                                   leaves it) */
         s->scan_nets = 0;                       /* beacons in it of the */
         for (int i = 0; i < AP_NETS; i++) {     /* networks on its channels */
             if (ap_on(s) && ap_net_on(s, i) &&
@@ -3608,6 +4325,8 @@ static void wifi_ce(MT7921State *s, uint8_t cid, bool set, uint8_t seq,
         timer_del(s->scan);
         break;
     case 0x0a:                                  /* SET_RX_FILTER */
+        rx_filter(s, pl, n);
+        break;
     case 0x0f:                                  /* SET_CHAN_DOMAIN */
     case 0x17:                                  /* SET_BSS_ABORT */
     case 0x1d:                                  /* SET_EDCA_PARMS */
@@ -3680,7 +4399,26 @@ static void wifi_uni(MT7921State *s, uint16_t cid, uint8_t seq,
             wifi_event_opt(s, 0x27, 0, 0x04, 0, g, sizeof(g));
         }
         break;
-    case 0x01:                                  /* DEV_INFO_UPDATE */
+    case 0x01:                                  /* DEV_INFO_UPDATE: a device
+                                                   (an own MAC) on or off */
+        if (n >= 9 && lduw_le_p(pl + 4) == 0) {         /* (ACTIVE) */
+            if (pl[8]) {
+                s->devs |= BIT(pl[0] & 31);
+            } else {
+                s->devs &= ~BIT(pl[0] & 31);
+            }
+            if (!s->devs && s->sniffing) {      /* (the model's: with none
+                                                   left, none to hear for;
+                                                   mt76 sends no SNIFFER
+                                                   off when the last
+                                                   monitor goes) */
+                s->sniffing = false;
+                qemu_log("mt7921: the sniffer off\n");
+                air_update(s);
+            }
+        }
+        wifi_event(s, 0x01, seq, 0, r, 8);
+        break;
     case 0x02:                                  /* BSS_INFO_UPDATE */
     case 0x03:                                  /* STA_REC_UPDATE */
     case 0x05:                                  /* SUSPEND */
@@ -3688,9 +4426,33 @@ static void wifi_uni(MT7921State *s, uint16_t cid, uint8_t seq,
     case 0x07:                                  /* HIF_CTRL */
         wifi_event(s, 0x01, seq, 0, r, 8);
         break;
-    case 0x24:                                  /* SNIFFER */
+    case 0x24: {                                /* SNIFFER: on or off (tag
+                                                   0), its channel (1) */
+        bool was = s->sniffing;
+        uint8_t ch = s->sniff_ch;
+
+        for (int o = 4; o + 4 <= n;) {
+            int tag = lduw_le_p(pl + o), len = lduw_le_p(pl + o + 2);
+
+            if (len < 4 || o + len > n) {
+                break;
+            }
+            if (tag == 0 && len >= 5) {
+                s->sniffing = pl[o + 4];
+            } else if (tag == 1 && len >= 9) {
+                s->sniff_ch = pl[o + 8];
+            }
+            o += len;
+        }
+        if (s->sniffing && s->sniff_ch && (!was || s->sniff_ch != ch)) {
+            qemu_log("mt7921: the sniffer on, on channel %d\n", s->sniff_ch);
+        } else if (was && !s->sniffing) {
+            qemu_log("mt7921: the sniffer off\n");
+        }
+        air_update(s);
         wifi_event(s, 0x01, seq, 0, NULL, 0);
         break;
+    }
     default:
         wifi_unknown("UNI", cid, n);
         wifi_event(s, 0x01, seq, 0, r, 8);
@@ -3896,9 +4658,12 @@ void mt7921_power(USBDevice *dev, bool on)
         timer_del(s->beacon);
         timer_del(s->ap_reply);
         timer_del(s->eapol);
+        timer_del(s->air);
         s->sta_state = AP_NONE;
         s->sta_secure = false;
         s->sae_state = SAE_NONE;
+        s->sniffing = false;
+        s->devs = 0;
         return;
     }
     /* a cold chip: no patch, Bluetooth off, the Wi-Fi's MCU unpowered */
@@ -3964,6 +4729,8 @@ static void mt7921_realize(USBDevice *dev, Error **errp)
     s->scan = timer_new_ns(QEMU_CLOCK_VIRTUAL, scan_done, s);
     s->beacon = timer_new_ns(QEMU_CLOCK_VIRTUAL, ap_beacon, s);
     s->ap_reply = timer_new_ns(QEMU_CLOCK_VIRTUAL, ap_reply_now, s);
+    s->air = timer_new_ns(QEMU_CLOCK_VIRTUAL, air_tick, s);
+    s->air_rand = 1;
     s->ap_pending = g_byte_array_new();
     s->regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_queue_init(&s->wq[0]);

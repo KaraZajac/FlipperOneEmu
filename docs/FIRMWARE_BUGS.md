@@ -38,6 +38,7 @@ keeps its row, with the build that fixed it.
 | OS-08 | FlipCTL's 5G Modem page never shows the link's rate (`Link`): it reads `/sys/class/net/IFACE/speed` for the modem's interface, which qmi_wwan, the QMI modem's driver, never has (EINVAL) | Flipper OS 2501 | a row always empty | no |
 | OS-09 | A monitor on the HDMI or DP port stays black: the boot entries still map every console to fb1 (`fbcon=map:1`), but the Flipper's own screen no longer has a framebuffer, so HDMI/DP's is fb0 and there is no fb1 | Flipper OS 2505 | no console on HDMI/DP | no |
 | OS-10 | A Bluetooth speaker or headphones never connect (`br-connection-profile-unavailable`): WirePlumber registers no A2DP endpoints, because its Bluetooth monitor waits for the user's seat to be active, and since FlipCTL runs outside a login session no session has a seat | Flipper OS 2505 | no Bluetooth audio | no |
+| OS-11 | FlipCTL's monitor for the Wi-Fi Scanner hears nothing on most channels: its claim makes NetworkManager's Wi-Fi interface the monitor, and that interface keeps the channel it was last connected on, so mac80211 drops every frame heard on any other | Flipper OS 2505 | an app's monitor deaf | no |
 
 ### FW-01: the main bus after a NACK, with words still queued
 
@@ -528,3 +529,35 @@ keeps its row, with the build that fixed it.
   `main-systemwide` and `main-embedded` profiles do (through their
   `mixin.systemwide-session`).
 - **Log:** entry 131.
+
+### OS-11: a monitor made of the Wi-Fi interface hears only its last network's channel
+
+- **What happens:** the Wi-Fi interface is connected to a network on channel 36 (in the
+  emulator, `run --wifi`'s FlipperOneEmu-5G), then made a monitor as FlipCTL's
+  `wifi-monitor` claim makes it: NetworkManager lets go, then `iw dev W set type
+  monitor` with its flags. Tuned to channel 6, it hears nothing: its packet counter
+  stays where it is. Tuned back to channel 36, it hears that channel's frames.
+  - A monitor interface made anew (`iw phy phy0 interface add mon0 type monitor`)
+    hears channel 6.
+- **Why:** mac80211 (`net/mac80211/rx.c`, `ieee80211_rx_monitor`) skips a monitor
+  interface whose own channel (`vif.bss_conf.chanreq.oper`) is not the frame's. A
+  monitor made anew has none, which lets everything pass.
+  - One made by changing an interface's type keeps the station's last channel. The
+    change of type (`ieee80211_setup_sdata`) clears the interface's type-specific
+    state, not its BSS configuration.
+  - Tuning the monitor does not change it either: set to channel 6 (`iw dev W set
+    channel 6`, which `iw dev W info` then shows), it still filters by channel 36.
+  - So the claim's monitor hears only the channel the Flipper was last connected on.
+    The Wi-Fi Scanner, watching a network on another channel, gets none of its
+    frames. An interface never connected since it was made hears them all.
+- **What of the emulator is in its path:** each frame's channel, which the chip's RXD
+  gives and from which mt76 makes the frequency the filter compares, as a chip on
+  that channel would.
+- **Seen on:** Flipper OS build 2505 (kernel 7.4.0-rc4-g3688a6740e11, FlipCTL
+  5339d64), in the emulator. Not tried on a real Flipper One, where the same mac80211
+  should drop the same frames.
+- **A fix, for FlipCTL:** make a monitor interface of its own for the claim (`iw phy
+  PHY interface add NAME type monitor flags ...`), as its release already makes the
+  managed interface anew. For the kernel: clear the interface's channel when its type
+  changes.
+- **Log:** entry 132.

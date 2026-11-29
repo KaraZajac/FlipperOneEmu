@@ -44,7 +44,12 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   answers, its data at 802.11n's MCS 15), then its WPA2 one (the 4-way
   handshake), its 5 GHz one (802.11ax: 80 MHz, HE-MCS 11 both ways) and
   its WPA3 one (SAE, management frames protected; a wrong passphrase
-  refused);
+  refused); in monitor mode, as FlipCTL's wifi-monitor claim makes it for
+  the Wi-Fi Scanner app, it hears the networks' beacons, and once the RX
+  filter lets other stations' unicast in (through mt76's debugfs, as the
+  claim does) their clients at their work, each at its signal and rate and
+  named by its WPS (scripts/wifi_sniff.py reads them as the app does); on
+  5 GHz the same at HE rates, the channel's survey busy;
   with its rfkill blocked the chip leaves USB, unblocked it comes back cold;
   each Ethernet port
   has its RTL8211F, and with passt installed port 1 is on this PC's network
@@ -401,6 +406,26 @@ def png_pixels(path, points):
         rows.append(line)
         prev = line
     return [tuple(rows[y][x * bpp:x * bpp + 3]) for x, y in points]
+
+
+def sniffed(lines):
+    """scripts/wifi_sniff.py's findings: by kind, then address (and what)"""
+    s = {"from": {}, "to": {}, "name": {}, "signal": {}, "bss": {},
+         "beacons": {}, "rate": {}, "freq": []}
+    for line in lines or []:
+        w = line.split(" ")
+        try:
+            if w[0] == "from" and len(w) == 4:
+                s["from"][w[1], w[2]] = int(w[3])
+            elif w[0] in ("to", "signal", "beacons", "rate") and len(w) == 3:
+                s[w[0]][w[1]] = int(w[2])
+            elif w[0] in ("name", "bss") and len(w) >= 3:
+                s[w[0]][w[1]] = " ".join(w[2:])
+            elif w[0] == "freq" and len(w) == 2:
+                s["freq"].append(int(w[1]))
+        except ValueError:
+            pass
+    return s
 
 
 def sbc_tone(path):
@@ -860,6 +885,112 @@ def checks(check, d, out, first_boot, off, net):
         check("... where a wrong passphrase fails (SAE's confirm refused)",
               len(wrong) == 2 and wrong[0] != "0" and wrong[1].isdigit() and
               int(wrong[1]) >= 1, str(wrong))
+        # monitor mode for the Wi-Fi Scanner app, as FlipCTL's wifi-monitor
+        # claim makes it (FCS failures, control frames, other BSSs; the RX
+        # filter through mt76's debugfs), but on an interface of its own,
+        # mon0: OS-11, a monitor made of NetworkManager's interface keeps
+        # the channel that was last connected on, and mac80211 drops what
+        # it hears on any other (here, after the joins above, all of channel
+        # 6). On channel 6, what it hears read off a packet socket, as the
+        # app does (scripts/wifi_sniff.py, sent in over the console). The RX
+        # filter still drops unicast between other stations (DROP_OTHER_UC,
+        # a scan's): the networks' beacons only, and group frames. Cleared,
+        # as the claim does: the clients at their work (the laptop joins 15 s
+        # after the monitor comes up, within the 15 s heard however long the
+        # steps before took; each client probes every 10 s). Then 5 GHz at
+        # 80 MHz; mon0 gone, the sniffer off, and the interface
+        # NetworkManager's again, the networks joined forgotten (for a card
+        # kept after this run)
+        blob = base64.b64encode((ROOT / "scripts" / "wifi_sniff.py")
+                                .read_bytes()).decode()
+        con.run("rm -f /tmp/sniff.b64", 30)
+        for k in range(0, len(blob), 2000):
+            con.run(f"echo {blob[k:k + 2000]} >> /tmp/sniff.b64", 30)
+        w, dbg = "wlx000ce7464f02", "/sys/kernel/debug/ieee80211/phy0/mt76"
+        ap = "02:0c:e7:46:4f:a"
+        phone, laptop, speaker, tablet = (f"0a:46:4f:45:00:0{i}"
+                                          for i in range(1, 5))
+        mark = len(text_of(qlog))
+        mon = con.run(
+            f"base64 -d /tmp/sniff.b64 > /tmp/wifi_sniff.py; sudo nmcli dev "
+            f"set {w} managed no; sudo ip link set {w} down; sudo iw phy phy0 "
+            f"interface add mon0 type monitor flags fcsfail control "
+            f"otherbss; sudo ip link set mon0 up; sudo iw dev mon0 set "
+            f"channel 6; iw dev mon0 info | grep -o 'type monitor'; echo "
+            f"$((0x820e5000)) | sudo tee {dbg}/regidx >/dev/null; echo $(( "
+            f"$(sudo cat {dbg}/regval) >> 18 & 1 )); sudo python3 "
+            f"/tmp/wifi_sniff.py mon0 2", 60) or []
+        first = sniffed(mon[2:])
+        check("... in monitor mode, as FlipCTL's wifi-monitor claim makes it "
+              "but on an interface of its own (OS-11; channel 6), the RX "
+              "filter dropping other stations' unicast (DROP_OTHER_UC, a "
+              "scan's): its two networks' beacons, about ten a second each, "
+              "and no unicast data",
+              mon[:2] == ["type monitor", "1"] and
+              wait_text(qlog, r"mt7921: the sniffer on, on channel 6", 5,
+                        mark) and
+              first["bss"].get(ap + "0") == "FlipperOneEmu" and
+              first["bss"].get(ap + "1") == "FlipperOneEmu-WPA2" and
+              all(14 <= first["beacons"].get(ap + x, 0) <= 26 for x in "01")
+              and not [a for a in first["to"] if not int(a[:2], 16) & 1],
+              str(mon[:14]))
+        out = con.run(f"v=$(sudo cat {dbg}/regval); echo $((v & ~0x40000)) "
+                      f"| sudo tee {dbg}/regval >/dev/null; sudo python3 "
+                      f"/tmp/wifi_sniff.py mon0 15", 60) or []
+        air, got = sniffed(out), {}
+        for a, v in ((ap + "0", -42), (phone, -55), (laptop, -63),
+                     (speaker, -71)):
+            got[a] = air["signal"].get(a)
+        check("... cleared through mt76's debugfs, as the claim does: the "
+              "clients at their work, each at its signal (the AP's -42 dBm): "
+              "the phone's video (-55: the AP's bursts, its Block Acks, HT), "
+              "the speaker's music (-71: protected, some sent again), the "
+              "laptop (-63) joining (authentication, association) and asleep "
+              "between pages",
+              air["to"].get(phone, 0) >= 100 and
+              air["from"].get((phone, "ba"), 0) >= 20 and
+              air["from"].get((ap + "1", "protected"), 0) >= 100 and
+              air["from"].get((ap + "1", "retry"), 0) >= 5 and
+              air["from"].get((laptop, "auth"), 0) == 1 and
+              air["from"].get((laptop, "assoc"), 0) == 1 and
+              air["from"].get((laptop, "asleep"), 0) >= 1 and
+              air["rate"].get("ht", 0) >= 100 and
+              all(v is not None and abs(v - want) <= 2 for v, want in
+                  zip(got.values(), (-42, -55, -63, -71))), str(out[:40]))
+        check("... and what each is, from its probes' and association "
+              "request's WPS element: FlipperOneEmu Phone, Laptop, Speaker",
+              [air["name"].get(a) for a in (phone, laptop, speaker)] ==
+              ["FlipperOneEmu Phone", "FlipperOneEmu Laptop",
+               "FlipperOneEmu Speaker"], str(air["name"]))
+        out = con.run("sudo iw dev mon0 set freq 5180 80 5210; sudo python3 "
+                      "/tmp/wifi_sniff.py mon0 3; iw dev mon0 survey dump | "
+                      "grep -A3 'in use' | tr -s '\\t ' ' ' | grep -o "
+                      "'busy time: [0-9]*'", 60) or []
+        five = sniffed(out)
+        busy = [int(x.split()[-1]) for x in out
+                if x.startswith("busy time") and x.split()[-1].isdigit()]
+        check("... on 5 GHz at 80 MHz (channel 36): its two networks' "
+              "beacons, the tablet's download (-58 dBm, HE rates); the "
+              "channel's survey busy",
+              five["bss"].get(ap + "2") == "FlipperOneEmu-5G" and
+              five["bss"].get(ap + "3") == "FlipperOneEmu-WPA3" and
+              five["to"].get(tablet, 0) >= 50 and
+              five["rate"].get("he", 0) >= 50 and
+              abs(five["signal"].get(tablet, 0) + 58) <= 2 and
+              five["freq"] == [5180] and busy[-1:] and busy[-1] > 0,
+              str(out[:24]))
+        back = con.run("sudo iw dev mon0 del; nmcli -t -f UUID,TYPE "
+                       "connection show | awk -F: '$2 == \"802-11-wireless\" "
+                       "{print $1}' | xargs -r sudo nmcli connection delete "
+                       f">/dev/null 2>&1; sudo nmcli dev set {w} managed yes; "
+                       "for i in $(seq 20); do nmcli -t -f DEVICE,STATE dev | "
+                       f"grep -q '^{w}:disconnected$' && break; sleep 1; "
+                       f"done; nmcli -t -f DEVICE,STATE dev | grep '^{w}:'",
+                       60)
+        check("... and back: mon0 gone, the sniffer off (no device left), and "
+              "the interface NetworkManager's again, disconnected",
+              back == [f"{w}:disconnected"] and
+              wait_text(qlog, r"mt7921: the sniffer off", 10, mark), str(back))
     cycle = con.run("sudo rfkill block wlan; sleep 3; "
                     "lsusb -d 0e8d:7961 | wc -l; ls /sys/class/bluetooth | "
                     "wc -l; sudo rfkill unblock wlan; "

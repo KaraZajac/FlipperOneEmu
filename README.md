@@ -76,7 +76,11 @@ the device's qemu.log). With `--wifi` an access point is near
 it, on this PC's network (through passt): an open network and a WPA2 one on 2.4 GHz
 (802.11n, 144.4 Mbit/s) and on 5 GHz (802.11ax on 80 MHz, 1200.9 Mbit/s) an open one
 and a WPA3 one (SAE, management frames protected), which the Wi-Fi finds and joins,
-from FlipCTL too; nothing else is ever found (no radio). With `--modem` a 5G modem is
+from FlipCTL too; nothing else is ever found (no radio). In monitor mode, as FlipCTL
+lends it to its Wi-Fi Scanner app, it hears the networks' clients at their work too (a
+phone, a laptop that joins and leaves, a speaker, a tablet, a TV), each at its own
+signal and rate and naming itself in its probes; the channel's survey is busy with
+them. With `--modem` a 5G modem is
 in its M.2 slot, a Quectel RM520N-GL's QMI interface on the board's hub: ModemManager
 registers it on a network of its own (LTE with an NR cell), NetworkManager's calls on it
 reach this PC's network (IPv4, through passt), and FlipCTL's 5G Modem page shows it. It also boots as the device does, through U-Boot from the card (its boot menu

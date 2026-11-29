@@ -259,7 +259,12 @@ screen and its CLI.
       both ways (1200.9 Mbit/s) (2026-11-27, log 116); a WPA3 network beside
       it: SAE (group 19, the PWE by hunting and pecking: sae.c), management
       frames protected (an IGTK; the AP's ADDBA Response protected), AKM 8's
-      4-way handshake; a wrong passphrase refused (2026-11-27, log 118)
+      4-way handshake; a wrong passphrase refused (2026-11-27, log 118); monitor
+      mode (the firmware's sniffer): its channel's beacons and the networks'
+      clients at their work (data both ways, Block Acks, power save, a laptop
+      joining and leaving, probes naming them by WPS and Wi-Fi Direct), each at
+      its signal and rate; the RX filter's DROP_OTHER_UC, which FlipCTL's claim
+      clears; the channel's survey busy (2026-11-28, log 132)
 - ☑ The M.2 slot (Key B: its USB on the hub's port 4) and a 5G modem in it (`run
       --modem`): a Quectel RM520N-GL's QMI interface (rm520n.c), qmi_wwan's, on while
       Linux's tree has the slot's supply up and its power-off and reset lines released;

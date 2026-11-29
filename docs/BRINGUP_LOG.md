@@ -3981,3 +3981,88 @@ register headers.
      - **Checked.** The full regression on build 2505 and dev-27112026-ecad3c03
        (with log 132's model) passes: the smoke test (42 s), MaskROM (16 s),
        linux_check (435 s, from the kept card) and its U-Boot run (254 s).
+
+132. **Wi-Fi monitor mode: the air as a monitor hears it.** Flipper OS 2505's FlipCTL
+     (629957f5, "Lend the onboard Wi-Fi in monitor mode") lends the MT7921 to apps in
+     monitor mode, and its new Wi-Fi Scanner app watches a network that way: its
+     clients, their traffic and peers, their names and kinds, and Locate, a signal
+     reading. The model's sniffer answered its commands but put nothing on the air,
+     so a monitor heard nothing.
+     - **What FlipCTL does** (its `wifi-monitor` claim, `crates/flipper-ui/src/claim.rs`):
+       - It finds the chip at USB path `2-1.1`, where the emulator has it too.
+       - It changes NetworkManager's interface's type to monitor (FCS
+         failures, control frames, other BSSs) and moves its phy into the
+         app's network namespace.
+       - The firmware's RX filter keeps dropping unicast between other stations
+         after a scan (`DROP_OTHER_UC`, bit 18 of RMAC's `RFCR`). The 2505 kernel
+         lacks the patch that clears it in monitor mode, so the claim clears it
+         itself through mt76's debugfs (`regidx`, `regval`).
+       - The app tunes over nl80211, reads frames off a packet socket (radiotap
+         and 802.11), and asks for the channel's survey every second.
+     - **The model** (`mt7921.c`, "the air, as a monitor hears"):
+       - The firmware's SNIFFER command (on or off, its channel) starts and stops
+         the air.
+       - On the channel, each network's beacon comes every 102.4 ms, and their
+         clients work:
+         - a phone streams video on the open 2.4 GHz network;
+         - a laptop browses there, asleep between pages (power save), with mDNS
+           to its group; it joins 15 s after the sniffer comes on and leaves at
+           100 s, every two minutes;
+         - a speaker plays on the WPA2 network (protected frames, one in eight
+           retried);
+         - a tablet downloads on the 5 GHz network (HE-MCS 9, 80 MHz);
+         - a TV sleeps on the WPA3 network, waking every 30 s.
+       - Each client has its own address (locally administered), signal (−55 to
+         −71 dBm; the AP −42) and rate. It says what it is in its probes, every
+         10 s: WPS's name, maker, model and kind ("FlipperOneEmu Phone", 10/5),
+         and the TV's Wi-Fi Direct device info.
+       - `RFCR` is a register now. The RAM firmware's start sets it up as a
+         station's. `SET_RX_FILTER`'s flags let in what they name, and its bit
+         operations set and clear bits. A scan sets `DROP_OTHER_UC`, and a
+         register write clears it. Of its bits, that one is applied: unicast to
+         other stations is dropped while it is set.
+       - The survey's counters: MIB's busy time (`SDR9`) and other BSSs' airtime
+         (`AIRTIME14`) are the airtime of what the sniffer hears, plus a share
+         from networks too far to hear (6 % on 2.4 GHz, 2 % on 5 GHz). Reading
+         a counter clears it.
+     - **Seen.**
+       - With the bit set, 3 s on channel 6 held the two networks' beacons and
+         the laptop's probe, and no unicast.
+       - Cleared, 10 s held 1129 frames:
+         - the phone's 300 frames down and its Block Acks;
+         - the laptop's authentication, association, null frames and mDNS;
+         - the speaker's 282 protected frames, 31 retried;
+         - each transmitter at its signal, at HT rates.
+       - On channel 36 at 80 MHz: the tablet's download at HE rates, and the
+         TV's Wi-Fi Direct probe ("FlipperOneEmu TV", kind 7/1).
+       - The survey read 7.7 % busy on channel 6 and 3.0 % on 36.
+       - Made managed again, the interface was NetworkManager's, and its scan
+         found the four networks.
+     - **The Wi-Fi Scanner itself** is not in the 2505 image (apps are installed
+       apart), so it was not run. scripts/wifi_sniff.py reads what a monitor
+       hears the way the app does: a packet socket, radiotap's signal, channel
+       and PHY, and the 802.11 frames, with WPS's and Wi-Fi Direct's names.
+     - **OS-11, found by the check.** In the Linux check, after its joins, the
+       monitor heard nothing on channel 6, though the sniffer was on there and
+       the survey's busy time grew.
+       - The frames reached Linux and mac80211 dropped them. Its monitor RX
+         (`ieee80211_rx_monitor`) skips a monitor interface whose own channel
+         (`bss_conf.chanreq.oper`) is not the frame's.
+       - An interface made a monitor by changing its type keeps its last
+         association's channel, here 36. Tuned to 36, it heard. A monitor
+         interface made anew heard channel 6.
+       - FlipCTL's claim changes NetworkManager's interface's type. So the
+         Wi-Fi Scanner hears only the channel the Flipper was last connected on.
+       - The check makes a monitor of its own (`mon0`), as a fix would.
+     - **The sniffer off with the last device.** mt76 sends no SNIFFER off when
+       the last monitor interface goes, so the model's air ran on through the
+       next managed session. The model now stops the sniffer when
+       `DEV_INFO_UPDATE` leaves no device active. The firmware's own rule is
+       not known; with no device left, there is nothing to hear for.
+     - **Checked.** linux_check's new monitor steps (on ) pass:
+       - channel 6 with the filter as a scan left it: the beacons, no unicast;
+       - cleared, 15 s: the clients at their signals, the laptop joining, and the
+         phone, laptop and speaker named by their WPS;
+       - channel 36 at 80 MHz: the tablet's download at HE rates, the survey busy;
+       -  gone, the sniffer off, and the interface NetworkManager's again.
+       The full regression passes (log 131): linux_check in 435 s.
