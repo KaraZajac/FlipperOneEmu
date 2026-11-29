@@ -277,6 +277,37 @@ screen and its CLI.
       the card's power, and Linux's tree gives it back (2026-11-28, log 123). Not modelled:
       its SMS, voice and GNSS, and its serial ports (AT, NMEA)
 
+## M6: apps against the modules ☐
+Goal: a Flipper One app (FlipCTL's: a script, `.fap.py`, or a `.fap.AppImage`) made and
+tried in the emulator runs unchanged on the device, against the same interfaces of the
+same modules. The modules, as the Kickstarter (2026-11) and Flipper's posts give them:
+- LoRa: a Semtech SX1262 and a u-blox NEO-6M GNSS receiver, for MeshCore, Meshtastic
+  and Reticulum. How it connects (the M.2 slot, by one report; Key B has no SPI, so a
+  bridge or an MCU on the card) is not published.
+- SDR: today the Wi-Fi chip itself, the MT7921 through BirriaSDR
+  (flipperdevices/BirriaSDR: 2156-2610 and 4500-6200 MHz, 14-bit I/Q, 10 to 80 MSps,
+  receive only), which FlipCTL lends to apps (its `mt7921` claim; the FPV Receiver app).
+  An SDR module (24-1700 MHz, 10 MHz wide, a USB device on top): not final, its chip
+  not published.
+- 5G: the Quectel RM520N-GL (sub-6 GHz) in the M.2 slot (M5's model, below).
+
+- ☐ FlipCTL's published apps in the emulator (flipctl-apps' `apps.toml`, its releases):
+      installed in `~/Apps` as the App Manager does, run from the panel; first the Wi-Fi
+      Scanner, against monitor mode (log 132)
+- ☐ A developer's loop: an app from the PC into the emulated device (`run --ssh`), run
+      from the panel, its screen taken; documented
+- ☐ SDR, the MT7921 through BirriaSDR: the chip's side of its protocol (its own program
+      by the boot ROM's download, the register transport, tuning, gain and filters, the
+      capture engine's I/Q events), and an RF scene to hear (tones, Wi-Fi's bursts, an
+      analog FPV transmitter at 5.8 GHz): libbirriasdr, SoapyBirria and the FPV
+      Receiver app unchanged
+- ☐ 5G as the RM520N-GL is: SuperSpeed on the hub's port 4 (`2-1.4`), its five
+      interfaces (DIAG, NMEA, two AT, QMI on 4: `wwu1u4i4`); Quectel's AT commands;
+      GNSS (NMEA, a position to report); SMS
+- ☐ LoRa: the SX1262 and the NEO-6M as the module has them, once that is published or
+      seen on the hardware, and a mesh around it (Meshtastic's, MeshCore's)
+- ☐ The SDR module, once its chip is published
+
 ## Not planned
 - The RK3576's mask ROM and DDR training blob (closed), SPL and TF-A's BL31: the machine
   starts at U-Boot proper, in their place, or at the kernel
