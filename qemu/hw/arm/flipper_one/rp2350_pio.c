@@ -14,7 +14,11 @@
  * level.  A machine that stalls (a FIFO, a WAIT, an IRQ) costs nothing until
  * then, and goes on at that moment; so does one that jumps to itself, always,
  * which nothing but the CPU or the DMA can move on (a program that ran off
- * its end, into empty instruction memory, is such a loop: JMP 0 at 0).  A
+ * its end, into empty instruction memory, is such a loop: JMP 0 at 0).  One
+ * that counts X or Y down, jumping to itself (JMP X-- or Y--: a cycle
+ * counter, arduino-pico's), is taken to the present at once, its count
+ * with it, and its block's timer waits for the count's end: whatever looks
+ * at it (the CPU, a pin, another machine) runs it to that moment first.  A
  * stalled machine looks again when another one changes pins or an IRQ flag,
  * or the DMA moves a FIFO; nothing else of another's can free it.  Pins a
  * wave drives (rp2350_pins_wave()) are read at the machine's own time, and a
@@ -581,6 +585,20 @@ static bool sm_step(RP2350State *s, RP2Pio *p, int n)
     }
     sm->stalled = false;
     sm->next_ps += (1 + delay) * sm_period_ps(s, sm);
+    sm->quiet_ps = 0;
+    if (op == 0 && jumped && !exec && sm->pc == pc0 &&
+        (((arg >> 5) & 7) == 2 || ((arg >> 5) & 7) == 4)) {
+        /* counting down to itself: what its next cycles do, to the present
+         * (nothing changes but the count), and when the count runs out */
+        uint32_t *c = ((arg >> 5) & 7) == 2 ? &sm->x : &sm->y;
+        int64_t iter = (1 + delay) * sm_period_ps(s, sm);
+        int64_t k = p->horizon_ps > sm->next_ps ?
+                    MIN((int64_t)*c, (p->horizon_ps - sm->next_ps) / iter) : 0;
+
+        *c -= k;
+        sm->next_ps += k * iter;
+        sm->quiet_ps = sm->next_ps + (int64_t)*c * iter;
+    }
     if (fifo_moved) {                   /* (its IRQ flags: done above) */
         pio_irqs(p);
     }
@@ -621,9 +639,14 @@ static void pio_run_at(RP2350State *s, RP2Pio *p, int64_t now_ps, int wake)
         return;
     }
     p->running = true;
+    p->horizon_ps = now_ps;
     for (int i = 0; i < 4; i++) {
         RP2PioSM *sm = &p->sm[i];
 
+        if (wake == WAKE_ALL) {
+            sm->quiet_ps = 0;           /* (the CPU may have changed it:
+                                           its next step tells again) */
+        }
         if (sm->stalled &&
             (wake == WAKE_ALL || (wake == WAKE_PINS && sm->on_pins))) {
             sm->next_ps = MAX(sm->next_ps, now_ps);
@@ -676,7 +699,7 @@ static void pio_run_at(RP2350State *s, RP2Pio *p, int64_t now_ps, int wake)
         RP2PioSM *sm = &p->sm[i];
 
         if ((p->ctrl >> i) & 1 && !sm->stalled) {
-            next = MIN(next, sm->next_ps);
+            next = MIN(next, MAX(sm->next_ps, sm->quiet_ps));
         }
     }
     if (s->pio_burst) {

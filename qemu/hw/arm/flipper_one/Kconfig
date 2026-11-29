@@ -7,6 +7,7 @@ config FLIPPER_ONE
     select ARM_V7M
     select UNIMP
     select PL011
+    select PL022
     select ARM_GIC
     select SERIAL_MM
     select PL330

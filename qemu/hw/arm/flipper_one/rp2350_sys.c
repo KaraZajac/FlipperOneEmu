@@ -613,7 +613,7 @@ static void watchdog_reset_chip(RP2350State *s, uint32_t reason)
     s->watchdog_fired = true;
     s->watchdog_reason = reason;
     timer_del(s->watchdog_timer);
-    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    rp2350_reset_request(s);
 }
 
 static void watchdog_expired(void *opaque)

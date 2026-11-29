@@ -207,6 +207,8 @@ typedef struct RP2PioSM {
     bool stalled;
     bool on_pins;                       /* ... on a WAIT for a pin */
     int64_t next_ps;                    /* when its next cycle is (ps) */
+    int64_t quiet_ps;                   /* in a counting loop (JMP X--/Y--
+                                           to itself): when it ends; else 0 */
     bool irq_waiting;                   /* an IRQ WAIT set its flag */
     /* its cycle's length, worked out for this CLKDIV and clk_sys period */
     uint32_t period_div;
@@ -227,6 +229,7 @@ typedef struct RP2Pio {
     uint32_t fdebug;
     QEMUTimer *timer;
     bool running;
+    int64_t horizon_ps;                 /* a run's: the present */
     qemu_irq irq_line[2];
     bool irq_level[2];          /* ... as last set */
 } RP2Pio;
@@ -385,6 +388,8 @@ struct RP2350State {
     /* UART0, UART1: QEMU's PL011, behind the aliases */
     DeviceState *uart[2];
     RP2Wrap uart_wrap[2];
+    DeviceState *spi[2];                /* SPI0 and SPI1: ARM PL022s */
+    RP2Wrap spi_wrap[2];
     Chardev *uart0_chr;                 /* UART0's line: the board's
                                            (uart_link.c), else serial 1 */
 
@@ -411,6 +416,9 @@ struct RP2350State {
     char *bootrom;              /* the boot ROM's image, 32 KiB */
     char *flash;                /* the flash's image, up to 16 MiB */
     char *otp_path;             /* the OTP's image: its 4096 rows, raw */
+    uint32_t cluster_id;        /* its cores' CPU cluster ("cluster-id": 0
+                                   the MCU's; a module's RP2350 another) */
+    QEMUBH *chip_reset_bh;      /* ... whose own reset is its alone */
     int otp_fd;                 /* ... written back (-1: not) */
     uint32_t otp_rows[4096];    /* ... each 24 bits: data, ECC, BRP */
     MemoryRegion otp_data;      /* ... its four read windows */
@@ -568,6 +576,13 @@ void rp2350_pio_burst(RP2350State *s, bool on);
 
 /* the RP2350's interrupt @n, which both cores' NVICs get */
 qemu_irq rp2350_irq(RP2350State *s, int n);
+/* SPI0 or SPI1's bus, for what the board puts on it */
+struct SSIBus *rp2350_spi_bus(RP2350State *s, int n);
+/* the chip's reset (its watchdog's, SYSRESETREQ): the MCU's resets the
+ * board; another RP2350's, itself */
+void rp2350_reset_request(RP2350State *s);
+/* a RAM region's name, unique to this RP2350 (g_free it) */
+char *rp2350_ram_name(RP2350State *s, const char *what);
 /* core 1 held off (PSM FRCE_OFF.PROC1) or let go: it starts in its ROM */
 void rp2350_core1_power(RP2350State *s, bool on);
 

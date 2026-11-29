@@ -19,6 +19,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/log.h"
 #include "qapi/error.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
@@ -30,8 +31,12 @@
 #include "qemu/main-loop.h"
 #include "target/arm/tcg/idau.h"
 #include "hw/char/pl011.h"
+#include "hw/ssi/pl022.h"
+#include "hw/ssi/ssi.h"
 #include "system/system.h"
 #include "system/reset.h"
+#include "system/cpus.h"
+#include "system/runstate.h"
 #include "rp2350.h"
 
 /*
@@ -222,6 +227,27 @@ static void rp2350_wrap(RP2350State *s, RP2Wrap *w, const char *name,
  * what it has not read waits in 1 MiB, and past that is lost. Else a
  * program connected to cli.sock that stops reading stops the machine at
  * the firmware's next byte (QEMU's PL011 waits for the chardev, BQL held) */
+/* SPI0 and SPI1: ARM PL022s (their IRQs 31 and 32), with the atomic
+ * aliases; SSPICR (0x20) reads as 0 */
+static void rp2350_spis_realize(RP2350State *s)
+{
+    for (int i = 0; i < 2; i++) {
+        DeviceState *dev = qdev_new(TYPE_PL022);
+        g_autofree char *name = g_strdup_printf("rp2350.spi%d", i);
+
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, rp2350_irq(s, 31 + i));
+        s->spi[i] = dev;
+        rp2350_wrap(s, &s->spi_wrap[i], name, 0x40080000 + i * 0x8000,
+                    sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0), 0x20);
+    }
+}
+
+SSIBus *rp2350_spi_bus(RP2350State *s, int n)
+{
+    return (SSIBus *)qdev_get_child_bus(s->spi[n], "ssi");
+}
+
 static void rp2350_uarts_realize(RP2350State *s)
 {
     for (int i = 0; i < 2; i++) {
@@ -229,8 +255,13 @@ static void rp2350_uarts_realize(RP2350State *s)
         g_autofree char *name = g_strdup_printf("rp2350.uart%d", i);
 
         qdev_prop_set_uint32(dev, "tx-buffer", 1 * MiB);
-        qdev_prop_set_chr(dev, "chardev", i ? serial_hd(0) :
-                          s->uart0_chr ? s->uart0_chr : serial_hd(1));
+        if (s->cluster_id) {            /* (a module's: what the board
+                                           gives it, not QEMU's serials) */
+            qdev_prop_set_chr(dev, "chardev", i ? NULL : s->uart0_chr);
+        } else {
+            qdev_prop_set_chr(dev, "chardev", i ? serial_hd(0) :
+                              s->uart0_chr ? s->uart0_chr : serial_hd(1));
+        }
         qdev_connect_clock_in(dev, "clk", s->sysclk);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, rp2350_irq(s, 33 + i));
@@ -239,6 +270,14 @@ static void rp2350_uarts_realize(RP2350State *s)
                     sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0),
                     0x44 /* UARTICR */);
     }
+}
+
+/* a RAM region's name: QEMU's RAM blocks are named, each uniquely: the
+ * MCU's (cluster 0) as ever, another RP2350's (a module's) by its cluster */
+char *rp2350_ram_name(RP2350State *s, const char *what)
+{
+    return s->cluster_id ? g_strdup_printf("rp2350-%u.%s", s->cluster_id, what)
+                         : g_strdup_printf("rp2350.%s", what);
 }
 
 static void rp2350_init(Object *obj)
@@ -328,6 +367,60 @@ static void rp2350_cores_reset(void *opaque)
     }
 }
 
+/*
+ * The chip's own reset (its watchdog's, which Pico SDK reboots use;
+ * SYSRESETREQ): the MCU's resets the board, as it always has; another
+ * RP2350's (a module's) resets it alone, as its own chip: its blocks, its
+ * UARTs and SPIs, its cores to the boot ROM. In the main loop, the CPUs
+ * paused, as QEMU's system reset is done.
+ */
+static void rp2350_chip_reset(void *opaque)
+{
+    RP2350State *s = opaque;
+    bool running = runstate_is_running();
+
+    qemu_log("%s: the chip's own reset, the chip alone\n",
+             object_get_canonical_path_component(OBJECT(s)));
+    if (running) {
+        pause_all_vcpus();
+    }
+    device_cold_reset(DEVICE(s));
+    for (int i = 0; i < 2; i++) {
+        device_cold_reset(s->uart[i]);
+        device_cold_reset(s->spi[i]);
+    }
+    /* (each core's NVIC and SysTicks, which are on QEMU's main bus: what
+     * interrupts the last firmware enabled or left pending, gone) */
+    for (int c = 0; c < ARRAY_SIZE(s->cpu); c++) {
+        device_cold_reset(DEVICE(&s->cpu[c].nvic));
+        for (int b = 0; b < M_REG_NUM_BANKS; b++) {
+            if (DEVICE(&s->cpu[c].systick[b])->realized) {
+                device_cold_reset(DEVICE(&s->cpu[c].systick[b]));
+            }
+        }
+    }
+    rp2350_cores_reset(s);
+    if (running) {
+        resume_all_vcpus();
+    }
+}
+
+void rp2350_reset_request(RP2350State *s)
+{
+    if (!s->cluster_id) {
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    } else {
+        qemu_bh_schedule(s->chip_reset_bh);
+    }
+}
+
+static void rp2350_sysresetreq(void *opaque, int n, int level)
+{
+    if (level) {
+        rp2350_reset_request(opaque);
+    }
+}
+
 static void rp2350_realize(DeviceState *dev, Error **errp)
 {
     RP2350State *s = RP2350(dev);
@@ -343,7 +436,13 @@ static void rp2350_realize(DeviceState *dev, Error **errp)
     }
     memory_region_init(&s->bus, obj, "rp2350.bus", 4 * GiB);
 
-    if (!memory_region_init_rom(&s->rom, obj, "rp2350.rom", RP2350_ROM_SIZE,
+    g_autofree char *rom = rp2350_ram_name(s, "rom");
+    g_autofree char *xip_sram = rp2350_ram_name(s, "xip-sram");
+    g_autofree char *sram = rp2350_ram_name(s, "sram");
+    g_autofree char *bootram = rp2350_ram_name(s, "bootram");
+    g_autofree char *usb_dpram = rp2350_ram_name(s, "usb-dpram");
+
+    if (!memory_region_init_rom(&s->rom, obj, rom, RP2350_ROM_SIZE,
                                 errp) ||
         !rp2350_load(&s->rom, s->bootrom, RP2350_ROM_SIZE, "boot ROM", errp)) {
         return;
@@ -360,13 +459,13 @@ static void rp2350_realize(DeviceState *dev, Error **errp)
     }
 
     /* the boot ROM works in the USB controller's RAM too */
-    if (!memory_region_init_ram(&s->xip_sram, obj, "rp2350.xip-sram",
+    if (!memory_region_init_ram(&s->xip_sram, obj, xip_sram,
                                 RP2350_XIP_SRAM_SIZE, errp) ||
-        !memory_region_init_ram(&s->sram, obj, "rp2350.sram",
+        !memory_region_init_ram(&s->sram, obj, sram,
                                 RP2350_SRAM_SIZE, errp) ||
-        !memory_region_init_ram(&s->bootram, obj, "rp2350.bootram",
+        !memory_region_init_ram(&s->bootram, obj, bootram,
                                 RP2350_BOOTRAM_SIZE, errp) ||
-        !memory_region_init_ram(&s->usb_dpram, obj, "rp2350.usb-dpram",
+        !memory_region_init_ram(&s->usb_dpram, obj, usb_dpram,
                                 4 * KiB, errp)) {
         return;
     }
@@ -413,18 +512,23 @@ static void rp2350_realize(DeviceState *dev, Error **errp)
         }
         /* an M-profile core has no MPIDR; QEMU's PSCI finds a core by it
          * (arm_get_cpu_by_id()), and the RK3576's A53s are 0x0-0x3: these
-         * two take ids that no A-profile core has */
-        s->cpu[c].cpu->mp_affinity = 0xff00 | c;
+         * take ids that no A-profile core has, each RP2350's its own */
+        s->cpu[c].cpu->mp_affinity = 0xff00 | s->cluster_id << 4 | c;
+        qdev_connect_gpio_out_named(armv7m, "SYSRESETREQ", 0,
+                                    qemu_allocate_irq(rp2350_sysresetreq,
+                                                      s, 0));
         rp2350_coproc_init(s, c);
         rp2350_ppb_realize(s, c);
     }
     /* the cluster after its cores: an ARMv7M makes its CPU as it is realized,
      * and the cluster numbers the CPUs it has then (as hw/arm/armsse.c);
      * TCG has taken their index already, so only the gdb stub sees this */
+    qdev_prop_set_uint32(DEVICE(&s->cluster), "cluster-id", s->cluster_id);
     if (!qdev_realize(DEVICE(&s->cluster), NULL, errp)) {
         return;
     }
     qemu_register_reset(rp2350_cores_reset, s);
+    s->chip_reset_bh = qemu_bh_new(rp2350_chip_reset, s);
     /* each core's NVIC inputs, looked up once: a PIO block sets its lines
      * at every step it takes (qdev_get_gpio_in() searches by name) */
     for (int c = 0; c < ARRAY_SIZE(s->cpu); c++) {
@@ -439,6 +543,7 @@ static void rp2350_realize(DeviceState *dev, Error **errp)
     rp2350_gpio_realize(s);
     rp2350_pio_realize(s);
     rp2350_uarts_realize(s);
+    rp2350_spis_realize(s);
     rp2350_dma_realize(s);
     rp2350_hstx_realize(s);
     rp2350_pwm_realize(s);
@@ -481,6 +586,7 @@ static const Property rp2350_properties[] = {
     DEFINE_PROP_STRING("flash", RP2350State, flash),
     DEFINE_PROP_STRING("otp", RP2350State, otp_path),
     DEFINE_PROP_BOOL("bootsel", RP2350State, bootsel, false),
+    DEFINE_PROP_UINT32("cluster-id", RP2350State, cluster_id, 0),
 };
 
 static void rp2350_class_init(ObjectClass *oc, const void *data)

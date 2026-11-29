@@ -7,8 +7,11 @@
  *                  what SIO drives where it drives, what the board does
  *                  elsewhere.  QSPI's CS reads high (the flash's pull-up),
  *                  low with the BOOTSEL button held; its data lines low
- *   FIFOs          one each way between the cores, 8 words deep
- *   spinlocks      32; doorbells; PERI_NONSEC
+ *   FIFOs          one each way between the cores, 8 words deep; each
+ *                  core's SIO_IRQ_FIFO (25) while its RX FIFO holds a word
+ *                  or an error flag is set
+ *   spinlocks      32; doorbells, each core's SIO_IRQ_BELL (26) while one
+ *                  is rung for it; PERI_NONSEC
  *
  * The NonSecure copy at 0xd0020000 is the same registers, as yet.  The
  * interpolators, the RISC-V timer and the TMDS encoder are not modelled:
@@ -29,6 +32,22 @@
 #define FIFO_RDY            0x2
 #define FIFO_WOF            0x4
 #define FIFO_ROE            0x8
+
+#define IRQ_SIO_FIFO        25
+#define IRQ_SIO_BELL        26
+
+/* each core's FIFO and doorbell interrupts, on its own NVIC (FreeRTOS's
+ * SMP port wakes the other core through them) */
+static void sio_irqs(RP2350State *s)
+{
+    RP2SIO *o = &s->sio;
+
+    for (int c = 0; c < 2; c++) {
+        qemu_set_irq(s->cpu_irq[c][IRQ_SIO_FIFO],
+                     o->fifo_n[c] || o->fifo_err[c]);
+        qemu_set_irq(s->cpu_irq[c][IRQ_SIO_BELL], o->doorbell[c] != 0);
+    }
+}
 
 int rp2350_current_core(RP2350State *s)
 {
@@ -84,11 +103,13 @@ static uint64_t sio_read(void *opaque, hwaddr addr, unsigned size)
     case 0x58:                                      /* FIFO_RD */
         if (!o->fifo_n[core]) {
             o->fifo_err[core] |= FIFO_ROE;
+            sio_irqs(s);
             return 0;
         }
         v = o->fifo[core][o->fifo_head[core]];
         o->fifo_head[core] = (o->fifo_head[core] + 1) % RP2_FIFO_DEPTH;
         o->fifo_n[core]--;
+        sio_irqs(s);
         return v;
     case 0x5c:                                      /* SPINLOCK_ST */
         return o->spinlock;
@@ -183,14 +204,29 @@ static void sio_write(void *opaque, hwaddr addr, uint64_t value,
     if (reg >= 0x10 && reg <= 0x4c) {                /* OUT, OE: the pins */
         rp2350_pins_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
+    if ((reg >= 0x50 && reg <= 0x54) || (reg >= 0x180 && reg <= 0x18c)) {
+        sio_irqs(s);                            /* (the FIFOs, the bells) */
+    }
+}
+
+/* a 32-bit write; a read of any size, its bytes taken from the word (the
+ * Pico SDK's get_core_num() reads CPUID with a non-volatile pointer, which
+ * GCC narrows to the byte it wants: an LDRSB, which the chip answers) */
+static bool sio_accepts(void *opaque, hwaddr addr, unsigned size,
+                        bool is_write, MemTxAttrs attrs)
+{
+    return size == 4 || !is_write;
 }
 
 static const MemoryRegionOps sio_ops = {
     .read = sio_read,
     .write = sio_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 4,
+    .valid.min_access_size = 1,
     .valid.max_access_size = 4,
+    .valid.accepts = sio_accepts,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
 };
 
 void rp2350_sio_realize(RP2350State *s)
@@ -214,6 +250,7 @@ void rp2350_sio_reset(RP2350State *s)
     memset(o->doorbell, 0, sizeof(o->doorbell));
     o->spinlock = 0;
     o->peri_nonsec = 0;
+    sio_irqs(s);
     /*
      * the flash's CS pulled up; its data lines undriven (no command): low,
      * SD1 too, which the boot ROM looks at with BOOTSEL held (high there

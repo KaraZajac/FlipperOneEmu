@@ -473,10 +473,10 @@ bool rp2350_qmi_realize(RP2350State *s, Error **errp)
     RP2QMI *q = &s->qmi;
     Object *obj = OBJECT(s);
     RP2Flash *f = &q->flash;
+    g_autofree char *flash = rp2350_ram_name(s, "flash");
 
     if (!memory_region_init_rom_device(&q->mem, obj, &flash_array_ops, s,
-                                       "rp2350.flash", RP2350_FLASH_SIZE,
-                                       errp)) {
+                                       flash, RP2350_FLASH_SIZE, errp)) {
         return false;
     }
     f->mem = memory_region_get_ram_ptr(&q->mem);
