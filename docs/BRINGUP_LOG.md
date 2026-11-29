@@ -4059,12 +4059,12 @@ register headers.
        next managed session. The model now stops the sniffer when
        `DEV_INFO_UPDATE` leaves no device active. The firmware's own rule is
        not known; with no device left, there is nothing to hear for.
-     - **Checked.** linux_check's new monitor steps (on ) pass:
+     - **Checked.** linux_check's new monitor steps (on `mon0`) pass:
        - channel 6 with the filter as a scan left it: the beacons, no unicast;
        - cleared, 15 s: the clients at their signals, the laptop joining, and the
          phone, laptop and speaker named by their WPS;
        - channel 36 at 80 MHz: the tablet's download at HE rates, the survey busy;
-       -  gone, the sniffer off, and the interface NetworkManager's again.
+       - `mon0` gone, the sniffer off, and the interface NetworkManager's again.
        The full regression passes (log 131): linux_check in 435 s.
 
 133. **FlipCTL's apps in the emulator, and a way to make them.** M6's first two
