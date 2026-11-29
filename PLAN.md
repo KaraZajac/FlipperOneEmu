@@ -281,17 +281,24 @@ screen and its CLI.
 ## M6: apps against the modules ☐
 Goal: a Flipper One app (FlipCTL's: a script, `.fap.py`, or a `.fap.AppImage`) made and
 tried in the emulator runs unchanged on the device, against the same interfaces of the
-same modules. The modules, as the Kickstarter (2026-11) and Flipper's posts give them:
-- LoRa: a Semtech SX1262 and a u-blox NEO-6M GNSS receiver, for MeshCore, Meshtastic
-  and Reticulum. How it connects (the M.2 slot, by one report; Key B has no SPI, so a
-  bridge or an MCU on the card) is not published.
+same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping from July
+2027), Flipper's docs and the press give them:
+- LoRa ($59): a GPIO module, mounted on the back along the body: an RP2350 of its own
+  with a Semtech SX1262, 863-928 MHz (868 and 915 MHz band-pass filters, a switchable
+  +12 dB LNA, up to +28 dBm), I2C for GPS and sensors; for MeshCore (which Flipper R&D
+  showed, relayed by repeaters), Meshtastic and Reticulum. The GPIO header's USB 2.0 is
+  the USB 2.0 lanes of the SL6341 hub's port 1, whose USB 3.0 lanes the MT7921 takes
+  (Flipper's Wi-Fi/Bluetooth page), so the module is most likely the RP2350 on USB at
+  `1-1.1`. Its firmware, and so what Linux sees of it, is not published.
 - SDR: today the Wi-Fi chip itself, the MT7921 through BirriaSDR
   (flipperdevices/BirriaSDR: 2190-2610 and 4500-6200 MHz on the Flipper's chip, 14-bit
   I/Q, 10 to 80 MSps, receive only), which FlipCTL lends to apps (its `mt7921` claim;
   the FPV Receiver app).
-  An SDR module (24-1700 MHz, 10 MHz wide, a USB device on top): not final, its chip
-  not published.
-- 5G: the Quectel RM520N-GL (sub-6 GHz) in the M.2 slot (M5's model, below).
+  The SDR module ($149): a USB device in the USB-A port, screwed to the frame, its
+  antenna on SMA; 24-1700 MHz, 10 MHz wide, not final ("undocumented features of some
+  unusual chips"), its chip not published.
+- 5G ($219): the Quectel RM520N-GL (global) in the M.2 slot under a back plate with four
+  SMA ports and a heatsink, the built-in eSIM or a SIM card (M5's model, below).
 
 - ☑ FlipCTL's published apps in the emulator (flipctl-apps' `apps.toml`, its releases):
       installed in `~/Apps` as the App Manager does, run from the panel: the Wi-Fi
@@ -324,8 +331,9 @@ same modules. The modules, as the Kickstarter (2026-11) and Flipper's posts give
       gps-unmanaged, its NMEA on `ttyUSB1`, a fix where `--gnss` puts it
       (2026-11-28, log 134). Not yet: SMS (QMI's WMS, AT's +CMGS ...), W_DISABLE1#'s
       airplane mode
-- ☐ LoRa: the SX1262 and the NEO-6M as the module has them, once that is published or
-      seen on the hardware, and a mesh around it (Meshtastic's, MeshCore's)
+- ☐ LoRa: the module's RP2350 on the GPIO header's USB (`1-1.1`), an SX1262 on its SPI
+      and a mesh around it (MeshCore's, Meshtastic's); its own firmware once published,
+      open firmware that runs on the same parts until then
 - ☐ The SDR module, once its chip is published
 
 ## Not planned
