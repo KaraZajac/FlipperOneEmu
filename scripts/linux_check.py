@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Headless check of the whole device: does Flipper OS run beside the MCU?
 
-    scripts/linux_check.py [--keep] [--fresh] [--uboot | --mcu-update] [--out DIR]
+    scripts/linux_check.py [--keep] [--fresh] [--uboot | --mcu-update | --lora] [--out DIR]
     scripts/linux_check.py --maskrom [--loader LOADER.bin] [--keep] [--out DIR]
 
 Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
@@ -129,6 +129,19 @@ firmware class, which sends it to the MCU over I2C to be staged in slot B; at
 a reboot the MCU boots it (the boot ROM's flash-update boot), buys it (its
 try-before-you-buy), and powers Flipper OS again, which reads slot B and a
 flash-update boot.
+
+With --lora it checks the LoRa module on the GPIO header instead (`run --lora`,
+from the kept card; needs passt and scripts/fetch_lora.py's firmware): its RP2350,
+running Meshtastic's firmware for the Pico 2, enumerates on the board's hub (1-1.1,
+2e8a:000f) and cdc_acm makes it ttyACM0; Meshtastic's serial API answers
+scripts/lora_mesh.py (sent in over port 1's network) with a new node's state, no
+region; `region EU_868` makes the module reboot, the chip alone (its USB gone and
+back, Linux up all along), and come back on EU_868's LongFast, its node the same;
+then a text to the channel goes out of its SX1262 at 869.525 MHz (SF11, 250 kHz) to
+the air (scripts/lora_air.py), whose mesh's repeater floods it (the module's
+implicit ack) and whose bot answers, and the answer reaches Flipper OS; and a text to
+the bot alone, which Meshtastic sends with PKI only (X25519, AES-256-CCM: the nodes'
+keys from their node info), gets the bot's ack, and its answer.
 
 With --maskrom it checks the RK3576's boot ROM in its USB download instead,
 on a blank device (`run --uboot`, `--usbip`): the boot ROM finds nothing to
@@ -558,6 +571,92 @@ def sdr_checks(check, con, qlog):
           "interface NetworkManager's, disconnected",
           found.get("released", [])[:1] == ["mt7921u"] and
           out[-1:] == ["wlx000ce7464f02:disconnected"], str(out[-2:]))
+
+
+def lora_checks(check, d):
+    """the LoRa module on the GPIO header (run --lora): its own RP2350 with
+    Meshtastic's firmware for the Pico 2, an SX1262 on its SPI, and the air
+    around it (scripts/lora_air.py, its mesh's bot and repeater); Flipper
+    OS speaks Meshtastic's serial API to it with scripts/lora_mesh.py, sent
+    in through passt's gateway"""
+    linux, qlog, air = d / "linux.log", d / "qemu.log", d / "air.log"
+    if not check("Flipper OS reaches its login",
+                 wait_text(linux, r"login:", 1200)):
+        return None
+    con = Console(d / "linux.sock")
+    if not check("its console answers", con.ready(300)):
+        return con
+    server = serve({"lora_mesh.py": ROOT / "scripts" / "lora_mesh.py"})
+    mesh = "sudo timeout 200 python3 /tmp/lora_mesh.py"
+    usb = "/sys/bus/usb/devices/1-1.1"
+    got = con.run(
+        "for i in $(seq 240); do [ -e /dev/ttyACM0 ] && break; sleep 1; "
+        f"done; cat {usb}/idVendor {usb}/idProduct; ls {usb}:1.0/tty; "
+        "G=$(ip route | awk '/default/{print $3; exit}'); curl -sS -o "
+        f"/tmp/lora_mesh.py http://$G:{server.server_address[1]}/"
+        f"lora_mesh.py && {mesh} info | grep '^me '", 500) or []
+    server.shutdown()
+    me = got[-1].split() if got else []
+    node = me[1] if len(me) == 4 and re.fullmatch(r"![0-9a-f]{8}", me[1]) \
+        else None
+    check("the LoRa module on the GPIO header's USB (the board's hub, its "
+          "port 1.1): its RP2350, Meshtastic's firmware for the Pico 2 "
+          "(2e8a:000f), cdc_acm's ttyACM0; its serial API (lora_mesh.py "
+          "info) gives its node, and no region yet (a new node's)",
+          got[:3] == ["2e8a", "000f", "ttyACM0"] and node is not None and
+          me[2:] == ["UNSET", "LONG_FAST"], str(got))
+    if node is None:
+        return con
+    qmark = len(text_of(qlog))
+    up = guest_uptime(con)
+    # (its reboot: its USB device's number changes, or it is gone, which
+    # may be for less than a second)
+    got = con.run(
+        f"n=$(cat {usb}/devnum); {mesh} region EU_868 | tail -1; for i in "
+        f"$(seq 240); do [ \"$(cat {usb}/devnum 2>/dev/null)\" != \"$n\" ] "
+        "&& break; sleep 0.5; done; for i in $(seq 300); do "
+        "[ -e /dev/ttyACM0 ] && break; sleep 1; done; "
+        f"sleep 3; {mesh} info | grep '^me '", 700) or []
+    later = guest_uptime(con)
+    check("... `region EU_868` (set_config, an AdminMessage to its own "
+          "node): the module reboots, the chip alone, its USB gone and back "
+          "and Linux up all along; then EU_868's LongFast, the same node",
+          got[:1] == ["region EU_868 set: the module restarts"] and
+          got[-1:] == [f"me {node} EU_868 LONG_FAST"] and
+          wait_text(qlog, r"lora-mcu: the chip's own reset", 5, qmark) and
+          "the RK3576 starts again" not in text_of(qlog)[qmark:] and
+          up is not None and later is not None and later[0] > up[0],
+          str(got))
+    amark = len(text_of(air))
+    got = con.run(f"{mesh} send 'hello from linux_check' --wait 45 | "
+                  "grep -v '^node '", 300) or []
+    pid = next((line.split()[1] for line in got if line.startswith("sent ")),
+               None)
+    check("... a text to the channel (lora_mesh.py send): the SX1262 sends it "
+          "at 869.525 MHz, SF11, 250 kHz (LongFast's), the mesh's repeater "
+          "floods it (the module's implicit ack), and the bot's answer comes "
+          "back to Flipper OS",
+          pid is not None and f"ack {pid}" in got and
+          "text !e7e70001 > ^all Emulator Bot heard: hello from linux_check"
+          in got and
+          wait_text(air, rf"TX 869\.525 MHz SF11 250 kHz: {node} > \^all id "
+                    rf"{pid} hop 3/3: text 'hello from linux_check'", 5,
+                    amark) and
+          wait_text(qlog, r"sx1262: TX \d+ bytes at 869\.525 MHz, SF11, "
+                    r"250 kHz", 5, qmark), str(got))
+    got = con.run(f"{mesh} send ping --to '!e7e70001' --wait 50 | "
+                  "grep -v '^node '", 300) or []
+    pid = ([line.split()[1] for line in got if line.startswith("sent ")] or
+           [None])[-1]                      # (sent again after a PKI NAK)
+    # (Meshtastic sends a direct message with PKI alone: X25519 between the
+    # two nodes' keys, AES-256-CCM; the bot asks for the module's key, from
+    # its node info, if it has not heard it yet, and the module sends again)
+    check("... and one to the bot alone, PKI's (the nodes' keys from their "
+          "node info): the bot's ack, and its answer to the module's node",
+          pid is not None and f"ack {pid}" in got and
+          f"text !e7e70001 > {node} Emulator Bot heard: ping" in got,
+          str(got))
+    return con
 
 
 def ufs_scheme():
@@ -1949,6 +2048,10 @@ def main():
     ap.add_argument("--mcu-update", action="store_true",
                     help="the MCU's firmware updated from Flipper OS instead, "
                     "from the kept card (needs passt)")
+    ap.add_argument("--lora", action="store_true",
+                    help="the LoRa module on the GPIO header instead (run "
+                    "--lora: Meshtastic's firmware, scripts/fetch_lora.py), "
+                    "from the kept card (needs passt)")
     ap.add_argument("--maskrom", action="store_true",
                     help="a blank device's boot ROM in its USB download "
                     "instead (run --uboot, the maskrom protocol over USB/IP)")
@@ -1970,9 +2073,13 @@ def main():
     if d.exists():
         sys.exit(f"{d} is there already")
     first_boot = args.fresh or not template_ok()
-    if (args.uboot or args.mcu_update) and first_boot:
-        sys.exit("--uboot, --mcu-update: from a kept card (run the check "
-                 "without them first)")
+    if (args.uboot or args.mcu_update or args.lora) and first_boot:
+        sys.exit("--uboot, --mcu-update, --lora: from a kept card (run the "
+                 "check without them first)")
+    if args.lora and not list((ROOT / "firmware" / "lora").glob(
+            "meshtastic-pico2-*.uf2")):
+        sys.exit("--lora: no firmware for the module: run "
+                 "scripts/fetch_lora.py")
     kept = TEMPLATE / "sd.img.new"
     d.mkdir(parents=True)
     if not first_boot and not args.maskrom:
@@ -1992,14 +2099,15 @@ def main():
     # goes to the device's audio.wav.
     mic_wav(d / "mic.wav")
     mask = ["--kernel-args", "systemd.mask=serial-getty@flipserial0.service"]
-    if args.mcu_update and not net:
-        sys.exit("--mcu-update: Flipper OS fetches the image over the "
+    if (args.mcu_update or args.lora) and not net:
+        sys.exit("--mcu-update, --lora: Flipper OS fetches over the "
                  "network: passt is needed")
     port = st.free_port()
     run = [sys.executable, str(st.LAUNCHER), "run", "-n", name, "--detach",
            "--linux"] + (["--uboot", "--usbip", str(port), "--modem"]
                          if args.uboot else
-                         mask + ["--net"] if args.mcu_update else mask + [
+                         mask + ["--net"] if args.mcu_update else
+                         mask + ["--net", "--lora"] if args.lora else mask + [
            "--audio", str(d / "audio.wav"), "--mic", str(d / "mic.wav"),
            "--speaker", str(d / "speaker.sbc"), "--ufs-factory",
            "--nvme", "--hdmi", "--lan"] +
@@ -2010,7 +2118,7 @@ def main():
                "--detach", "--uboot", "--usbip", str(port)]
     if subprocess.run(run).returncode:
         sys.exit("the device did not start")
-    lan_host = web = None
+    lan_host = web = air = None
     if args.mcu_update:                 # (the MCU's own image, to be fetched)
         fw = pathlib.Path(json.loads((d / "firmware.json").read_text())[
             "uf2"].replace("-recovery-", "-firmware-"))
@@ -2019,6 +2127,10 @@ def main():
             [sys.executable, "-m", "http.server", "--bind", "127.0.0.1",
              str(port), "--directory", str(fw.parent)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif args.lora:                     # (the module's air, and a mesh)
+        air = subprocess.Popen(
+            [sys.executable, str(ROOT / "scripts" / "lora_air.py"), "-n", name],
+            stdout=open(d / "air.log", "w"), stderr=subprocess.STDOUT)
     elif not args.uboot and not args.maskrom:   # (port 2's other end)
         lan_host = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts" / "lan_host.py"), "-n", name],
@@ -2036,11 +2148,13 @@ def main():
             uboot_checks(check, d, out, port, net)
         elif args.mcu_update:
             mcu_update_checks(check, d, out, port, fw)
+        elif args.lora:
+            lora_checks(check, d)
         else:
             checks(check, d, out, first_boot, off, net)
         log_checks(check, d)
     finally:
-        for p in (lan_host, web):
+        for p in (lan_host, web, air):
             if p:
                 p.terminate()
         subprocess.run([sys.executable, str(st.LAUNCHER), "stop", "-n", name],

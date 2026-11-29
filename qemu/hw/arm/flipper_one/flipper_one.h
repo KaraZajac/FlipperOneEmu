@@ -239,6 +239,19 @@ void fo_usb_host_connect(DeviceState *dev, const struct FoUsbDevOps *ops,
                          void *opaque);
 void fo_usb_host_pullup(void *opaque, bool on);
 
+/* fo_usb_dev.c: a USB device on the board's own USB whose controller is an
+ * emulated chip's (a GPIO module's RP2350): that controller; and, for the
+ * chip's pull-up callback (@opaque: the device), its pull-up has changed */
+#define TYPE_FO_USB_DEV "flipper-one-module-usb"
+
+/* sx1262.c: a Semtech SX1262 on SPI (the LoRa module's radio): its NSS the
+ * SSI CS line; GPIO outputs "busy" and "dio1", input "nreset"; its "air" a
+ * chardev (scripts/lora_air.py at the other end) */
+#define TYPE_SX1262 "sx1262"
+void fo_usb_dev_connect(DeviceState *dev, const struct FoUsbDevOps *ops,
+                        void *opaque);
+void fo_usb_dev_pullup(void *opaque, bool on);
+
 /* nau8822.c: the audio codec (I2C6): its frame clock, as the I2S link's
  * master, goes to @lrck (@opaque: the SAI); the frames the SAI sends come
  * to nau8822_dac (@opaque: the codec), S16 stereo, and those it receives

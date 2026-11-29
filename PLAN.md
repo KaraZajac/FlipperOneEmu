@@ -331,9 +331,19 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       gps-unmanaged, its NMEA on `ttyUSB1`, a fix where `--gnss` puts it
       (2026-11-28, log 134). Not yet: SMS (QMI's WMS, AT's +CMGS ...), W_DISABLE1#'s
       airplane mode
-- ☐ LoRa: the module's RP2350 on the GPIO header's USB (`1-1.1`), an SX1262 on its SPI
-      and a mesh around it (MeshCore's, Meshtastic's); its own firmware once published,
-      open firmware that runs on the same parts until then
+- ◐ LoRa (`run --lora`): the module's RP2350 (a second one, its own cluster, flash and
+      OTP) on the GPIO header's USB (`1-1.1`, `fo_usb_dev.c`), an SX1262 on its SPI1
+      (`sx1262.c`: RadioLib's commands, BUSY, DIO1, time on air), its air a socket
+      (`scripts/lora_air.py`: what one module sends the others hear, and a Meshtastic
+      mesh of a bot and a repeater). Meshtastic 2.7's firmware for the Pico 2 until
+      Flipper's is published (`scripts/fetch_lora.py`); from Flipper OS its serial API
+      on `ttyACM0` (`scripts/lora_mesh.py`): a text out on EU_868's LongFast, the bot's
+      answer back; a reboot of the module's (its region set) the module's alone
+      (2026-11-29, log 136). Direct messages with Meshtastic's PKI (X25519,
+      AES-256-CCM), between two emulated Flippers too; `examples/mesh-chat.fap.py`,
+      a FlipCTL app on it; `linux_check --lora`. Not yet: MeshCore and Reticulum
+      (no published build of theirs for this RP2350 and SX1262), Flipper's own
+      firmware, the module's I2C (GPS)
 - ☐ The SDR module, once its chip is published
 
 ## Not planned

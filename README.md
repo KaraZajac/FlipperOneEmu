@@ -91,7 +91,13 @@ the module's five interfaces (DIAG, NMEA, two AT ports, QMI): ModemManager regis
 on a network of its own (LTE with an NR cell), NetworkManager's calls on it reach this
 PC's network (IPv4, through passt), its AT ports answer Quectel's commands, its GNSS
 receiver gives a fix where `--gnss` puts it (NMEA on `ttyUSB1`, started as on the device:
-ModemManager's gps-unmanaged), and FlipCTL's 5G Modem page shows it. It also boots as the device does, through U-Boot from the card (its boot menu
+ModemManager's gps-unmanaged), and FlipCTL's 5G Modem page shows it. With `--lora` the
+LoRa module is on its GPIO header: an RP2350 of its own on the hub's USB 2.0 port 1,
+running Meshtastic's firmware for the Pico 2 (until Flipper's own is published), with an
+SX1262 on its SPI whose air a program of this PC's relays (`scripts/lora_air.py`: other
+emulated Flippers' modules, and a small Meshtastic mesh of its own); from Flipper OS a
+text goes out on EU_868's LongFast and the mesh's bot answers (`scripts/lora_mesh.py`,
+Meshtastic's serial API on `ttyACM0`). It also boots as the device does, through U-Boot from the card (its boot menu
 on the Flipper's screen; with KASLR, and so KPTI, about two minutes here), and Flipper
 OS installs onto it as the docs do it: in its MaskROM, rockusb's download-boot of the
 installer's loader (`scripts/fo_rockusb.py`, over USB/IP); the installer provisions the
@@ -179,6 +185,13 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
                                      # which ModemManager registers on its network; its
                                      # calls through passt; --gnss LAT,LON[,ALT]: where
                                      # its GNSS receiver is (Greenwich unless told)
+./flipperoneemu run --linux --lora ...  # ... and the LoRa module on the GPIO header: an
+                                     # RP2350 of its own (Meshtastic's firmware for the
+                                     # Pico 2: scripts/fetch_lora.py once, or --lora
+                                     # FILE.uf2; its flash devices/NAME/lora-flash.bin)
+                                     # and an SX1262; Linux's ttyACM0 (1-1.1)
+scripts/lora_air.py -n NAME [-n NAME2]  # its air: what one module sends the others hear,
+                                     # and a Meshtastic mesh (a bot, a repeater) around
 ./flipperoneemu run --linux --speaker FILE.sbc ...  # ... what the Bluetooth speaker
                                      # near it plays (A2DP), raw SBC: ffmpeg -f sbc -i
                                      # FILE.sbc out.wav
@@ -290,6 +303,9 @@ scripts/linux_check.py               # ... with Flipper OS too: boot, screen, ke
                                      # USB, reboot, power-off (keeps a booted card in build/)
 scripts/fetch_birriasdr.py           # BirriaSDR's release, once: the check's SDR (the
                                      # Wi-Fi chip lent to an app, libbirriasdr's reads)
+scripts/linux_check.py --lora        # ... or the LoRa module (scripts/fetch_lora.py's
+                                     # firmware): its USB, Meshtastic's serial API, a
+                                     # reboot of its own, a text out and the mesh's answer
 scripts/linux_check.py --maskrom [--loader FILE]  # ... or a new device's boot ROM in
                                      # its USB download: the maskrom protocol, a loader's
                                      # download-boot (the installer's) or a usbplug's
@@ -350,6 +366,29 @@ keep up with, as the FPV Receiver's video, works with the SDR's clock slowed:
 ./flipperoneemu key view             # its scan: F4 found, its picture shown
 ```
 
+A LoRa app talks to the LoRa module, whose firmware Flipper has not published, and so
+not what Linux will see of it either. The emulated module (`run --lora`) is built of the
+module's parts, an RP2350 and an SX1262, and runs Meshtastic's firmware for the Pico 2:
+Linux sees a USB serial port, `ttyACM0`, with Meshtastic's serial API on it.
+`examples/mesh-chat.fap.py` is an app on it (the channel's texts, a message sent, the
+nodes heard, the radio's region), and `scripts/lora_mesh.py` a client of it for Flipper
+OS's shell (`info`, `region`, `send`, `listen`). The module hears the air of
+`scripts/lora_air.py`, which relays between devices' modules and has a small mesh of its
+own: a bot that answers texts (a direct message too: Meshtastic sends those with PKI, and
+the bot has keys), and a repeater. Two devices on one air hear each other, and exchange
+direct messages as two Meshtastic nodes do. FlipCTL's apps may open `ttyACM0` (its
+`dialout` group); a shell needs sudo.
+
+```sh
+./flipperoneemu run --linux --net --lora --detach
+scripts/lora_air.py                  # the air, in a terminal of its own (-n NAME ...)
+./flipperoneemu app install examples/mesh-chat.fap.py --open
+./flipperoneemu app open Dev/mesh-chat.fap.py  # ... in front, once it has drawn
+./flipperoneemu key edit down down ok  # its Region: EU_868 (a new node has none, and is
+                                     # silent until it has one; the module restarts)
+./flipperoneemu key run ok           # Send: the bot answers on the channel
+```
+
 ## QEMU patches
 
 | Patch | What |
@@ -392,7 +431,7 @@ keep up with, as the FPV Receiver's video, works with the SDR's clock slowed:
 | `qemu/hw/arm/flipper_one/` | The machine and its devices, linked into QEMU's source tree |
 | `qemu/patches/` | Changes to QEMU itself |
 | `flipperoneemu` | The launcher: run, the window, stop, status, log, cli, console, shot, where, app, key |
-| `scripts/` | Setting up QEMU, fetching the firmware, the window (`fo_gui.py`, `fo_view.py`, `fo_link.py`), the launcher's parts (`fo_app.py`: its `app` command's side in the device), checks |
+| `scripts/` | Setting up QEMU, fetching the firmware, the window (`fo_gui.py`, `fo_view.py`, `fo_link.py`), the launcher's parts (`fo_app.py`: its `app` command's side in the device), the LoRa module's air and a client of it (`lora_air.py`, `lora_mesh.py`), checks |
 | `examples/` | Apps for the Flipper One against its modules, to install with `app install` |
 | `docs/BRINGUP_LOG.md` | What was found on the way, in order |
 | `docs/FIRMWARE_BUGS.md` | Bugs in the MCU firmware and Flipper OS that the emulator turned up |

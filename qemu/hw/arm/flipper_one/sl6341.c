@@ -7,13 +7,15 @@
  *   on USB1's USB 2 port, xHCI port 1;
  * - its SuperSpeed hub, 3431:6341, on USB1's USB 3 port, xHCI port 2.
  * The device tree has them as hub@1 and hub@2 (Linux's onboard hub driver
- * powers them), with the same four ports: 1 the MT7921, on SuperSpeed;
- * 2 the USB-A connector; 3 USB-C2, its SuperSpeed lanes through the
- * HD3SS3220; 4 the M.2 slot (Key B: a modem's USB). A port wired to
- * nothing takes no device here: QEMU's ports are "1.2", "1.3" and "1.4"
- * on the USB 2.0 hub (USB-A, USB-C2, the M.2 slot; a device plugged in
- * with no port given goes to the first free, USB-A's), and "2.1" (the
- * MT7921), "2.2", "2.3" and "2.4" on the SuperSpeed hub.
+ * powers them), with the same four ports: 1 the MT7921 on SuperSpeed, and
+ * on USB 2.0 the GPIO header's D+ and D- (the chip uses only the USB 3
+ * lanes, so Flipper wired its port's USB 2.0 pins to the header: a GPIO
+ * module's USB); 2 the USB-A connector; 3 USB-C2, its SuperSpeed lanes
+ * through the HD3SS3220; 4 the M.2 slot (Key B: a modem's USB). QEMU's
+ * ports are "1.1" (the GPIO header), "1.2", "1.3" and "1.4" on the USB 2.0
+ * hub (USB-A, USB-C2, the M.2 slot; a device plugged in with no port given
+ * goes to the first free, USB-A's: the header's is taken last), and "2.1"
+ * (the MT7921), "2.2", "2.3" and "2.4" on the SuperSpeed hub.
  *
  * Its ports do what Linux's hub driver asks of them: powered, a
  * connection, a reset that enables, suspend; on the SuperSpeed hub its
@@ -575,8 +577,12 @@ static void sl6341_realize(USBDevice *dev, Error **errp)
     dev->usb_desc = s->super ? &desc_usb3 : &desc_usb2;
     usb_desc_init(dev);
     s->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
-    for (int i = 0; i < NPORTS; i++) {
-        if (!PORT_WIRED(i + 1) || (!s->super && i + 1 == 1)) {
+    for (int k = 0; k < NPORTS; k++) {
+        /* (the USB 2.0 hub's port 1, the GPIO header's, after the others:
+         * a device given no port goes to the first free) */
+        int i = s->super ? k : (k + 1) % NPORTS;
+
+        if (!PORT_WIRED(i + 1)) {
             continue;           /* (nothing can be plugged in there) */
         }
         usb_register_port(usb_bus_from_device(dev), &s->ports[i].port, s, i,

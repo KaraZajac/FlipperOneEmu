@@ -94,6 +94,27 @@ def make_flash(d, uf2):
         "made": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=1) + "\n")
 
 
+def make_lora_flash(d, uf2):
+    """lora-flash.bin, the LoRa module's RP2350's flash, from a firmware
+    .uf2 (Meshtastic's for the Pico 2 unless told: scripts/fetch_lora.py):
+    each block where it says, as the boot ROM writes a UF2 to a flash with
+    no partition table"""
+    if not uf2:
+        uf2 = newest("firmware/lora/meshtastic-pico2-*.uf2")
+        if not uf2:
+            die("--lora: no firmware for the module: run "
+                "scripts/fetch_lora.py, or give --lora FILE.uf2")
+    uf2 = pathlib.Path(uf2).resolve()
+    r = subprocess.run([sys.executable, str(SCRIPTS / "uf2.py"), "--place-all",
+                        str(d / "lora-flash.bin"), str(uf2)])
+    if r.returncode:
+        die(f"could not make the module's flash from {uf2}")
+    elf = uf2.with_suffix(".elf")               # (its symbols, for `where`)
+    (d / "lora.json").write_text(json.dumps({
+        "uf2": str(uf2), "elf": str(elf) if elf.exists() else None,
+        "made": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=1) + "\n")
+
+
 def cmd_run(args):
     d = device_dir(args.name)
     if not QEMU.exists():
@@ -110,8 +131,12 @@ def cmd_run(args):
     d.mkdir(parents=True, exist_ok=True)
     if args.uf2 or not (d / "flash.bin").exists():
         make_flash(d, args.uf2)
+    lora = getattr(args, "lora", None)
+    if lora is not None and (lora or not (d / "lora-flash.bin").exists()):
+        make_lora_flash(d, lora)
     for sock in ("panel.sock", "monitor.sock", "cli.sock", "host.sock",
-                 "usb.sock", "linux.sock", "linux4.sock", "lan.sock"):
+                 "usb.sock", "linux.sock", "linux4.sock", "lan.sock",
+                 "lora-air.sock"):
         (d / sock).unlink(missing_ok=True)
     # the MCU's OTP: blank the first time, which the machine makes as the
     # chip leaves the factory (its IDs), the device's own from then on
@@ -127,8 +152,18 @@ def cmd_run(args):
         machine += ",hdmi=on"
     if getattr(args, "ufs_factory", False):     # its UFS as its maker's
         machine += ",ufs-factory=on"
+    if lora is not None:                        # a module on the GPIO header
+        lora_otp = d / "lora-otp.bin"           # (its chip's IDs, kept)
+        if not lora_otp.exists():
+            with open(lora_otp, "wb") as f:
+                f.truncate(16 << 10)
+        machine += (f",lora={d / 'lora-flash.bin'},lora-otp={lora_otp},"
+                    "lora-air=lora-air")
     cmd = [str(QEMU), "-M", machine,
            "-chardev", f"file,id=mculog,path={d / 'mcu.log'}",
+           # the LoRa module's air (scripts/lora_air.py connects there)
+           *(["-chardev", f"socket,id=lora-air,path={d / 'lora-air.sock'},"
+              "server=on,wait=off"] if lora is not None else []),
            "-bios", str(BOOTROM), "-display", "none",
            "-chardev", f"socket,id=cli,path={d / 'cli.sock'},server=on,wait=off",
            "-serial", "chardev:cli",
@@ -455,10 +490,17 @@ def cmd_where(args):
     if not pid_of(d):
         die(f"{args.name} is not running")
     text = monitor(d, "info registers -a")
-    info = json.loads((d / "firmware.json").read_text())
-    elfs = [p for p in (info.get("elf"),
-                        str(ROOT / "firmware/bootrom/A4/arm-bootrom.elf")) if p]
-    funcs = [f for p in elfs if os.path.exists(p) for f in elf_functions(p)]
+    bootrom = str(ROOT / "firmware/bootrom/A4/arm-bootrom.elf")
+
+    def functions(*elfs):
+        return [f for p in elfs if p and os.path.exists(p)
+                for f in elf_functions(p)]
+
+    def elf_of(what):
+        f = d / what
+        return json.loads(f.read_text()).get("elf") if f.exists() else None
+    mcu = functions(elf_of("firmware.json"), bootrom)
+    module = None                               # (read if there is one)
     import re
     cpus = re.split(r"CPU#(\d+)", text)[1:]
     for cpu, regs in zip(cpus[::2], cpus[1::2]):
@@ -468,11 +510,20 @@ def cmd_where(args):
             print(f"core {cpu}: pc {pc.group(1) if pc else '?'}  lr "
                   f"{lr.group(1) if lr else '?'}  (the RK3576's)")
             continue
+        # (the MCU's cores, 0 and 1; past the RK3576's eight, the LoRa
+        # module's RP2350, `run --lora`)
+        whose = ""
+        funcs = mcu
+        if int(cpu) >= 10:
+            if module is None:
+                module = functions(elf_of("lora.json"), bootrom)
+            funcs, whose = module, "  (the LoRa module's)"
         pc = int(re.search(r"R15=([0-9a-f]+)", regs).group(1), 16)
         lr = int(re.search(r"R14=([0-9a-f]+)", regs).group(1), 16)
         name = lambda a: next((f"{n}+{a - s:#x}" for s, e, n in funcs
                                if s <= (a & ~1) < e), "?")
-        print(f"core {cpu}: pc {pc:08x} {name(pc)}  lr {lr:08x} {name(lr)}")
+        print(f"core {cpu}: pc {pc:08x} {name(pc)}  lr {lr:08x} "
+              f"{name(lr)}{whose}")
     return 0
 
 
@@ -940,6 +991,12 @@ def main():
                                 "which ModemManager and FlipCTL take; its "
                                 "calls on this PC's network (through passt, "
                                 "if installed)")
+            p.add_argument("--lora", metavar="FILE.uf2", nargs="?", const="",
+                           help="the LoRa module on the GPIO header: its own "
+                                "RP2350 on the header's USB, an SX1262; its "
+                                "firmware Meshtastic's (scripts/fetch_lora.py) "
+                                "unless a .uf2 is given, in its flash "
+                                "(devices/NAME/lora-flash.bin) from then on")
             p.add_argument("--gnss", metavar="LAT,LON[,ALT]",
                            help="... where the modem's GNSS receiver finds "
                                 "itself (degrees, metres; the Royal "

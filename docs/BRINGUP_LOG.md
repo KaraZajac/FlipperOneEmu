@@ -4258,3 +4258,152 @@ register headers.
        chip back, NetworkManager's, disconnected. About 28 s, the rfkill cycle after
        it unchanged. The regression passes: the smoke test (41 s) and MaskROM
        (16 s), linux_check (402 s, with these checks) and its U-Boot run (263 s).
+
+136. **The LoRa module: its own RP2350 on the GPIO header's USB, an SX1262, and a mesh
+     to talk to.** The Kickstarter (its pictures of the module's parts), Flipper's docs
+     and the press give the module as a GPIO module: an RP2350 of its own with a Semtech
+     SX1262 (863-928 MHz, up to +28 dBm, a switchable LNA), for MeshCore, Meshtastic
+     and Reticulum. Flipper's Wi-Fi page says the GPIO header's USB 2.0 is the USB 2.0
+     lanes of the SL6341 hub's port 1, whose USB 3.0 lanes the MT7921 takes. The
+     module's firmware, and so what Linux sees of it, is not published.
+     - **The emulated module** (`run --lora`): a second RP2350, CPU cluster 3, with its
+       own flash (`devices/NAME/lora-flash.bin`) and OTP (`lora-otp.bin`: its chip ID
+       made at the first run and kept, and Meshtastic's MAC and node number with it).
+       It sits on the hub's USB 2.0 port 1 (`1-1.1`), which the hub now has. Until
+       Flipper's firmware is published it runs Meshtastic 2.7.26's build for the Pico 2
+       (`scripts/fetch_lora.py`, pinned by SHA-256), wired as that build expects
+       Waveshare's SX1262 board. Flipper OS finds `2e8a:000f` (Raspberry Pi Pico 2),
+       and `cdc_acm` makes it `ttyACM0`, with Meshtastic's serial API on it.
+     - **Its USB** (`fo_usb_dev.c`): a QEMU USB device whose transfers become
+       transactions on the RP2350's controller. It follows `usb_host.c`'s rules turned
+       round: the chip's CPU goes first, 20 us between transactions, a NAK tried
+       again after 50 us, an idle IN endpoint polled less and less often.
+       - QEMU's xHCI wants SET_ADDRESS answered at once. It is, and the request is
+         then passed to the chip behind it.
+       - Like usb-host it is a host's device, so interrupt transfers wait too.
+       - Its endpoints come from the configuration descriptor as it goes past.
+     - **Its radio** (`sx1262.c`), on the RP2350's SPI1 (QEMU's PL022; the RP2350 now
+       has SPI0 and SPI1), NSS on GP3, BUSY GP2, DIO1 GP20, NRESET GP15:
+       - the SX1262's commands as RadioLib sends them;
+       - its version string ("SX1261 V2D 2D02", which an SX1262 reads too), its
+         registers and buffer;
+       - its IRQs on DIO1, and BUSY;
+       - TX that takes the time on air of Semtech's formula; RX, single and
+         continuous; CAD; RSSI and packet status.
+       Its "air" is a chardev that carries one JSON line per packet
+       (`devices/NAME/lora-air.sock`).
+     - **What the RP2350 model needed.** Each is something Flipper's MCU firmware
+       never does:
+       - a second chip: a `cluster-id` property, its RAM blocks named by it (QEMU
+         wants the names unique), its UARTs kept off QEMU's serial ports, and 12 CPUs
+         for the machine (TCG makes room for that many threads);
+       - narrow reads of SIO: the SDK's `get_core_num()` reads CPUID through a
+         non-volatile pointer, GCC makes that an LDRSB, and the read faulted (a
+         precise bus fault in `malloc`'s lock);
+       - each core's SIO_IRQ_FIFO and SIO_IRQ_BELL: FreeRTOS's SMP port wakes the
+         other core through them. Without them, arduino-pico's
+         `__freertos_idle_other_core()` waited forever before the first flash write;
+       - PIO: arduino-pico runs a cycle counter on PIO2 (`jmp x--` to itself, at 150
+         MHz). The model stepped it one instruction at a time in the main loop and
+         starved everything else. A machine counting down to itself is now brought to
+         the present at once, and its block's timer waits for the count to end;
+       - the chip's own reset (its watchdog's, which the SDK's reboot uses, and
+         SYSRESETREQ). The MCU's resets the whole Flipper, as it should. A module's
+         now resets that chip alone, its NVICs and SysTicks with it, in the main loop
+         with the CPUs paused. Meshtastic reboots to take a new region, and before
+         this the reboot took Linux down with it;
+       - `where` names the module's cores (10 and 11) from its firmware's ELF.
+     - **The air** (`scripts/lora_air.py`) connects to each `--lora` device and relays
+       what one sends to the others. It prints each packet; for Meshtastic's, who sent
+       what to whom (decrypted with LongFast's key: AES-CTR; AES, CCM and X25519 are
+       in pure Python here). A small mesh is on the air too:
+       - "Emulator Bot": its node info and its position (Greenwich), an answer to
+         each text, an ack to one sent to it;
+       - "Emulator Repeater": it floods what a module broadcasts, after the packet's
+         time on air and a backoff (a sender cannot hear while it sends), and that is
+         the sender's implicit ack.
+     - **Direct messages are PKI's.** The module refused the first direct message to
+       the bot with routing error 39. Its log has the reason: "Unknown public key for
+       destination node 0x%08x (portnum %d), refusing to send legacy DM". On receive it
+       has "Rejecting legacy DM" for one sent with the channel's key. Meshtastic 2.7
+       sends direct messages with PKI alone, so the mesh now does PKI too:
+       - each of its nodes has an X25519 key pair, fixed (a hash of its name), and
+         its node info carries the public key;
+       - the bot learns a module's key from that module's node info. A direct
+         message it cannot open (the sender's key not known) gets the NAK that a
+         node's `ReliableRouter` sends, `PKI_UNKNOWN_PUBKEY`. On that NAK the module
+         sends its node info ("PKI decrypt failure, send a NodeInfo", under the short
+         60 s hold), and its client sends the message again (`lora_mesh.py` does,
+         once);
+       - the message's key is SHA-256 of X25519's secret, for AES-256-CCM (8-byte
+         tag). The nonce is the packet's id, an extra nonce over the id's high
+         half, and the sender (CryptoEngine's `initNonce`); the tag and the extra
+         nonce follow the ciphertext, and the channel byte is 0;
+       - acks stay on the channel's key, as Meshtastic's are.
+       Each primitive matches its published vectors (FIPS-197's AES-256, RFC 3610's
+       CCM, RFC 7748's X25519), and the firmware agrees: the bot opened the module's
+       message, and the module accepted the bot's answer.
+     - **A node's info after a reboot.** After rebooting to take its region, the module
+       held its node info back for 10 minutes. Its log said "Skip send NodeInfo since
+       we sent it <600s ago", yet it had sent none in that boot. Its source at the
+       pinned tag (`TransmitHistory.cpp`, `NodeInfoModule.cpp`) explains it:
+       - its transmit history (`transmit_history.dat`, in its flash) records when it
+         last sent each kind of packet. With no clock (no GPS, no RTC) it records the
+         second of its uptime;
+       - after a reboot, an entry close to the present uptime counts as just sent.
+         The entry here was its first boot's, made while it had no region, so that
+         packet never went on the air;
+       - every path to sending its node info goes through that 10-minute hold, except
+         the one after a `PKI_UNKNOWN_PUBKEY` NAK, which holds 60 s.
+       Meshtastic's apps give a node the time when they connect (AdminMessage
+       `set_time_only`). With a clock the module ignores those uptime entries, and a
+       rebooted module announces itself 33 s after boot. `lora_mesh.py` and the app
+       give it the time too. This is the firmware's own behaviour, the same on the
+       device; the emulation has nothing to do with it.
+     - **From Flipper OS.** `scripts/lora_mesh.py` speaks Meshtastic's serial API with
+       the standard library alone (`info`, `region`, `send`, `listen`).
+       `examples/mesh-chat.fap.py` is a FlipCTL app on the same API: the channel's
+       texts, a message sent, the nodes heard, the region set. On the device it is
+       for the module only as long as Flipper's firmware speaks that API, and Flipper
+       has not said.
+     - **Seen.**
+       - From Flipper OS, `lora_mesh.py send 'hello from the emulated Flipper'`: the
+         module sent it at 869.525 MHz, SF11, 250 kHz (EU_868's LongFast), the
+         repeater flooded it, and the bot answered. Flipper OS printed `text
+         !e7e70001 > ^all Emulator Bot heard: hello from the emulated Flipper`.
+       - The module relays the mesh's packets, as a Meshtastic client does.
+       - `region EU_868` reboots the module alone (its USB gone and back, `ttyACM0`
+         again) with Linux up throughout, and its node number is the same after.
+       - `examples/mesh-chat.fap.py` on the panel (FlipCTL's, on the Python Runtime)
+         showed "LongFast on EU_868". Send's "Anyone on the mesh?" went out, marked
+         "..." until the repeater's flood came back as its ack, and the bot's answer
+         followed. FlipCTL runs as the user with `dialout` among its unit's groups,
+         so its apps can open `ttyACM0`. A shell's user is not in `dialout`, hence
+         `sudo` for `lora_mesh.py`.
+       - flipctl's `wrap()` measures the font of the Log view (HaxrCorp 4090). A
+         Detail view's text rows are Busy9px, about half again as wide, so a long
+         line wrapped by it still ran off the panel. The chat is a Log.
+       - Two Flipper Ones on one air (`lora_air.py -n app1 -n lora2`): what one's app
+         sent, the other's `lora_mesh.py listen` printed. A direct message between
+         them followed Meshtastic's key exchange between two of its own firmwares.
+         The receiver had not heard the sender's key and NAKed `PKI_UNKNOWN_PUBKEY`.
+         The sender's module sent its node info, `lora_mesh.py` sent the message
+         again, and it arrived and was acked.
+     - **Not yet:**
+       - MeshCore and Reticulum: neither publishes a build for this RP2350 and
+         SX1262 (MeshCore's would be built with PlatformIO);
+       - Flipper's own firmware for the module;
+       - the module's I2C (GPS, sensors), and its power from the header.
+       The module's two cores take about one and a half host cores while it runs,
+       busy or not; why, not yet looked into.
+     - **Checked.** `linux_check --lora` (about 210 s) checks:
+       - the module's USB (`1-1.1`, `2e8a:000f`, `ttyACM0`), and a new node with no
+         region;
+       - `region EU_868`: the module reboots alone, Linux stays up, and the node is
+         the same;
+       - a text to the channel, out at 869.525 MHz, SF11, 250 kHz, with the
+         repeater's flood (its implicit ack) and the bot's answer;
+       - a direct message with PKI, its ack and the answer.
+       The regression passes, with this check now part of it: the smoke test
+       (41 s), MaskROM (16 s), linux_check (406 s), its U-Boot run (259 s) and
+       its LoRa run (210 s).

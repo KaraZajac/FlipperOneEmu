@@ -4,13 +4,16 @@
 """A flash image from .uf2 files, as the RP2350's flash would hold them.
 
     scripts/uf2.py OUT.bin firmware/mcu/BUILD/flipper-one-mcu-f1-recovery-*.uf2
+    scripts/uf2.py --place-all OUT.bin APP.uf2
 
 OUT.bin is the 16 MiB flash, erased (0xff), with each block of the UF2 files
 written at its address (0x10000000 is the flash's first byte). A recovery
 .uf2 carries absolute addresses: the partition table at 0, the firmware in
 partition A after it. A firmware .uf2's blocks are for the boot ROM to place
 in a partition (family rp2350-arm-s); this tool writes only "absolute" ones
-and says so for the rest. `--info` lists what a UF2 holds.
+and says so for the rest. On a chip whose flash has no partition table (a
+module's RP2350) the boot ROM writes every block at its address, whatever
+its family: `--place-all` does too. `--info` lists what a UF2 holds.
 """
 import argparse
 import struct
@@ -50,6 +53,9 @@ def main():
     ap.add_argument("out", help="the flash image to write (or a UF2 with --info)")
     ap.add_argument("uf2", nargs="*")
     ap.add_argument("--info", action="store_true", help="list what UF2s hold")
+    ap.add_argument("--place-all", action="store_true",
+                    help="every block at its address, whatever its family "
+                         "(a flash with no partition table)")
     args = ap.parse_args()
     if args.info:
         for path in [args.out] + args.uf2:
@@ -69,7 +75,8 @@ def main():
         for flags, addr, payload, family in blocks(path):
             if flags & F_NOT_MAIN:
                 continue
-            if family is not None and FAMILIES.get(family) != "absolute":
+            if family is not None and FAMILIES.get(family) != "absolute" \
+                    and not args.place_all:
                 skipped[FAMILIES.get(family, hex(family))] = \
                     skipped.get(FAMILIES.get(family, hex(family)), 0) + 1
                 continue

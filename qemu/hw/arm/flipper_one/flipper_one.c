@@ -47,6 +47,7 @@
 #include <libfdt.h>
 #include "qemu/guest-random.h"
 #include "hw/usb/usb.h"
+#include "hw/ssi/ssi.h"
 #include <zstd.h>
 
 #define TYPE_FLIPPER_ONE MACHINE_TYPE_NAME("flipper-one")
@@ -124,6 +125,14 @@ struct FlipperOneState {
     bool ufs_factory;           /* its UFS as its maker ships it, until it
                                    is provisioned (property) */
     struct USBDevice *rm520n;   /* ... it, on the hub's port 4 */
+    char *lora;                 /* a LoRa module on the GPIO header: its
+                                   RP2350's flash image (property) */
+    RP2350State lora_mcu;       /* ... its RP2350 */
+    DeviceState *lora_usb;      /* ... its USB, on the hub's port 1 */
+    DeviceState *lora_radio;    /* ... its SX1262 */
+    char *lora_air;             /* ... the air: a chardev's id (property) */
+    char *lora_otp;             /* ... its RP2350's OTP (property): its IDs,
+                                   kept (its MAC, Meshtastic's node, by them) */
     bool m2_vcc, m2_power, m2_unreset;  /* the slot's 3.3 V, and its
                                    FULL_CARD_POWER_OFF# and RESET#
                                    released (high) */
@@ -435,6 +444,37 @@ static void flipper_one_main_int(void *opaque, int n, int level)
 
 /* CPU_INT (GPIO35, open drain, the board's pull-up): the RK3576's GPIO2_A6,
  * and the host link */
+/* the LoRa module's RP2350 and its SX1262: NSS (GP3) and NRESET (GP15)
+ * the radio's inputs, BUSY (GP2) and DIO1 (GP20) the RP2350's */
+static void lora_nss(void *opaque, int pin, bool level, int64_t when_ns)
+{
+    FlipperOneState *s = opaque;
+
+    qemu_set_irq(qdev_get_gpio_in_named(s->lora_radio, SSI_GPIO_CS, 0),
+                 level);
+}
+
+static void lora_nreset(void *opaque, int pin, bool level, int64_t when_ns)
+{
+    FlipperOneState *s = opaque;
+
+    qemu_set_irq(qdev_get_gpio_in_named(s->lora_radio, "nreset", 0), level);
+}
+
+static void lora_busy(void *opaque, int n, int level)
+{
+    FlipperOneState *s = opaque;
+
+    rp2350_pin_drive(&s->lora_mcu, 2, level);
+}
+
+static void lora_dio1(void *opaque, int n, int level)
+{
+    FlipperOneState *s = opaque;
+
+    rp2350_pin_drive(&s->lora_mcu, 20, level);
+}
+
 static void flipper_one_cpu_int(void *opaque, int pin, bool level,
                                 int64_t when_ns)
 {
@@ -1786,6 +1826,60 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
             qdev_realize_and_unref(m, usb1, &error_fatal);
             s->rm520n = USB_DEVICE(m);
         }
+        /* a GPIO module, the LoRa module: an RP2350 of its own (its CPU
+         * cluster 3), its firmware in its flash (-machine lora=FLASH), on
+         * the GPIO header's USB 2.0 (the hub's port 1: "1.1"), powered by
+         * the header's 5 V, which is its VBUS */
+        if (s->lora) {
+            DeviceState *mod;
+
+            object_initialize_child(OBJECT(ms), "lora-mcu", &s->lora_mcu,
+                                    TYPE_RP2350);
+            mod = DEVICE(&s->lora_mcu);
+            qdev_prop_set_string(mod, "bootrom", ms->firmware);
+            qdev_prop_set_string(mod, "flash", s->lora);
+            if (s->lora_otp) {
+                qdev_prop_set_string(mod, "otp", s->lora_otp);
+            }
+            qdev_prop_set_uint32(mod, "cluster-id", 3);
+            qdev_connect_clock_in(mod, "sysclk", s->mcu_clk);
+            sysbus_realize(SYS_BUS_DEVICE(mod), &error_fatal);
+            s->lora_usb = qdev_new(TYPE_FO_USB_DEV);
+            qdev_prop_set_string(s->lora_usb, "port", "1.1");
+            qdev_realize_and_unref(s->lora_usb, usb1, &error_fatal);
+            s->lora_mcu.usb.pullup_fn = fo_usb_dev_pullup;
+            s->lora_mcu.usb.pullup_opaque = s->lora_usb;
+            fo_usb_dev_connect(s->lora_usb, &rp2350_usb_ops, &s->lora_mcu);
+            rp2350_usb_vbus(&s->lora_mcu, true);
+            /* no battery on the module (Meshtastic's Pico 2 build reads a
+             * battery's divider on AIN0, GP26): 0 V there */
+            s->lora_mcu.adc_mv[0] = 0;
+            /* its radio, an SX1262 on SPI1, wired as Meshtastic's Pico 2
+             * build wants it (Waveshare's SX1262 board): NSS GP3, BUSY
+             * GP2, DIO1 GP20, NRESET GP15 (the radio's own pull-up; NSS
+             * the board's); the air a chardev (-machine lora-air=ID) */
+            s->lora_radio = qdev_new(TYPE_SX1262);
+            if (s->lora_air) {
+                Chardev *chr = qemu_chr_find(s->lora_air);
+
+                if (!chr) {
+                    error_report("flipper-one: lora-air: no chardev '%s'",
+                                 s->lora_air);
+                    exit(1);
+                }
+                qdev_prop_set_chr(s->lora_radio, "air", chr);
+            }
+            ssi_realize_and_unref(s->lora_radio,
+                                  rp2350_spi_bus(&s->lora_mcu, 1),
+                                  &error_fatal);
+            s->lora_mcu.ext_pullup |= 1ull << 3 | 1ull << 15;
+            rp2350_pin_listen(&s->lora_mcu, 3, lora_nss, s);
+            rp2350_pin_listen(&s->lora_mcu, 15, lora_nreset, s);
+            qdev_connect_gpio_out_named(s->lora_radio, "busy", 0,
+                                        qemu_allocate_irq(lora_busy, s, 0));
+            qdev_connect_gpio_out_named(s->lora_radio, "dio1", 0,
+                                        qemu_allocate_irq(lora_dio1, s, 0));
+        }
         rk3576_gpio_in(&s->rk3576, 1, 29, false);
         rk3576_gpio_in(&s->rk3576, 1, 22, true);
         rk3576_gpio_in(&s->rk3576, 1, 23, true);
@@ -2121,6 +2215,47 @@ static void flipper_one_set_ufs_factory(Object *obj, bool value, Error **errp)
     FLIPPER_ONE(obj)->ufs_factory = value;
 }
 
+static char *flipper_one_get_lora_otp(Object *obj, Error **errp)
+{
+    return g_strdup(FLIPPER_ONE(obj)->lora_otp);
+}
+
+static void flipper_one_set_lora_otp(Object *obj, const char *value,
+                                     Error **errp)
+{
+    FlipperOneState *s = FLIPPER_ONE(obj);
+
+    g_free(s->lora_otp);
+    s->lora_otp = g_strdup(value);
+}
+
+static char *flipper_one_get_lora_air(Object *obj, Error **errp)
+{
+    return g_strdup(FLIPPER_ONE(obj)->lora_air);
+}
+
+static void flipper_one_set_lora_air(Object *obj, const char *value,
+                                     Error **errp)
+{
+    FlipperOneState *s = FLIPPER_ONE(obj);
+
+    g_free(s->lora_air);
+    s->lora_air = g_strdup(value);
+}
+
+static char *flipper_one_get_lora(Object *obj, Error **errp)
+{
+    return g_strdup(FLIPPER_ONE(obj)->lora);
+}
+
+static void flipper_one_set_lora(Object *obj, const char *value, Error **errp)
+{
+    FlipperOneState *s = FLIPPER_ONE(obj);
+
+    g_free(s->lora);
+    s->lora = g_strdup(value);
+}
+
 static bool flipper_one_get_modem(Object *obj, Error **errp)
 {
     return FLIPPER_ONE(obj)->modem;
@@ -2191,11 +2326,27 @@ static void flipper_one_class_init(ObjectClass *oc, const void *data)
     mc->init = flipper_one_init;
     mc->default_ram_size = 4 * GiB;             /* the RK3576's DRAM */
     mc->default_ram_id = "flipper-one.dram";
-    /* the RP2350's two cores and the RK3576's eight (TCG gives a thread to
-     * as many as this says) */
-    mc->default_cpus = 2 + RK3576_NCPUS;
+    /* the RP2350's two cores and the RK3576's eight, and a module's RP2350's
+     * two (-machine lora=...): TCG makes room for as many threads as this
+     * says, and the cores it has are the board's */
+    mc->default_cpus = 2 + RK3576_NCPUS + 2;
     mc->min_cpus = 2 + RK3576_NCPUS;
-    mc->max_cpus = 2 + RK3576_NCPUS;
+    mc->max_cpus = 2 + RK3576_NCPUS + 2;
+    object_class_property_add_str(oc, "lora", flipper_one_get_lora,
+                                  flipper_one_set_lora);
+    object_class_property_set_description(oc, "lora",
+        "A LoRa module on the GPIO header: its RP2350's flash image (its "
+        "firmware, and what the firmware keeps there)");
+    object_class_property_add_str(oc, "lora-otp", flipper_one_get_lora_otp,
+                                  flipper_one_set_lora_otp);
+    object_class_property_set_description(oc, "lora-otp",
+        "The LoRa module's RP2350's OTP image (its IDs: the chip's own from "
+        "the first run)");
+    object_class_property_add_str(oc, "lora-air", flipper_one_get_lora_air,
+                                  flipper_one_set_lora_air);
+    object_class_property_set_description(oc, "lora-air",
+        "The LoRa module's air: a chardev's id (scripts/lora_air.py at its "
+        "other end)");
     object_class_property_add_str(oc, "flash", flipper_one_get_flash,
                                   flipper_one_set_flash);
     object_class_property_set_description(oc, "flash",

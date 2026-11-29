@@ -53,6 +53,8 @@ arm_common_ss.add(when: 'CONFIG_FLIPPER_ONE', if_true: files(
   'host_spi.c',
   'rp2350_usb.c',
   'usb_host.c',
+  'fo_usb_dev.c',
+  'sx1262.c',
   'mt7921.c',
   'mt7921_sdr.c',
   'rm520n.c',
