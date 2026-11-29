@@ -286,8 +286,9 @@ same modules. The modules, as the Kickstarter (2026-11) and Flipper's posts give
   and Reticulum. How it connects (the M.2 slot, by one report; Key B has no SPI, so a
   bridge or an MCU on the card) is not published.
 - SDR: today the Wi-Fi chip itself, the MT7921 through BirriaSDR
-  (flipperdevices/BirriaSDR: 2156-2610 and 4500-6200 MHz, 14-bit I/Q, 10 to 80 MSps,
-  receive only), which FlipCTL lends to apps (its `mt7921` claim; the FPV Receiver app).
+  (flipperdevices/BirriaSDR: 2190-2610 and 4500-6200 MHz on the Flipper's chip, 14-bit
+  I/Q, 10 to 80 MSps, receive only), which FlipCTL lends to apps (its `mt7921` claim;
+  the FPV Receiver app).
   An SDR module (24-1700 MHz, 10 MHz wide, a USB device on top): not final, its chip
   not published.
 - 5G: the Quectel RM520N-GL (sub-6 GHz) in the M.2 slot (M5's model, below).
@@ -301,11 +302,22 @@ same modules. The modules, as the Kickstarter (2026-11) and Flipper's posts give
       catalogue's, the runtime a script needs along), `app open` (FlipCTL's IPC),
       `app list`, `key`, `shot`; `examples/modem-status.fap.py`, against the 5G module
       through ModemManager (2026-11-28, log 133)
-- ☐ SDR, the MT7921 through BirriaSDR: the chip's side of its protocol (its own program
-      by the boot ROM's download, the register transport, tuning, gain and filters, the
-      capture engine's I/Q events), and an RF scene to hear (tones, Wi-Fi's bursts, an
-      analog FPV transmitter at 5.8 GHz): libbirriasdr, SoapyBirria and the FPV
-      Receiver app unchanged
+- ☑ SDR, the MT7921 through BirriaSDR (`mt7921_sdr.c`): the chip's side of its
+      protocol, BirriaSDR's Flipper One release (its program known by its SHA-256 at
+      the boot ROM's download; the mailbox, GO, STOP, the packet limit; the RF SPI
+      bridge, the receive LO's word, the rate, the gain codes, the filter's width; I/Q
+      events of 8,320 bytes at 10 to 80 MSps, made as the host takes them, never ahead
+      of real time); the ROM's patch kept through a WFSYS reset, as on the chip; the
+      descriptor patch of `birria_burst` and the enumeration after it. An RF scene:
+      noise, carriers, the Wi-Fi model's networks (OFDM frames: beacons, traffic), an
+      analog FPV transmitter on F4 (PAL colour bars). libbirriasdr through ctypes, and
+      FlipCTL's FPV Receiver unchanged: its scan finds F4 and it shows the picture, with
+      `run --sdr-speed 0.05` (its video thread too slow here for real time)
+      (2026-11-28, log 135). Not tried: SoapyBirria; the main branch's older events;
+      the program's source faults (8, 9) and their gap markers, which the model never
+      has
+- ☐ A scene of one's own for the SDR: emitters placed from a file (carriers, Wi-Fi,
+      FPV), an I/Q recording replayed at its frequency
 - ◐ 5G as the RM520N-GL is: SuperSpeed on the hub's port 4 (`2-1.4`), its five
       interfaces (DIAG, NMEA, two AT, QMI on 4: `wwu1u4i4`); Quectel's AT commands,
       as ModemManager and an app use them; GNSS: started by ModemManager's

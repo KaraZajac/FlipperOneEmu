@@ -108,6 +108,15 @@
  * channel too: its networks' clients at their work, as the air has them
  * (below); the channel's survey, its busy time.
  *
+ * With no driver on it, BirriaSDR makes a receiver of it (mt7921_sdr.c):
+ * its own program by the ROM's download, the RF SPI bridge (vendor
+ * requests 0x63 and 0x66 of type 0xc0 and 0x40), its I/Q on 0x84. The
+ * WFSYS reset keeps the ROM's patch, as the chip does (only a power cycle
+ * clears it), so a program needs a chip no driver patched. Its RAM copy of
+ * the configuration descriptor can be patched (0x7c0531c8, endpoint 0x84's
+ * SuperSpeed burst, as birria_burst does), which the next USB reset
+ * brings in: Linux finds the descriptor changed and enumerates it again.
+ *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -124,6 +133,7 @@
 #include "hw/usb/desc.h"
 #include "net/net.h"
 #include "flipper_one.h"
+#include "mt7921_sdr.h"
 #include "sae.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(MT7921State, MT7921)
@@ -214,6 +224,11 @@ struct MT7921State {
     int l2rx_len;
     /* the chip's registers: std and uhw, the Bluetooth's and Wi-Fi's */
     GHashTable *regs;                   /* address → value (else 0) */
+    MT7921Sdr *sdr;                     /* the chip as BirriaSDR has it */
+    char *sdr_speed_prop;               /* "sdr-speed": its clock's share of
+                                           real time */
+    uint8_t burst;                      /* 0x84's SuperSpeed burst, as the
+                                           descriptor's RAM copy says */
     /* its Wi-Fi */
     char *wifi_mac_prop;                /* "wifi-mac" (MediaTek's OUI, "FO",
                                            2 unless told) */
@@ -348,22 +363,28 @@ static const USBDescStrings mt7921_strings = {
 /* the Wi-Fi's interface: its endpoints in the order mt76 takes their roles
  * from (IN: received frames and events, then the MCU's queue; OUT: MCU
  * commands, then best effort, background, video, voice, management) */
-#define WIFI_EP(addr, mps) { .bEndpointAddress = (addr),                  \
-        .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = (mps) }
-#define WIFI_IFACE(mps) {                                               \
+#define WIFI_EP_B(addr, mps, burst) { .bEndpointAddress = (addr),         \
+        .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = (mps), \
+        .bMaxBurst = (burst) }
+#define WIFI_EP(addr, mps) WIFI_EP_B(addr, mps, 0)
+#define WIFI_IFACE_B(mps, burst) {                                      \
         .bInterfaceNumber = 3, .bNumEndpoints = 8,                      \
         .bInterfaceClass = 0xff, .bInterfaceSubClass = 0xff,            \
         .bInterfaceProtocol = 0xff,                                     \
         .eps = (USBDescEndpoint[]) {                                    \
-            WIFI_EP(USB_DIR_IN | 4, mps), WIFI_EP(USB_DIR_IN | 5, mps), \
+            WIFI_EP_B(USB_DIR_IN | 4, mps, burst),                      \
+            WIFI_EP(USB_DIR_IN | 5, mps),                               \
             WIFI_EP(USB_DIR_OUT | 8, mps), WIFI_EP(USB_DIR_OUT | 4, mps), \
             WIFI_EP(USB_DIR_OUT | 5, mps), WIFI_EP(USB_DIR_OUT | 6, mps), \
             WIFI_EP(USB_DIR_OUT | 7, mps), WIFI_EP(USB_DIR_OUT | 9, mps), \
         } }
+#define WIFI_IFACE(mps) WIFI_IFACE_B(mps, 0)
 
 static const USBDescIface wifi_iface_fs = WIFI_IFACE(64);
 static const USBDescIface wifi_iface_hs = WIFI_IFACE(512);
 static const USBDescIface wifi_iface_ss = WIFI_IFACE(1024);
+/* (0x84 at burst 3: its descriptor as birria_burst patches it) */
+static const USBDescIface wifi_iface_ss_b3 = WIFI_IFACE_B(1024, 3);
 
 static const USBDescIface bt_ifaces_fs[N_BT_IFACES] = BT_IFACES(64, 1);
 static const USBDescIface bt_ifaces_hs[N_BT_IFACES] = BT_IFACES(512, 4);
@@ -425,18 +446,32 @@ static const USBDescDevice mt7921_dev_ss = {
         .nif = 1, .ifs = &wifi_iface_ss,
     } },
 };
-
-static const USBDesc mt7921_desc = {
-    .id = {
-        .idVendor = 0x0e8d, .idProduct = 0x7961, .bcdDevice = 0x0100,
-        .iManufacturer = STR_MANUFACTURER, .iProduct = STR_PRODUCT,
-        .iSerialNumber = STR_SERIAL,
-    },
-    .full = &mt7921_dev_fs,
-    .high = &mt7921_dev_hs,
-    .super = &mt7921_dev_ss,
-    .str = mt7921_strings,
+static const USBDescDevice mt7921_dev_ss_b3 = {
+    .bcdUSB = 0x0320, .bDeviceClass = 0xef, .bDeviceSubClass = 0x02,
+    .bDeviceProtocol = 0x01, .bMaxPacketSize0 = 9, .bNumConfigurations = 1,
+    .confs = (USBDescConfig[]) { {
+        .bNumInterfaces = 4, .bConfigurationValue = 1,
+        .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_SELFPOWER |
+                        USB_CFG_ATT_WAKEUP,
+        .bMaxPower = 50,
+        .nif_groups = 1, .if_groups = &bt_group_ss,
+        .nif = 1, .ifs = &wifi_iface_ss_b3,
+    } },
 };
+
+#define MT7921_DESC(ss) {                                               \
+    .id = {                                                             \
+        .idVendor = 0x0e8d, .idProduct = 0x7961, .bcdDevice = 0x0100,   \
+        .iManufacturer = STR_MANUFACTURER, .iProduct = STR_PRODUCT,     \
+        .iSerialNumber = STR_SERIAL,                                    \
+    },                                                                  \
+    .full = &mt7921_dev_fs,                                             \
+    .high = &mt7921_dev_hs,                                             \
+    .super = (ss),                                                      \
+    .str = mt7921_strings,                                              \
+}
+static const USBDesc mt7921_desc = MT7921_DESC(&mt7921_dev_ss);
+static const USBDesc mt7921_desc_b3 = MT7921_DESC(&mt7921_dev_ss_b3);
 
 /* ------------------------------------------------------- HCI's events */
 
@@ -2597,12 +2632,18 @@ static uint32_t mt7921_reg(MT7921State *s, uint32_t a)
         return reg_get(s, a) | BIT(22);
     case 0x820d4230:                            /* WTBL update: never busy */
         return reg_get(s, a) & ~BIT(31);
-    default:
+    default: {
+        uint32_t v;
+
         if (a >= 0x820d8000 && a < 0x820d8000 + 20 * 0x100 &&
             (a & 0xff) == 0x78) {               /* a WTBL's DW30: the ack's */
             return 0x8282;                      /* RCPI (-42 dBm) */
         }
+        if (mt7921_sdr_read(s->sdr, a, &v)) {   /* (BirriaSDR's) */
+            return v;
+        }
         return reg_get(s, a);
+    }
     }
 }
 
@@ -2617,6 +2658,11 @@ static void mt7921_reg_write(MT7921State *s, uint32_t a, uint32_t v)
     if (a == 0x820e5000) {                      /* RMAC's RFCR */
         s->rfcr = v;
     }
+    if (a == 0x7c0531c8) {                      /* the configuration */
+        s->burst = v & 0xff;                    /* descriptor's RAM copy:
+                                                   0x84's companion */
+    }
+    mt7921_sdr_write(s->sdr, a, v);
 }
 
 /* --------------------------------------------------- its Wi-Fi's MCU */
@@ -2685,11 +2731,12 @@ static void wifi_flush(MT7921State *s)
     }
 }
 
-/* the WFSYS reset (a pulse on WF_SUBSYS_RST): its MCU back in its ROM */
+/* the WFSYS reset (a pulse on WF_SUBSYS_RST): its MCU back in its ROM,
+ * with the ROM's patch still in (only a power cycle clears that) */
 static void wifi_reset(MT7921State *s)
 {
-    s->wifi_patched = false;
     s->conn_on_misc = 1;                        /* (powered, nothing on) */
+    mt7921_sdr_reset(s->sdr, false);
     wifi_flush(s);
     timer_del(s->scan);
     timer_del(s->beacon);
@@ -4269,6 +4316,10 @@ static void wifi_legacy(MT7921State *s, uint8_t cid, uint8_t seq,
         break;
     case 0x01:                                  /* TARGET_ADDRESS_LEN_REQ */
     case 0x05:                                  /* PATCH_START_REQ */
+        if (n >= 12) {                          /* (address, length, mode) */
+            mt7921_sdr_target(s->sdr, ldl_le_p(pl), ldl_le_p(pl + 4),
+                              ldl_le_p(pl + 8));
+        }
         wifi_event(s, 0x01, seq, 0, NULL, 0);   /* (its data: FW_SCATTER) */
         break;
     case 0x07:                                  /* PATCH_FINISH_REQ */
@@ -4277,6 +4328,18 @@ static void wifi_legacy(MT7921State *s, uint8_t cid, uint8_t seq,
                                                    event's own) */
         break;
     case 0x02:                                  /* FW_START_REQ: running */
+        if (n >= 8 && mt7921_sdr_start(s->sdr, ldl_le_p(pl),
+                                       ldl_le_p(pl + 4))) {
+            uint8_t ack[40] = { 0 };            /* BirriaSDR's program: the
+                                                   ROM's ACK (RXD0 and its
+                                                   4-byte trailer), no more */
+            stl_le_p(ack, 0x38000024);
+            ack[28] = 0x01;
+            ack[29] = seq;
+            wifi_in(s, wifi_event_ep(s) == 4 ? 0 : 1, ack, sizeof(ack),
+                    NULL, 0);
+            break;
+        }
         wifi_event(s, 0x01, seq, 0, NULL, 0);
         s->conn_on_misc = (s->conn_on_misc & ~3) | 3;
         s->rfcr = RFCR_STATION;
@@ -4516,6 +4579,7 @@ static void mt7921_handle_control(USBDevice *dev, USBPacket *p, int request,
         p->actual_length = MIN(4, length);
         break;
     case 0x5f66:                                /* ... written (WRITE_EXT) */
+    case VendorDeviceOutRequest | 0x66:         /* (BirriaSDR's RF bridge) */
     case 0x5e02:
         if (length >= 4) {
             mt7921_reg_write(s, (uint32_t)value << 16 | index,
@@ -4601,6 +4665,9 @@ static void mt7921_handle_data(USBDevice *dev, USBPacket *p)
         GByteArray *e;                          /* the Wi-Fi's MCU events */
 
         if (!(e = g_queue_pop_head(&s->wq[p->ep->nr == 4 ? 0 : 1]))) {
+            if (p->ep->nr == 4 && mt7921_sdr_in(s->sdr, p)) {
+                return;                         /* (BirriaSDR's I/Q) */
+            }
             p->status = USB_RET_NAK;            /* (nothing to take) */
             return;
         }
@@ -4623,9 +4690,16 @@ static void mt7921_handle_data(USBDevice *dev, USBPacket *p)
         wifi_tx(s, b, p->iov.size);
         return;
     }
-    if (p->pid == USB_TOKEN_OUT) {              /* ISO, the Wi-Fi's
-                                                   firmware data (0x04 while
-                                                   FW_DL_EN): taken */
+    if (p->pid == USB_TOKEN_OUT && p->ep->nr == 4) {    /* the Wi-Fi's
+                                                           firmware data
+                                                           (FW_DL_EN) */
+        g_autofree uint8_t *b = g_malloc(p->iov.size);
+
+        usb_packet_copy(p, b, p->iov.size);
+        mt7921_sdr_download(s->sdr, b, p->iov.size);
+        return;
+    }
+    if (p->pid == USB_TOKEN_OUT) {              /* ISO: taken */
         p->actual_length = p->iov.size;
         return;
     }
@@ -4636,11 +4710,25 @@ static void mt7921_handle_data(USBDevice *dev, USBPacket *p)
 static void mt7921_handle_reset(USBDevice *dev)
 {
     MT7921State *s = MT7921(dev);
+    const USBDesc *desc = s->burst == 3 ? &mt7921_desc_b3 : NULL;
 
     g_byte_array_set_size(s->evq, 0);
     s->ev_left = 0;
     s->wmt_len = 0;
     wifi_flush(s);
+    mt7921_sdr_reset(s->sdr, false);
+    if (s->burst && s->burst != 3) {
+        qemu_log_mask(LOG_UNIMP, "mt7921: 0x84's burst %u in the "
+                      "descriptor: not modelled\n", s->burst);
+    }
+    if (dev->usb_desc != desc) {                /* the descriptor's RAM */
+        dev->usb_desc = desc;                   /* copy, as patched */
+        usb_desc_attach(dev);
+        if (desc) {
+            qemu_log("mt7921: its configuration descriptor as patched: "
+                     "0x84 at burst %u\n", s->burst);
+        }
+    }
 }
 
 void mt7921_power(USBDevice *dev, bool on)
@@ -4653,6 +4741,7 @@ void mt7921_power(USBDevice *dev, bool on)
     }
     if (!on) {
         usb_device_detach(dev);
+        mt7921_sdr_reset(s->sdr, true);
         controller_reset(s);
         timer_del(s->scan);
         timer_del(s->beacon);
@@ -4673,6 +4762,7 @@ void mt7921_power(USBDevice *dev, bool on)
     g_hash_table_remove_all(s->regs);
     s->conn_on_misc = 0;
     s->wifi_patched = false;
+    s->burst = 0;                               /* (its descriptor's own) */
     timer_del(s->scan);
     mt7921_handle_reset(dev);
     usb_device_attach(dev, &err);
@@ -4733,6 +4823,17 @@ static void mt7921_realize(USBDevice *dev, Error **errp)
     s->air_rand = 1;
     s->ap_pending = g_byte_array_new();
     s->regs = g_hash_table_new(g_direct_hash, g_direct_equal);
+    s->sdr = mt7921_sdr_new(dev, s->regs);
+    if (s->sdr_speed_prop) {
+        char *end;
+        double v = g_ascii_strtod(s->sdr_speed_prop, &end);
+
+        if (*end || !(v > 0 && v <= 1)) {
+            error_setg(errp, "mt7921: sdr-speed: more than 0, at most 1");
+            return;
+        }
+        mt7921_sdr_set_speed(s->sdr, v);
+    }
     g_queue_init(&s->wq[0]);
     g_queue_init(&s->wq[1]);
     /* the AP's BSSID: a locally administered one of MediaTek's OUI */
@@ -4771,6 +4872,14 @@ static void mt7921_realize(USBDevice *dev, Error **errp)
         pbkdf2_sha1(s->ap_psk, s->ssid2, 4096, s->pmk, 32);
         qemu_guest_getrandom_nofail(s->gtk, 16);
     }
+    for (int i = 0; i < AP_NETS; i++) {         /* (what BirriaSDR hears) */
+        if (ap_on(s) && ap_net_on(s, i)) {
+            unsigned ch = ap_chan_of(s, i);
+
+            mt7921_sdr_add_wifi(s->sdr, ap_five(i) ? 5000 + 5 * ch :
+                                2407 + 5 * ch, ap_five(i) ? -52 : -45);
+        }
+    }
     controller_reset(s);
     dev->auto_attach = false;                   /* (powered by the board) */
 }
@@ -4784,6 +4893,8 @@ static const Property mt7921_props[] = {
     DEFINE_PROP_STRING("ap-psk", MT7921State, ap_psk),
     /* the speaker's stream, raw SBC as it comes (ffmpeg -f sbc -i FILE) */
     DEFINE_PROP_STRING("speaker", MT7921State, speaker_path),
+    /* BirriaSDR's sample clock, real time's share (1 unless told) */
+    DEFINE_PROP_STRING("sdr-speed", MT7921State, sdr_speed_prop),
     DEFINE_NIC_PROPERTIES(MT7921State, conf),
 };
 

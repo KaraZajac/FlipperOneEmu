@@ -4164,3 +4164,97 @@ register headers.
        drivers on each interface, ModemManager's ports, a GNSS fix read off
        `ttyUSB1`, and the call on `wwu1u4i4`. The full regression passes: the smoke
        test (42 s), MaskROM (16 s), linux_check (398 s) and its U-Boot run (269 s).
+
+135. **The SDR as Flipper's apps have it today: the MT7921 through BirriaSDR.**
+     BirriaSDR (flipperdevices/BirriaSDR) makes a receiver of the Wi-Fi chip; FlipCTL
+     lends the chip to an app (its `mt7921` claim: the drivers unloaded, an rfkill power
+     cycle, the USB node the app's), and its FPV Receiver bundles the library. The
+     release it bundles, v0.1.0-flipperone.3, is 41 commits past the main branch that a
+     first reading covered, and changes what the chip sends: events of 8,320 bytes, a
+     header of 128 bytes before the I/Q (44 before, and a 4-byte trailer after), and a
+     program of 1,664 bytes (1,632).
+     - **What BirriaSDR does with the chip.** With no driver on it and the chip cold, it
+       boots a program of its own by the boot ROM's download, as mt76 boots the
+       vendor's firmware: TARGET_ADDRESS_LEN for 0x00915000, the image on OUT 0x04,
+       FW_START. The program streams to IN 0x84 what the capture engine (ICAP) writes to
+       SRAM, 8,192 bytes of I/Q an event, while the host tunes, sets the gain and the
+       filter over the RF SPI bridge and the chip's registers.
+     - **The model** (`mt7921_sdr.c`) cannot run the program's NDS32 code. It knows the
+       program by its SHA-256 (the release's, 086ff3b4...; the main branch's, 80d343a0...)
+       and does what it does, as the host sees it:
+       - its mailbox (0x02038360): at its start the nonce's answer, state 1 and the boot
+         magic, last; GO (+60) starts the stream, STOP (+36) ends it, a packet limit
+         (+32) ends it by itself; the counts, then the terminal state (2 or 3), last;
+       - its events: the sequence from 0 and the boot's nonce, as many to a USB transfer
+         as the UDMA's aggregation (0x74000018) lets the chip put there (16 at the
+         release's 128 KiB), after the ROM's 40-byte FW_START ACK;
+       - the samples: dense at 40 and 80 MSps, packed at 10 and 20 (two words and two of
+         zeros), the rate as the capture's tap and packer say (0x830ad448[19:18],
+         0x800210b8[17]);
+       - the RF bridge (0x7c004000) to ports 0, 1 and 5 (TOP) as register files: TOP's
+         ID, the VCO calibrated, a synthesizer's LOAD bit clearing itself; RF0's
+         secondary synthesizer word (0xca8) tunes the receiver, its band by RF0
+         0x160[29]; the gain from the forced codes (0x830000c4, 0x83000108; chain 1's
+         0x10000 above) by BirriaSDR's own calibration, else the chip's AGC; the
+         filter's width from RF0 0x160[31:30] and 0x83081000[30:28];
+       - pacing: an event is made when the host's IN transfer asks for it, never ahead
+         of the rate's real time. A reader that holds back (the library's recovering
+         mode stops resubmitting when its queue is full) only slows the stream: no
+         overrun, no gap marker.
+     - **The chip around it.**
+       - The WFSYS reset keeps the ROM's patch, as on the chip (only a power cycle
+         clears it): BirriaSDR's program needs a chip no driver patched, which
+         FlipCTL's claim gives it. The model used to clear the patch with that reset;
+         mt76 takes a patch already there in its stride (PATCH_IS_DL).
+       - `birria_burst` (the FPV Receiver runs it on the chip it is lent) writes the
+         configuration descriptor's RAM copy (0x7c0531c8: 0x84's companion, burst 3)
+         and resets the port. The next USB reset brings that descriptor in; Linux
+         finds it changed ("device firmware changed") and enumerates the chip again at
+         a new address, which the app waits for.
+       - The bridge's writes are vendor requests 0x40/0x66, which the model did not
+         take before; its reads, 0xc0/0x63, it did.
+     - **What it hears**, at the levels an antenna would have them: thermal noise (8 dB
+       noise figure), the LO's leak at DC; carriers at 2425, 2452.5 and 5500 MHz; the
+       Wi-Fi model's networks on their channels (`run --wifi`: OFDM frames, each
+       network's beacon every 102.4 ms, other traffic); an analog FPV transmitter on F4
+       (5800 MHz, FM at 4 MHz deviation): PAL with its colour burst, colour bars, a box
+       moving across, a grey ramp.
+     - **Seen**, with the chip borrowed as FlipCTL lends it:
+       - libbirriasdr, the release's, through Python's ctypes in the device: finite
+         reads at 10, 20, 40 and 80 MSps, each carrier at its offset and its level
+         (at the library's default gain, 2425 MHz at -40 dBFS seen from 2437 MHz, the
+         one at 2452.5 MHz 12 dB below; 5500 MHz at 80 MSps), state 2. An
+         asynchronous read of 10 s at 20 MSps, recovering, then cancelled: 153 million
+         samples (about 15 MSps averaged, the boot included), no gap, STOP's state 3.
+         Without recovery the same read overran at once, its queue full behind a
+         Python callback: as on the device with a consumer that slow.
+       - FlipCTL's FPV Receiver, from the catalogue, unchanged. Its scan (80 MSps,
+         retuned live across the band) finds F4 first, then the channels beside it. In
+         real time it found no video: its video thread, too slow on the emulated
+         cores, drops what it falls behind on (to stay live), and each candidate's
+         check saw 0 fields. A capture of F4, demodulated by hand in the device, has
+         its sync every 1,280 samples (64 us). With the SDR's clock slowed (`run
+         --sdr-speed 0.05`, the property `sdr-speed`) the check found video (10 fields,
+         horizontal lock 993) and the app shows the picture: the bars as luma on the
+         amber panel, the box moving, "Lock". Closed, FlipCTL gives the chip back to
+         Wi-Fi, whose scan finds the four networks again.
+       - Not tried: SoapyBirria (Flipper OS has no SoapySDR), the main branch's events
+         (no library of that branch built for the device), the program's source
+         faults (8, 9) and their gap markers, which the model never has.
+     - **Given back.** FlipCTL's release powers the chip off and on with its drivers
+       loaded again; mt7921u binds at once and brings its firmware and interface up in
+       its own time, then NetworkManager takes the interface. An rfkill block before
+       that is done waited for it (13 s here), the chip still on USB 3 s after, as
+       FlipCTL's comments warn of on the device. In a boot where `rfkill block wlan`
+       had been run by hand, each returned chip's new killswitch (its phy's) came up
+       blocked and NetworkManager kept the interface "unavailable", even after
+       `rfkill unblock wlan` and `nmcli radio wifi on`; why, not found. Without that,
+       the chip is back "disconnected" within the check's wait.
+     - **Checked.** linux_check runs it as an app would (`scripts/sdr_read.py`, sent
+       in through passt's gateway with the library, which `scripts/fetch_birriasdr.py`
+       fetches once): FlipCTL's claim; `birria_burst`'s patch, 0x84 at burst 3 and the
+       chip at a new address; reads at 40, 10 and 80 MSps, the carriers within 1.5 dB
+       of their levels, state 2; a recovering read cancelled, no gap, state 3; the
+       chip back, NetworkManager's, disconnected. About 28 s, the rfkill cycle after
+       it unchanged. The regression passes: the smoke test (41 s) and MaskROM
+       (16 s), linux_check (402 s, with these checks) and its U-Boot run (263 s).

@@ -49,7 +49,14 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   filter lets other stations' unicast in (through mt76's debugfs, as the
   claim does) their clients at their work, each at its signal and rate and
   named by its WPS (scripts/wifi_sniff.py reads them as the app does); on
-  5 GHz the same at HE rates, the channel's survey busy;
+  5 GHz the same at HE rates, the channel's survey busy; lent to an SDR app
+  (FlipCTL's mt7921 claim, as its FPV Receiver borrows it) the chip is
+  BirriaSDR's receiver: birria_burst's patch (0x84 at burst 3, the chip
+  enumerated again), libbirriasdr booting its program by the chip's ROM and
+  reading at 10, 40 and 80 MSps (the scene's carriers at their levels), a
+  recovering read cancelled, then the chip the Wi-Fi's again
+  (scripts/sdr_read.py, BirriaSDR's release fetched once by
+  scripts/fetch_birriasdr.py);
   with its rfkill blocked the chip leaves USB, unblocked it comes back cold;
   each Ethernet port
   has its RTL8211F, and with passt installed port 1 is on this PC's network
@@ -176,6 +183,7 @@ import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import smoke_test as st                 # noqa: E402  (its checks and links)
+import fetch_birriasdr as birria        # noqa: E402  (BirriaSDR's release)
 
 ROOT = st.ROOT
 TEMPLATE = ROOT / "build" / "linux-check"
@@ -452,6 +460,104 @@ def sbc_tone(path):
     crossings = sum(1 for i in range(1, len(seg))
                     if (seg[i - 1] < 0) != (seg[i] < 0))
     return round(crossings / 2 / (len(seg) / 48000), 1), round(len(seg) / 48000, 2)
+
+
+def serve(files):
+    """@files (name: path) on this PC's loopback, which the device reaches
+    through passt's gateway: the server (its port, server_address[1])"""
+    import http.server
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = files.get(self.path.lstrip("/"))
+            if not path:
+                self.send_error(404)
+                return
+            data = pathlib.Path(path).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def sdr_checks(check, con, qlog):
+    """the Wi-Fi chip lent to an SDR app as FlipCTL lends it: BirriaSDR's
+    release (scripts/fetch_birriasdr.py) and scripts/sdr_read.py sent in
+    through passt's gateway, which take the chip as the FPV Receiver does
+    (FlipCTL's mt7921 claim, birria_burst), read with libbirriasdr and give
+    the chip back"""
+    if not birria.fetched():
+        print("      (the SDR's checks not run: BirriaSDR's release not "
+              "fetched, scripts/fetch_birriasdr.py)")
+        return
+    server = serve({"libbirriasdr.so.0.1.0":
+                    birria.DIR / "libbirriasdr.so.0.1.0",
+                    "birria_burst": birria.DIR / "birria_burst",
+                    "sdr_read.py": ROOT / "scripts" / "sdr_read.py"})
+    mark = len(text_of(qlog))
+    out = con.run(
+        "mkdir -p /tmp/sdr && cd /tmp/sdr && G=$(ip route | awk "
+        "'/default/{print $3; exit}') && for f in libbirriasdr.so.0.1.0 "
+        "birria_burst sdr_read.py; do curl -sS -o $f "
+        f"http://$G:{server.server_address[1]}/$f; done; chmod +x "
+        "birria_burst; python3 sdr_read.py /tmp/sdr/libbirriasdr.so.0.1.0 "
+        "--burst /tmp/sdr/birria_burst; for i in $(seq 90); do nmcli -t -f "
+        "DEVICE,STATE dev | grep -q '^wlx000ce7464f02:disconnected$' && "
+        "break; sleep 1; done; nmcli -t -f DEVICE,STATE dev | grep '^wlx'",
+        360) or []
+    server.shutdown()
+    found = {w[0]: w[1:] for w in (line.split() for line in out) if w}
+    check("SDR: FlipCTL lends the Wi-Fi chip to an app (its mt7921 claim, "
+          "as to its FPV Receiver): the drivers off, the chip power-cycled, "
+          "its node the app's", found.get("claim", [])[:1] == ["200"],
+          str(out[:2]))
+    burst = found.get("burst", [])
+    check("... BirriaSDR's burst patch (birria_burst): the descriptor's RAM "
+          "copy, 0x84 at burst 3, and Linux enumerates the chip again",
+          len(burst) == 3 and burst[0] != burst[1] and burst[2] == "3" and
+          wait_text(qlog, r"descriptor as patched: 0x84 at burst 3", 5, mark),
+          str(burst))
+    reads = [line.split()[1:] for line in out if line.startswith("read ")]
+    want = [(["40", "2437", "2", "16"], [-40, -52]),
+            (["10", "2427", "2", "32"], [-40]),
+            (["80", "5510", "2", "16"], [-46])]
+
+    def read_ok(got, head, levels):
+        try:
+            dbfs = [float(x) for x in got[4:]]
+        except ValueError:
+            return False
+        return (got[:4] == head and len(dbfs) == len(levels) + 1 and
+                all(abs(a - b) <= 1.5 for a, b in zip(dbfs, levels)) and
+                dbfs[-1] < -90)
+
+    check("... libbirriasdr boots BirriaSDR's program (v0.1.0-flipperone.3) "
+          "by the chip's ROM and reads at 40, 10 and 80 MSps: the scene's "
+          "carriers at their offsets and levels (2425 MHz at -40 dBFS, "
+          "2452.5 MHz 12 dB below, 5500 MHz), the program done (state 2)",
+          len(reads) == 3 and
+          all(read_ok(g, *w) for g, w in zip(reads, want)) and
+          wait_text(qlog, r"BirriaSDR's program \(v0\.1\.0-flipperone\.3\) "
+                    r"running", 5, mark), str(reads))
+    a = found.get("async", [])
+    check("... a recovering read at 20 MSps, cancelled: its samples without "
+          "a gap, the program stopped (STOP, state 3)",
+          len(a) == 3 and a[0].isdigit() and int(a[0]) >= 1000000 and
+          a[1:] == ["0", "0"] and
+          wait_text(qlog, r"the SDR's stream stopped after", 5, mark), str(a))
+    # (NetworkManager's in its own time: an rfkill block while it brings the
+    # interface up waits for it, as on the device)
+    check("... and given back: the Wi-Fi's again, its driver (mt7921u), its "
+          "interface NetworkManager's, disconnected",
+          found.get("released", [])[:1] == ["mt7921u"] and
+          out[-1:] == ["wlx000ce7464f02:disconnected"], str(out[-2:]))
 
 
 def ufs_scheme():
@@ -994,6 +1100,7 @@ def checks(check, d, out, first_boot, off, net):
               "the interface NetworkManager's again, disconnected",
               back == [f"{w}:disconnected"] and
               wait_text(qlog, r"mt7921: the sniffer off", 10, mark), str(back))
+        sdr_checks(check, con, qlog)
     cycle = con.run("sudo rfkill block wlan; sleep 3; "
                     "lsusb -d 0e8d:7961 | wc -l; ls /sys/class/bluetooth | "
                     "wc -l; sudo rfkill unblock wlan; "

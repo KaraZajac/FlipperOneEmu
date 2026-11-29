@@ -80,7 +80,12 @@ from FlipCTL too; nothing else is ever found (no radio). In monitor mode, as Fli
 lends it to its Wi-Fi Scanner app, it hears the networks' clients at their work too (a
 phone, a laptop that joins and leaves, a speaker, a tablet, a TV), each at its own
 signal and rate and naming itself in its probes; the channel's survey is busy with
-them. With `--modem` a 5G modem is
+them. Lent to an SDR app (FlipCTL's `mt7921` claim), the chip is BirriaSDR's receiver,
+as on the device: its program booted by the chip's ROM, I/Q at 10 to 80 MSps from 2.19
+to 2.61 and 4.5 to 6.2 GHz, of a scene with carriers, the access point's Wi-Fi and an
+analog FPV transmitter on F4, whose picture FlipCTL's FPV Receiver app shows (with
+`run --sdr-speed 0.05`: its video's DSP is too much for the emulated CPU in real
+time). With `--modem` a 5G modem is
 in its M.2 slot, the 5G module's Quectel RM520N-GL, on the board's hub at USB 3 with
 the module's five interfaces (DIAG, NMEA, two AT ports, QMI): ModemManager registers it
 on a network of its own (LTE with an NR cell), NetworkManager's calls on it reach this
@@ -283,6 +288,8 @@ scripts/fo_rpc.py [-n NAME] [--frames N] [--press KEY ...]  # the firmware's RPC
 scripts/smoke_test.py                # a throwaway device, checked: PASS or FAIL
 scripts/linux_check.py               # ... with Flipper OS too: boot, screen, keys, sensors,
                                      # USB, reboot, power-off (keeps a booted card in build/)
+scripts/fetch_birriasdr.py           # BirriaSDR's release, once: the check's SDR (the
+                                     # Wi-Fi chip lent to an app, libbirriasdr's reads)
 scripts/linux_check.py --maskrom [--loader FILE]  # ... or a new device's boot ROM in
                                      # its USB download: the maskrom protocol, a loader's
                                      # download-boot (the installer's) or a usbplug's
@@ -326,6 +333,22 @@ catalogue's SHA-256. An app's first start takes a while here (the Python Runtime
 half a minute): if FlipCTL's spinner stays after it has drawn, a key brings it in front.
 FlipCTL reads its folders again when an app is opened, so a file changed is listed
 anew from its next `open` (`install --open` does both).
+
+An SDR app uses BirriaSDR's library (libbirriasdr; FlipCTL's FPV Receiver bundles
+it) on the Wi-Fi chip, which it borrows from FlipCTL (`POST /claim/mt7921` on its
+socket: the chip without its drivers, power-cycled, its USB node the app's). The
+emulated chip answers the library as the real one does, and hears a fixed scene: noise,
+carriers at 2425, 2452.5 and 5500 MHz, the access point's networks on their channels
+(`run --wifi`: beacons and traffic), an analog FPV transmitter on F4 (5800 MHz, PAL).
+Its samples never come faster than real time, and a reader that holds back (the
+library's recovering mode) only slows them. An app whose DSP the emulated CPU cannot
+keep up with, as the FPV Receiver's video, works with the SDR's clock slowed:
+
+```sh
+./flipperoneemu run --linux --net --wifi --sdr-speed 0.05 --detach
+./flipperoneemu app install "FPV Receiver" --open
+./flipperoneemu key view             # its scan: F4 found, its picture shown
+```
 
 ## QEMU patches
 
