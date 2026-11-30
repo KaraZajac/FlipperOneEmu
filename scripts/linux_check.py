@@ -573,7 +573,8 @@ def sdr_checks(check, con, qlog):
           out[-1:] == ["wlx000ce7464f02:disconnected"], str(out[-2:]))
 
 
-DIAG_SCENARIOS = ["catcher", "redirect-2g", "null-cipher", "commute"]
+DIAG_SCENARIOS = ["catcher", "redirect-2g", "null-cipher", "nr-catcher",
+                  "commute"]
 
 
 def diag_frames(raw):
@@ -592,8 +593,9 @@ def diag_checks(check, con, d, qlog):
     """the modem's DIAG (ttyUSB0), as the RM520N's firmware serves it:
     scripts/modem_diag.py sent in (the console's: no network here) asks its
     version, build and log ranges, then logs with Rayhunter's mask while
-    scripts/cell_air.py plays an IMSI catcher, a 2G redirect, a null cipher
-    and a commute; the packets as they were played, none lost; ModemManager
+    scripts/cell_air.py plays an IMSI catcher, a 2G redirect, a null cipher,
+    a 5G catcher and a commute; the packets as they were played, none lost
+    (NR's RRC among them); ModemManager
     sends the port nothing; QMI's cell where the commute ended"""
     import modem_diag
     blob = base64.b64encode((ROOT / "scripts" / "modem_diag.py")
@@ -640,8 +642,9 @@ def diag_checks(check, con, d, qlog):
             if f[0] in modem_diag.RAYHUNTER]
     check("... logs with Rayhunter's mask while cell_air.py plays an IMSI "
           "catcher (its Identity Request, TAU Reject #15), a 2G redirect, a "
-          "null cipher (EEA0) and a commute: every packet of the codes on, "
-          "as played (LTE RRC v26, NAS in the clear), and no other",
+          "null cipher (EEA0), a 5G catcher and a commute: every packet of "
+          "the codes on, as played (LTE RRC v26, NR RRC v0x1a, NAS in the "
+          "clear), and no other",
           air.returncode == 0 and len(want) > 100 and live == want and
           log[:1] == ["logging 17 codes"], f"{len(live)} of {len(want)}, "
           f"{log}, air {air.returncode}")

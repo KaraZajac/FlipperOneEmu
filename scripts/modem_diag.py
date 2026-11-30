@@ -44,12 +44,26 @@ MORE = (0xb0ea, 0xb0eb, 0xb0e0, 0xb0e1, 0xb800, 0xb801, 0xb80a, 0xb80b,
 NAMES = {0xb0c0: "LTE RRC", 0xb821: "NR RRC", 0xb0ec: "EMM in",
          0xb0ed: "EMM out", 0xb0ea: "EMM in (as sent)",
          0xb0eb: "EMM out (as sent)", 0xb0e2: "ESM in", 0xb0e3: "ESM out",
-         0xb0e0: "ESM in (as sent)", 0xb0e1: "ESM out (as sent)"}
+         0xb0e0: "ESM in (as sent)", 0xb0e1: "ESM out (as sent)",
+         0xb80a: "5GMM in", 0xb80b: "5GMM out", 0xb800: "5GSM in",
+         0xb801: "5GSM out"}
 # LTE RRC OTA's PDU numbers, by its log's version
 RRC_26 = {1: "BCCH-BCH", 3: "BCCH-DL-SCH", 6: "MCCH", 7: "PCCH",
           8: "DL-CCCH", 9: "DL-DCCH", 10: "UL-CCCH", 11: "UL-DCCH"}
 RRC_20 = {1: "BCCH-BCH", 2: "BCCH-DL-SCH", 4: "MCCH", 5: "PCCH",
           6: "DL-CCCH", 7: "DL-DCCH", 8: "UL-CCCH", 9: "UL-DCCH"}
+# NR RRC OTA's PDU numbers, its versions 0x17 to 0x1c (as SCAT has them)
+NR_RRC = {1: "BCCH-BCH", 2: "BCCH-DL-SCH", 3: "DL-CCCH", 4: "DL-DCCH",
+          5: "MCCH", 6: "PCCH", 7: "UL-CCCH", 8: "UL-CCCH1", 9: "UL-DCCH",
+          11: "RRCReconfiguration", 12: "RRCReconfigurationComplete"}
+MM5G = {0x41: "Registration Request", 0x42: "Registration Accept",
+        0x43: "Registration Complete", 0x44: "Registration Reject",
+        0x45: "Deregistration Request (UE)", 0x47: "Deregistration Request",
+        0x4c: "Service Request", 0x4d: "Service Reject",
+        0x56: "Authentication Request", 0x57: "Authentication Response",
+        0x58: "Authentication Reject", 0x5b: "Identity Request",
+        0x5c: "Identity Response", 0x5d: "Security Mode Command",
+        0x5e: "Security Mode Complete", 0x5f: "Security Mode Reject"}
 EMM = {0x41: "Attach Request", 0x42: "Attach Accept",
        0x43: "Attach Complete", 0x44: "Attach Reject",
        0x45: "Detach Request", 0x46: "Detach Accept", 0x48: "TAU Request",
@@ -199,6 +213,22 @@ def describe(code, body):
                                                                "")
         elif nas[1] == 0x5d and len(nas) > 2:
             what += f" EEA{nas[2] >> 4 & 7} EIA{nas[2] & 7}"
+        return f"{name}: {what}"
+    if code == 0xb821 and len(body) >= 35 and \
+            struct.unpack_from("<I", body)[0] in (0x17, 0x18, 0x1a, 0x1c):
+        pci, _, arfcn = struct.unpack_from("<HQI", body, 7)
+        pdu, n = body[24], struct.unpack_from("<H", body, 29)[0]
+        return f"{name} v{body[0]:#x} {NR_RRC.get(pdu, pdu)} PCI {pci} " \
+            f"NR-ARFCN {arfcn} len {n}"
+    if code in (0xb80a, 0xb80b) and len(body) >= 10:
+        nas = body[7:]
+        what = MM5G.get(nas[2], f"type {nas[2]:#x}")
+        if nas[2] in (0x44, 0x4d) and len(nas) > 3:
+            what += f" #{nas[3]}"
+        elif nas[2] == 0x5b and len(nas) > 3:
+            what += {1: " SUCI", 3: " IMEI", 5: " IMEISV"}.get(nas[3] & 7, "")
+        elif nas[2] == 0x5d and len(nas) > 3:
+            what += f" NEA{nas[3] >> 4 & 7} NIA{nas[3] & 7}"
         return f"{name}: {what}"
     return f"{name} {len(body)} bytes".strip()
 

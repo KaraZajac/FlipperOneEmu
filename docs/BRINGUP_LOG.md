@@ -4508,3 +4508,63 @@ register headers.
        - the app: its capture beneath Rayhunter's library, and detections past it.
        Which log versions a real SDX62 sends is still unknown; a capture from an
        RM520N-GL on any Linux PC would settle it.
+
+138. **5G standalone on the cell's air; Rayhunter itself on the emulated Flipper One.**
+     Rayhunter now runs on the emulated Flipper One. The port is a fork of EFF's Rayhunter
+     (GPL-3.0, so in a repository of its own, beside this BSD one), and this emulator is
+     where it was written and tried. What the emulator showed along the way, and the 5G
+     it needed next:
+     - **The port, as the emulator saw it.** Its daemon (aarch64, static, musl: rust-lld
+       links it, no C cross-compiler) reads the RM520N-GL's DIAG on ttyUSB0 as
+       `modem_diag.py` does, HDLC frames on a raw tty, which Rayhunter's own reader
+       (`/dev/diag`'s containers) never had. On the emulated device:
+       - every scenario's warnings are the ones `rayhunter-check` gives the same
+         capture; with the SIM's home PLMN known (ModemManager's `OperatorIdentifier`
+         over D-Bus: it holds the AT ports with TIOCEXCL, so `AT+CRSM` isn't for
+         anyone else to send), the catcher on the home network's PLMN is High;
+       - its GNSS through ModemManager's Location interface (`gps-raw`, set up as
+         root): a fix about ten seconds in, at `run --gnss`'s place;
+       - the modem's USB taken away and given back (its device's `authorized` in
+         sysfs, as a reset re-enumerates it): the port opened again ten seconds after,
+         the recording going on. ModemManager won't turn the GNSS on again then: the
+         module's session from before answers `+QGPS=1` with error 504 ("session is
+         ongoing"), which its Quectel code takes as a failure. On a real module, a
+         reset of the USB alone would do the same; a reset of the module ends it;
+       - installed as a systemd service, with an app on FlipCTL's panel (Python): the
+         Python Runtime takes some 13 s to its first frame, and FlipCTL gives the panel
+         back after 10 s with nothing drawn; `app open` brings it to the front then;
+       - two heuristics past Rayhunter's: rejects whose cause bars the SIM or gives
+         its IMSI up (the reject flood: Medium twice), and paging by the SIM's own IMSI
+         (ModemManager shows the IMSI to the device's user: High).
+     - **NR on the air.** `scripts/cell_air.py` plays 5G standalone too:
+       - NR's RRC in UPER as TS 38.331 v16.5.0 has it (the ASN.1 hampi extracted from
+         the specification): MIB; SIB1 (PLMN, TAC, NR cell identity; a real gNB's
+         scheduling SIB2 to SIB4, a stranger's nothing); RRCSetupRequest, RRCSetup
+         and RRCSetupComplete; DL and ULInformationTransfer; SecurityModeCommand
+         and Complete; RRCRelease, redirecting to NR or E-UTRA;
+       - 5GMM (TS 24.501): registration (by 5G-GUTI, or by SUCI: concealed, ECIES
+         profile A, or the null scheme with the MSIN in the clear), identity,
+         authentication, security mode, rejects; protected as sent once NAS security
+         is on;
+       - logged as SCAT reads them: NR RRC OTA (0xB821) in version 0x1a, its header
+         the cell's PCI, NR-CGI (cell identity above the PLMN) and NR-ARFCN; 5GMM in
+         the clear (0xB80A in, 0xB80B out: a version, 24.501's, the message);
+       - five scenarios: `nr-attach`; `nr-catcher` (a stranger's gNB asks the SUCI
+         before any authentication, then rejects the registration with #27, N1 mode
+         not allowed: the modem turns its 5G off, to LTE); `nr-redirect` (released to
+         the LTE catcher's EARFCN); `nr-null-cipher` (NEA0, NAS's and AS's);
+         `nr-suci-null`. Rayhunter 0.13 reads no NR: of these it sees only the LTE
+         catcher `nr-redirect` hands the modem to;
+       - checked against an independent decoder: hampi's code generated from the same
+         ASN.1 (the port's `telcom-parser`) decodes every NR message the scenarios
+         send, and gives back what was put in (the TAC, the algorithms, the redirect's
+         EARFCN). The eleven LTE scenarios' packets are unchanged, byte for byte.
+     - `modem_diag.py` names NR's channels and 5GMM's messages (`--codes all`):
+       played live, 25 NR RRC packets and 11 5GMM ones, "Registration Reject #27",
+       "Security Mode Command NEA0 NIA2" among them.
+     - **Checked.** `linux_check --uboot`'s capture also plays `nr-catcher`: its NR RRC
+       packets come through the modem's DIAG as played, among the others; Rayhunter's
+       verdicts unchanged. PASS (355 s).
+     - **Not yet:** the modem's QMI and AT answers stay LTE's while a scenario is on NR;
+       NR's SIB2 to SIB5 (its reselection priorities, a downgrade's other way); a long
+       NR message in segments (0xB821's newer versions split them); paging on NR.

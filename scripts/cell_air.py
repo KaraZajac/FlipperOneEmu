@@ -15,14 +15,20 @@ from here, through the device's cell-air.sock (the launcher makes it with
   (0xB0E2, 0xB0E3) in the clear, as the firmware logs them even when they
   went ciphered; and, once security is on, as sent (0xB0EA/0xB0EB,
   0xB0E0/0xB0E1);
-- the cell it is on, which the model's QMI and AT answers give from then on.
+- the cell it is on, which the model's QMI and AT answers give from then on;
+- and on 5G standalone, NR's RRC messages (0xB821, log version 0x1a: UPER,
+  as TS 38.331 has them) and its 5GS NAS messages (TS 24.501): 5GMM's
+  (0xB80A in, 0xB80B out) in the clear, as SCAT reads them.
 
 A scenario plays both sides, the network's and the modem's (what it would
 answer). Some are a network as it should be (an attach, a commute, an IMSI
 asked for as networks ask), some a cell-site simulator's tricks: an IMSI
 asked for before any authentication, a release to 2G or 3G, broadcast
 priorities that push to 2G, null ciphering, a flood of rejects, paging by
-IMSI. Each says what Rayhunter (0.13) makes of it (--list).
+IMSI; on 5G, an identity asked for before authentication, a reject that
+turns the modem's 5G off, a release to LTE, null ciphering, a SUCI that
+hides nothing. Each says what Rayhunter (0.13) makes of it (--list): of 5G,
+nothing, as it reads no NR.
 
 --qmdl FILE writes a scenario's log packets as a QMDL file instead (DIAG's
 frames, as the modem would send them), for Rayhunter's check tool, SCAT or
@@ -432,6 +438,12 @@ class UE:
         self.secure = None                      # (EEA, EIA) once NAS security
         self.ul = self.dl = 0                   # NAS COUNTs
         self.key = bytes(rng.getrandbits(8) for _ in range(32))
+        # 5G: its 5G-GUTI (AMF region, set, pointer; 5G-TMSI), its SUCI's
+        # protection scheme (0 null, 1 ECIES profile A)
+        self.amf = (0x80, 0x001, 0x01)
+        self.tmsi5g = 0xc0ffee51
+        self.guti5g_known = True
+        self.suci_scheme = 1
 
     def guti(self):
         return bytes([11, 0xf6]) + bcd_plmn(1, 1) + struct.pack(
@@ -551,6 +563,269 @@ EMM_NAMES = {0x41: "Attach Request", 0x42: "Attach Accept",
              0x53: "Authentication Response", 0x55: "Identity Request",
              0x56: "Identity Response", 0x5d: "Security Mode Command",
              0x5e: "Security Mode Complete", 0x61: "EMM Information"}
+
+
+# ------------------------------------------------------ NR (5G SA): RRC (UPER)
+
+# NR's cells, standalone (a 5GC behind them): the home network's gNB beside
+# HOME (band n78), a stranger's: the home network's PLMN, a TAC of its own,
+# loud
+NR_HOME = {"mcc": 1, "mnc": 1, "tac": 10783, "nci": 0x01a2b0301,
+           "pci": 501, "nr_arfcn": 636666, "rsrp": -82,
+           "name": "FlipperOneEmu"}
+NR_FAKE = {"mcc": 1, "mnc": 1, "tac": 4243, "nci": 0x000000a01,
+           "pci": 77, "nr_arfcn": 632628, "rsrp": -55,
+           "name": "FlipperOneEmu"}
+
+LOG_NR_RRC = 0xB821
+MM5G_IN, MM5G_OUT = 0xB80A, 0xB80B
+
+# 0xB821's version 0x1a: its PDU numbers (channels), as SCAT has them
+NR_RRC_VERSION = 0x1a
+NR_BCCH_BCH, NR_BCCH_DL_SCH, NR_DL_CCCH, NR_DL_DCCH, NR_PCCH, \
+    NR_UL_CCCH, NR_UL_DCCH = 1, 2, 3, 4, 6, 7, 9
+NR_CHANNEL = {NR_BCCH_BCH: "BCCH-BCH", NR_BCCH_DL_SCH: "BCCH-DL-SCH",
+              NR_DL_CCCH: "DL-CCCH", NR_DL_DCCH: "DL-DCCH",
+              NR_PCCH: "PCCH", NR_UL_CCCH: "UL-CCCH",
+              NR_UL_DCCH: "UL-DCCH"}
+
+
+def nr_mib(sfn):
+    """BCCH-BCH's MIB: 30 kHz, CORESET#0 12, its frame number's 6 MSBs"""
+    b = Bits()
+    b.choice(0, 2)                              # mib
+    b.put(sfn >> 4 & 0x3f, 6)                   # systemFrameNumber
+    b.enum(1, 2)                                # scs30or120
+    b.int(0, 0, 15)                             # ssb-SubcarrierOffset
+    b.enum(0, 2)                                # dmrs-TypeA-Position pos2
+    b.int(12, 0, 15).int(0, 0, 15)              # pdcch-ConfigSIB1
+    b.enum(1, 2)                                # notBarred
+    b.enum(0, 2)                                # intraFreqReselection
+    b.put(0, 1)                                 # spare
+    return b.bytes()
+
+
+def nr_sib1(c, scheduled=True):
+    """BCCH-DL-SCH's SIB1: the cell's PLMN, TAC, NR cell identity; a real
+    gNB's schedules SIB2, SIB3 and SIB4 (a stranger's, none)"""
+    b = Bits()
+    b.choice(0, 2).choice(1, 2)                 # c1, systemInformationBlockType1
+    b.bool(True).bool(False).bool(scheduled)    # cellSelectionInfo, (no
+    b.put(0, 8)                                 # connEstFailureControl),
+                                                # si-SchedulingInfo; the rest no
+    b.put(0, 4).int(-64, -70, -22)              # cellSelectionInfo: q-RxLevMin
+    b.put(0, 1).bool(False)                     # cellAccessRelatedInfo (ext)
+    b.int(1, 1, 12)                             # one PLMN-IdentityInfo:
+    b.put(0, 1).bool(True).bool(False)          # (ext; its TAC, no RANAC)
+    b.int(1, 1, 12)                             # one PLMN
+    plmn_identity(b, c)
+    b.put(c["tac"], 24)
+    b.put(c["nci"], 36)
+    b.enum(1, 2)                                # notReserved
+    if scheduled:
+        b.put(0, 1).put(0, 3)                   # SI-SchedulingInfo (ext)
+        b.int(1, 1, 32)                         # one SI message:
+        b.enum(0, 2).enum(2, 7)                 # broadcasting, rf32
+        b.int(3, 1, 32)                         # SIB2, SIB3, SIB4
+        for sib in (0, 1, 2):
+            b.put(0b10, 2).enum(sib, 16, ext=True).int(0, 0, 31)
+        b.enum(3, 9)                            # si-WindowLength s40
+    return b.bytes()
+
+
+def nr_setup_request(rng, s_tmsi=None, cause=3):
+    """UL-CCCH's RRCSetupRequest: by the 5G-S-TMSI's 39 LSBs, or a random
+    value; mo-Signalling"""
+    b = Bits()
+    b.choice(0, 2).choice(0, 4)                 # c1, rrcSetupRequest
+    if s_tmsi is None:
+        b.choice(1, 2).put(rng.getrandbits(39), 39)
+    else:
+        b.choice(0, 2).put(s_tmsi & (1 << 39) - 1, 39)
+    b.enum(cause, 16)
+    b.put(0, 1)                                 # spare
+    return b.bytes()
+
+
+def nr_setup(tid=0):
+    """DL-CCCH's RRCSetup: SRB1, a master cell group (its ID alone)"""
+    b = Bits()
+    b.choice(0, 2).choice(1, 4)                 # c1, rrcSetup
+    b.int(tid, 0, 3).choice(0, 2)
+    b.put(0, 2)                                 # (no extensions)
+    b.put(0, 1).put(0b10000, 5)                 # radioBearerConfig: SRBs
+    b.int(1, 1, 2)                              # one: SRB1
+    b.put(0, 1).put(0, 3).int(1, 1, 3)
+    b.octets(Bits().put(0, 1).put(0, 7).int(0, 0, 3).bytes())
+    return b.bytes()
+
+
+def nr_dcch(index, body):
+    """a DCCH message (either way): c1's message @index"""
+    b = Bits()
+    b.choice(0, 2).choice(index, 16)
+    body(b)
+    return b.bytes()
+
+
+def nr_setup_complete(nas, tid=0):
+    def body(b):
+        b.int(tid, 0, 3).choice(0, 2)
+        b.put(0, 6)                             # (no AMF, GUAMI, S-NSSAIs,
+        b.int(1, 1, 12)                         # 5G-S-TMSI, extensions)
+        b.octets(nas)                           # dedicatedNAS-Message
+    return nr_dcch(2, body)
+
+
+def nr_ul_information(nas):
+    def body(b):
+        b.choice(0, 2).put(0b100, 3)
+        b.octets(nas)
+    return nr_dcch(7, body)
+
+
+def nr_security_mode_complete(tid=0):
+    def body(b):
+        b.int(tid, 0, 3).choice(0, 2).put(0, 2)
+    return nr_dcch(5, body)
+
+
+def nr_dl_information(nas, tid=0):
+    def body(b):
+        b.int(tid, 0, 3).choice(0, 2).put(0b100, 3)
+        b.octets(nas)
+    return nr_dcch(5, body)
+
+
+def nr_security_mode_command(nea, nia, tid=0):
+    def body(b):
+        b.int(tid, 0, 3).choice(0, 2)
+        b.put(0, 2)                             # (no extensions)
+        b.put(0, 1)                             # securityConfigSMC (ext)
+        b.put(0, 1).bool(True)                  # its algorithms (ext; NIA)
+        b.enum(nea, 8, ext=True)
+        b.enum(nia, 8, ext=True)
+    return nr_dcch(4, body)
+
+
+def nr_release(redirect=None, tid=0):
+    """RRCRelease; with a redirect: ("nr", NR-ARFCN) or ("eutra", EARFCN),
+    the E-UTRA one to EPC"""
+    def body(b):
+        b.int(tid, 0, 3).choice(0, 2)
+        b.bool(redirect is not None).put(0, 5)
+        if redirect and redirect[0] == "nr":
+            b.choice(0, 2, ext=True)
+            b.put(0, 1).bool(False)             # CarrierInfoNR (ext; smtc)
+            b.int(redirect[1], 0, 3279165)
+            b.enum(1, 8)                        # kHz30
+        elif redirect:
+            b.choice(1, 2, ext=True)
+            b.bool(True)                        # (its cnType)
+            b.int(redirect[1], 0, 262143)
+            b.enum(0, 2)                        # epc
+    return nr_dcch(2, body)
+
+
+# --------------------------------------------------------- NAS (5GS)
+
+UE_SECURITY_5G = bytes([0x2e, 2, 0xf0, 0x70])  # 5G-EA0-3, 5G-IA1-3
+
+
+def lv_e(value):
+    return struct.pack(">H", len(value)) + value
+
+
+def suci(ue):
+    """the SIM's SUCI (5GS mobile identity, TS 24.501 9.11.3.4): its IMSI's
+    MSIN in the clear with the null scheme, else concealed (ECIES profile A:
+    an ephemeral key, the MSIN ciphered, a tag; fresh each time)"""
+    plmn = bcd_plmn(int(ue.imsi[:3]), int(ue.imsi[3:5]))
+    msin = ue.imsi[5:]
+    if ue.suci_scheme == 0:
+        d = [int(x) for x in msin] + ([0xf] if len(msin) % 2 else [])
+        out = bytes(d[i + 1] << 4 | d[i] for i in range(0, len(d), 2))
+        key_id = 0
+    else:
+        n = 32 + (len(msin) + 1) // 2 + 8
+        out = bytes(ue.rng.getrandbits(8) for _ in range(n))
+        key_id = 1
+    return lv_e(bytes([0x01]) + plmn + bytes([0xf0, 0xff, ue.suci_scheme,
+                                               key_id]) + out)
+
+
+def guti_5g(ue):
+    region, aset, pointer = ue.amf
+    return lv_e(bytes([0xf2]) + bcd_plmn(1, 1) + bytes([region]) +
+                struct.pack(">HI", aset << 6 | pointer, ue.tmsi5g))
+
+
+def registration_request(ue, kind=1):
+    """REGISTRATION REQUEST: initial (1) or a mobility update (2), by its
+    5G-GUTI if it has one, else its SUCI"""
+    ngksi = ue.ksi if ue.guti5g_known else 7
+    ident = guti_5g(ue) if ue.guti5g_known else suci(ue)
+    return bytes([0x7e, 0x00, 0x41, ngksi << 4 | 0x08 | kind]) + ident + \
+        UE_SECURITY_5G
+
+
+def registration_accept(ue):
+    ue.tmsi5g = ue.rng.getrandbits(32) | 0xc0000000
+    ue.guti5g_known = True
+    return bytes([0x7e, 0x00, 0x42, 1, 0x01]) + bytes([0x77]) + guti_5g(ue)
+
+
+def registration_complete():
+    return bytes([0x7e, 0x00, 0x43])
+
+
+def registration_reject(cause):
+    return bytes([0x7e, 0x00, 0x44, cause])
+
+
+def identity_request_5g(kind=1):
+    """IDENTITY REQUEST: 1 SUCI, 3 IMEI, 5 IMEISV"""
+    return bytes([0x7e, 0x00, 0x5b, kind])
+
+
+def identity_response_5g(ue):
+    return bytes([0x7e, 0x00, 0x5c]) + suci(ue)
+
+
+def authentication_request_5g(ue):
+    rand = bytes(ue.rng.getrandbits(8) for _ in range(16))
+    autn = bytes(ue.rng.getrandbits(8) for _ in range(16))
+    return bytes([0x7e, 0x00, 0x56, ue.ksi, 2, 0, 0, 0x21]) + rand + \
+        bytes([0x20, 16]) + autn
+
+
+def authentication_response_5g(ue):
+    return bytes([0x7e, 0x00, 0x57, 0x2d, 16]) + \
+        bytes(ue.rng.getrandbits(8) for _ in range(16))
+
+
+def security_mode_command_5g(ue, nea, nia):
+    return bytes([0x7e, 0x00, 0x5d, nea << 4 | nia, ue.ksi, 2, 0xf0, 0x70])
+
+
+def security_mode_complete_5g():
+    return bytes([0x7e, 0x00, 0x5e])
+
+
+def protect_5g(ue, pdu, sht, up):
+    """a 5GMM message as sent (TS 24.501 9.1.1): its security header, a MAC,
+    the COUNT's low byte, the message (ciphered unless NEA0)"""
+    sent = protect(ue, pdu, sht, up)
+    return bytes([0x7e, sht]) + sent[1:]
+
+
+MM5G_NAMES = {0x41: "Registration Request", 0x42: "Registration Accept",
+              0x43: "Registration Complete", 0x44: "Registration Reject",
+              0x47: "Deregistration Request", 0x4d: "Service Reject",
+              0x56: "Authentication Request",
+              0x57: "Authentication Response", 0x5b: "Identity Request",
+              0x5c: "Identity Response", 0x5d: "Security Mode Command",
+              0x5e: "Security Mode Complete"}
 
 
 # ---------------------------------------------------------------- the air
@@ -800,6 +1075,105 @@ class Play:
         self.wait(0.5)
         self.release()
 
+    # NR: a message on a channel, as 0xB821 logs it (version 0x1a); the
+    # cell's NR-CGI as the firmware gives it (its cell identity, then its
+    # PLMN), the SFN and subframe as three bytes
+    def nr_rrc(self, pdu_id, pdu, what):
+        sfn, sub = self.sfn()
+        c = self.nc
+        ncgi = c["nci"] << 24 | int.from_bytes(bcd_plmn(c["mcc"], c["mnc"]),
+                                               "big")
+        bearer = 1 if pdu_id in (NR_DL_DCCH, NR_UL_DCCH) else 0
+        body = struct.pack("<IBBBHQI", NR_RRC_VERSION, 16, 0x50, bearer,
+                           c["pci"], ncgi, c["nr_arfcn"]) + \
+            (sfn << 4 | sub).to_bytes(3, "little") + \
+            struct.pack("<BIHBBBB", pdu_id, 0, len(pdu), 0, 0, 0, 0) + pdu
+        self.air.log(LOG_NR_RRC, body)
+        self.say(f"NR  {NR_CHANNEL[pdu_id]:11} {what}")
+        self.wait(0.03)
+
+    # a 5GMM message: plain in its log (0xB80A, 0xB80B: version 1, TS
+    # 24.501's 16.5.0), as sent in its RRC message
+    def nas5g(self, up, pdu, sht=None, rrc=None, label=None):
+        if sht is None:
+            sht = 2 if self.ue.secure else 0
+        sent = protect_5g(self.ue, pdu, sht, up) if sht else pdu
+        what = MM5G_NAMES.get(pdu[2], hex(pdu[2]))
+        if pdu[2] in (0x44, 0x4d):
+            what += f" (cause #{pdu[3]})"
+        elif pdu[2] == 0x5b:
+            what += {1: " (SUCI)", 3: " (IMEI)", 5: " (IMEISV)"}.get(
+                pdu[3] & 7, "")
+        elif pdu[2] == 0x5d:
+            what += f" (NEA{pdu[3] >> 4 & 7}, NIA{pdu[3] & 7})"
+        elif pdu[2] in (0x41, 0x5c):
+            kind = pdu[6 if pdu[2] == 0x41 else 5] & 7
+            what += " (5G-GUTI)" if kind == 2 else \
+                f" (SUCI, {'null scheme' if self.ue.suci_scheme == 0 else 'concealed'})"
+        if rrc is None:
+            rrc = nr_ul_information(sent) if up else nr_dl_information(sent)
+            label = "ulInformationTransfer" if up else \
+                "dlInformationTransfer"
+        self.nr_rrc(NR_UL_DCCH if up else NR_DL_DCCH, rrc, label)
+        self.air.log(MM5G_OUT if up else MM5G_IN,
+                     struct.pack("<I", 1) + bytes([16, 5, 0]) + pdu)
+        self.say(f"NAS {'UL' if up else 'DL'}  {what}"
+                 f"{' [protected]' if sht else ''}")
+        self.wait(0.05)
+
+    # the modem on an NR cell: its MIB and SIB1 heard as it camps (the
+    # model's QMI and AT answers stay LTE's)
+    def nr_camp(self, c, scheduled=True, note=""):
+        self.nc = dict(c)
+        self.say(f"NR cell  PLMN {c['mcc']:03d}-{c['mnc']:02d} TAC "
+                 f"{c['tac']} NCI {c['nci']:09x} PCI {c['pci']} NR-ARFCN "
+                 f"{c['nr_arfcn']} RSRP {c['rsrp']}{note}")
+        self.nr_rrc(NR_BCCH_BCH, nr_mib(self.sfn()[0]), "MIB")
+        self.nr_rrc(NR_BCCH_DL_SCH, nr_sib1(self.nc, scheduled),
+                     "SIB1" + ("" if scheduled else " (no other SIBs)"))
+        self.wait(0.5)
+
+    def nr_connect(self):
+        region, aset, pointer = self.ue.amf
+        s_tmsi = (aset << 38 | pointer << 32 | self.ue.tmsi5g) if \
+            self.ue.guti5g_known else None
+        self.nr_rrc(NR_UL_CCCH, nr_setup_request(self.rng, s_tmsi),
+                    "RRCSetupRequest")
+        self.nr_rrc(NR_DL_CCCH, nr_setup(), "RRCSetup")
+
+    def nr_first(self, pdu):
+        self.nas5g(True, pdu, sht=0, rrc=nr_setup_complete(pdu),
+                   label="RRCSetupComplete")
+
+    def nr_secure(self, nea=2, nia=2):
+        """NAS security (its SMC), then AS security (RRC's)"""
+        self.nas5g(False, security_mode_command_5g(self.ue, nea, nia), sht=3)
+        self.ue.secure = (nea, nia)
+        self.nas5g(True, security_mode_complete_5g(), sht=4)
+        self.nr_rrc(NR_DL_DCCH, nr_security_mode_command(nea, nia),
+                    f"SecurityModeCommand (nea{nea}, nia{nia})")
+        self.nr_rrc(NR_UL_DCCH, nr_security_mode_complete(),
+                    "SecurityModeComplete")
+
+    def nr_release(self, redirect=None):
+        where = f" (to {redirect[0]} {redirect[1]})" if redirect else ""
+        self.nr_rrc(NR_DL_DCCH, nr_release(redirect), f"RRCRelease{where}")
+        self.ue.secure = None
+        self.wait(0.3)
+
+    def nr_register(self, nea=2, nia=2):
+        """a registration as a 5G core does it: authenticated, secured, a
+        new 5G-GUTI"""
+        self.nr_connect()
+        self.nr_first(registration_request(self.ue))
+        self.nas5g(False, authentication_request_5g(self.ue))
+        self.nas5g(True, authentication_response_5g(self.ue))
+        self.nr_secure(nea, nia)
+        self.nas5g(False, registration_accept(self.ue))
+        self.nas5g(True, registration_complete())
+        self.wait(1)
+        self.nr_release()
+
 
 # -------------------------------------------------------------- scenarios
 
@@ -852,6 +1226,11 @@ def sc_catcher(p):
     on the home network, a TAU"""
     p.camp(HOME)
     p.wait(2)
+    sc_catcher_tail(p)
+
+
+def sc_catcher_tail(p):
+    """the catcher's own part: from the modem's camping on its cell"""
     p.camp(FAKE, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
     p.connect(by_tmsi=True)
     p.first(tau_request(p.ue), sht=1)
@@ -962,6 +1341,64 @@ def sc_roaming(p):
     p.release()
 
 
+def sc_nr_attach(p):
+    """5G standalone: the modem registers on its home network's gNB, its
+    SUCI concealed (ECIES profile A), authenticated, NAS and AS security
+    NEA2/NIA2, a 5G-GUTI; released"""
+    p.ue.guti5g_known = False
+    p.nr_camp(NR_HOME)
+    p.nr_register()
+
+
+def sc_nr_catcher(p):
+    """a 5G cell-site simulator: a stranger's gNB (the home network's PLMN)
+    asks the modem's identity (SUCI) before any authentication, then
+    rejects its registration with #27, N1 mode not allowed: the modem turns
+    its 5G off for this network, to LTE"""
+    p.nr_camp(NR_HOME)
+    p.wait(2)
+    p.nr_camp(NR_FAKE, scheduled=False, note=" (a stranger, loud)")
+    p.nr_connect()
+    p.nr_first(registration_request(p.ue, kind=2))
+    p.nas5g(False, identity_request_5g(1))
+    p.nas5g(True, identity_response_5g(p.ue))
+    p.nas5g(False, registration_reject(27))
+    p.nr_release()
+    p.wait(2)
+    p.camp(HOME)
+    p.tau()
+
+
+def sc_nr_redirect(p):
+    """a downgrade from 5G: the stranger's gNB releases the modem's
+    connection with a redirect to E-UTRA, the LTE catcher's EARFCN, which
+    asks its IMSI"""
+    p.nr_camp(NR_HOME)
+    p.wait(2)
+    p.nr_camp(NR_FAKE, scheduled=False, note=" (a stranger, loud)")
+    p.nr_connect()
+    p.nr_first(registration_request(p.ue, kind=2))
+    p.nr_release(redirect=("eutra", FAKE["earfcn"]))
+    p.wait(1)
+    sc_catcher_tail(p)
+
+
+def sc_nr_null_cipher(p):
+    """5G standalone with ciphering off: a registration whose NAS and AS
+    security are NEA0 (integrity NIA2)"""
+    p.nr_camp(NR_HOME)
+    p.nr_register(nea=0, nia=2)
+
+
+def sc_nr_suci_null(p):
+    """a SIM whose operator set no SUCI key: the modem's first registration
+    gives its SUCI with the null scheme, the IMSI in the clear over 5G"""
+    p.ue.suci_scheme = 0
+    p.ue.guti5g_known = False
+    p.nr_camp(NR_HOME)
+    p.nr_register()
+
+
 SCENARIOS = {
     "attach": (sc_attach, "nothing"),
     "commute": (sc_commute, "nothing"),
@@ -977,6 +1414,12 @@ SCENARIOS = {
     "null-cipher": (sc_null_cipher, "null cipher (EEA0), RRC and NAS: High"),
     "imsi-paging": (sc_imsi_paging, "nothing"),
     "roaming": (sc_roaming, "IMSI requested, abroad: Low"),
+    "nr-attach": (sc_nr_attach, "nothing (it reads no NR)"),
+    "nr-catcher": (sc_nr_catcher, "nothing (it reads no NR)"),
+    "nr-redirect": (sc_nr_redirect, "the LTE catcher it leads to: IMSI "
+                    "requested, High if it knows the home PLMN"),
+    "nr-null-cipher": (sc_nr_null_cipher, "nothing (it reads no NR)"),
+    "nr-suci-null": (sc_nr_suci_null, "nothing (it reads no NR)"),
 }
 
 

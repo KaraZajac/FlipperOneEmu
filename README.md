@@ -94,8 +94,8 @@ receiver gives a fix where `--gnss` puts it (NMEA on `ttyUSB1`, started as on th
 ModemManager's gps-unmanaged), and FlipCTL's 5G Modem page shows it. Its DIAG port
 (`ttyUSB0`) speaks Qualcomm's diagnostic protocol as the module's firmware does, and logs
 what a program of this PC's plays as the network around it (`scripts/cell_air.py`: LTE's
-RRC and NAS messages, a commute, an IMSI catcher, a 2G redirect ...), which EFF's
-Rayhunter reads as it would a real modem's. With `--lora` the
+and 5G standalone's RRC and NAS messages, a commute, an IMSI catcher, a 2G redirect, a 5G
+catcher ...), which EFF's Rayhunter reads as it would a real modem's. With `--lora` the
 LoRa module is on its GPIO header: an RP2350 of its own on the hub's USB 2.0 port 1,
 running Meshtastic's firmware for the Pico 2 (until Flipper's own is published), with an
 SX1262 on its SPI whose air a program of this PC's relays (`scripts/lora_air.py`: other
@@ -405,7 +405,9 @@ alone (its Quectel plugin lists it as ignored), and FlipCTL's apps may open it (
 what it logs comes from `scripts/cell_air.py`, which plays the network and the modem's
 side of it: an attach, a commute, an IMSI asked for as networks ask, and a cell-site
 simulator's tricks (an IMSI catcher, a flood of rejects, a release to 2G or 3G, 2G given
-priority in the broadcasts, null ciphering, paging by IMSI). `scripts/modem_diag.py` is a
+priority in the broadcasts, null ciphering, paging by IMSI); and on 5G standalone (NR's
+RRC, 5GMM) a registration, and a 5G catcher's identity request and reject, a release to
+LTE, null ciphering, a SUCI that hides nothing. `scripts/modem_diag.py` is a
 client of the port for Flipper OS's shell: it sets the log masks (Rayhunter's codes
 unless told) and keeps what comes as a QMDL file, which Rayhunter's check tool reads as it
 would a real modem's (each scenario says what Rayhunter 0.13 makes of it: `--list`).

@@ -341,11 +341,14 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       redirects to 2G and 3G, SIB priorities, null ciphering, IMSI paging, roaming),
       each with what Rayhunter 0.13 makes of it, which its check tool confirms on a
       capture through the emulated port (`scripts/modem_diag.py`); QMI's and AT's
-      cell the air's (2026-11-29, log 137). Not yet: NR's RRC and 5GS NAS (a 5G SA
-      catcher), measurement logs, QMI's indications as the cell moves, the app
-      itself (its capture beneath Rayhunter's library, detections past Rayhunter's:
-      identity exposure by rejects, unprotected rejects, 5G SA's violations, the
-      cell's place against GNSS)
+      cell the air's (2026-11-29, log 137). 5G standalone on the air: NR's RRC
+      (0xB821) and 5GMM (0xB80A/B), five scenarios (a 5G catcher's identity request
+      and #27 reject, a release to LTE, NEA0, a SUCI with the null scheme); and
+      Rayhunter itself ported, in a repository of its own (GPL-3.0): its daemon
+      reading this DIAG port, the SIM's home PLMN and the GNSS from ModemManager, a
+      service and an app on the panel, detections past Rayhunter's (2026-11-30, log
+      138). Not yet: NR in the port's analysis, measurement logs, QMI's indications
+      and AT's answers as the cell moves (and on NR), the cell's place against GNSS
 - ◐ LoRa (`run --lora`): the module's RP2350 (a second one, its own cluster, flash and
       OTP) on the GPIO header's USB (`1-1.1`, `fo_usb_dev.c`), an SX1262 on its SPI1
       (`sx1262.c`: RadioLib's commands, BUSY, DIO1, time on air), its air a socket
