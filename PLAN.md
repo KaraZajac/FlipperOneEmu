@@ -351,7 +351,8 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       (2026-11-30, log 139); LTE's serving cell measured (log 140); NR's SIB2 and SIB5
       (log 141); SMS in NAS, LTE's and 5G's: a silent one, commands for the SIM card
       (log 142); a location server's LPP requests, the modem's answers (log 143), its
-      SUPL INIT by SMS (log 144); NR's serving cell measured (log 145). Not yet: QMI's
+      SUPL INIT by SMS (log 144); NR's serving cell measured (log 145); releases' own
+      priorities, to 2G and from 5G (log 146). Not yet: QMI's
       indications and AT's answers as the cell moves (and on NR), the SMS reaching
       ModemManager
 - ◐ LoRa (`run --lora`): the module's RP2350 (a second one, its own cluster, flash and

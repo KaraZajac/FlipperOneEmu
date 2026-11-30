@@ -4714,3 +4714,21 @@ register headers.
        the place's; a cell now sets a place's norms once heard there on three days.
      - **Checked.** The LTE scenarios give the same bytes as before; the NR ones a log
        more each. `linux_check --uboot` (its capture plays `nr-catcher`): PASS (347 s).
+
+146. **A downgrade aimed at one modem: a release's priorities.** `cell_air.py`'s releases
+     can give the modem reselection priorities of its own, which replace the broadcast
+     ones until T320 runs out: LTE's RRCConnectionRelease its
+     `idleModeMobilityControlInfo` (E-UTRA's, GERAN's, UTRA FDD's frequencies, each its
+     priority; T320), NR's RRCRelease its `cellReselectionPriorities` (E-UTRA's and
+     NR's) and its `deprioritisationReq` (its frequency or all of NR, for up to 30
+     minutes).
+     - Scenarios: `release-priority` (the LTE catcher releases the modem with GERAN's
+       ARFCN 871 at 7 and its own frequency at 1, for three hours; the modem has no GSM
+       and goes home), `nr-release-priority` (the stranger's gNB gives the LTE catcher's
+       EARFCN 7 and its own NR frequency 1, for an hour, and deprioritises all of NR for
+       30 minutes; the LTE catcher asks the IMSI).
+     - pycrate decodes the releases as written and encodes them back the same.
+     - Rayhunter 0.13 reads a release's redirect alone: nothing of these (the LTE
+       catcher's tail, as before). The Rayhunter port's *Release Priority Downgrade*, on
+       the emulated Flipper One: High for LTE's 2G, Medium for 5G's.
+     - **Checked.** The 25 scenarios from before give the same bytes as before.

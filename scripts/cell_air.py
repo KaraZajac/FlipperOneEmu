@@ -408,25 +408,53 @@ def security_mode_complete(tid=0):
     return ul_dcch(5, body)
 
 
-def connection_release(cause=1, redirect=None, tid=0):
+# T320's values (minutes): how long a release's dedicated priorities hold
+T320_MINUTES = (5, 10, 20, 30, 60, 120, 180)
+
+
+def connection_release(cause=1, redirect=None, tid=0, idle=None):
     """DL-DCCH's RRCConnectionRelease (releaseCause: 0 loadBalancingTAU-
     required, 1 other); @redirect ("eutra", EARFCN), ("geran", ARFCN, DCS
-    1800's) or ("utra-fdd", UARFCN): where to go"""
+    1800's) or ("utra-fdd", UARFCN): where to go; @idle, dedicated
+    priorities (IdleModeMobilityControlInfo): {"eutra": [(EARFCN, p)],
+    "geran": [(ARFCN, p)] (DCS 1800's), "utra": [(UARFCN, p)] (FDD's),
+    "t320": minutes}, which replace the broadcast ones for T320"""
     def body(b):
         b.int(tid, 0, 3)
         b.choice(0, 2).choice(0, 4)             # its r8
-        b.put(1 if redirect else 0, 1).put(0b00, 2)
+        b.put(1 if redirect else 0, 1).put(1 if idle else 0, 1).put(0, 1)
         b.enum(cause, 4)
-        if not redirect:
-            return
-        kind, ch = redirect
-        if kind == "eutra":
-            b.choice(0, 6, ext=True).int(ch, 0, 65535)
-        elif kind == "geran":
-            b.choice(1, 6, ext=True).int(ch, 0, 1023).enum(0, 2)
-            b.choice(0, 3).int(0, 0, 31)        # (no more ARFCNs)
-        else:
-            b.choice(2, 6, ext=True).int(ch, 0, 16383)
+        if redirect:
+            kind, ch = redirect
+            if kind == "eutra":
+                b.choice(0, 6, ext=True).int(ch, 0, 65535)
+            elif kind == "geran":
+                b.choice(1, 6, ext=True).int(ch, 0, 1023).enum(0, 2)
+                b.choice(0, 3).int(0, 0, 31)    # (no more ARFCNs)
+            else:
+                b.choice(2, 6, ext=True).int(ch, 0, 16383)
+        if idle:
+            eutra, geran, utra, t320 = (idle.get(k) for k in
+                                        ("eutra", "geran", "utra", "t320"))
+            b.put(0, 1)                         # (no extension)
+            for present in (eutra, geran, utra, None, None, None, t320):
+                b.bool(present is not None)
+            if eutra:
+                b.int(len(eutra), 1, 8)
+                for earfcn, priority in eutra:
+                    b.int(earfcn, 0, 65535).int(priority, 0, 7)
+            if geran:
+                b.int(len(geran), 1, 16)
+                for arfcn, priority in geran:
+                    b.int(arfcn, 0, 1023).enum(0, 2)
+                    b.choice(0, 3).int(0, 0, 31)
+                    b.int(priority, 0, 7)
+            if utra:
+                b.int(len(utra), 1, 16)
+                for uarfcn, priority in utra:
+                    b.int(uarfcn, 0, 16383).int(priority, 0, 7)
+            if t320 is not None:
+                b.enum(T320_MINUTES.index(t320), 8)
     return dl_dcch(5, body)
 
 
@@ -801,12 +829,16 @@ def nr_security_mode_command(nea, nia, tid=0):
     return nr_dcch(4, body)
 
 
-def nr_release(redirect=None, tid=0):
+def nr_release(redirect=None, tid=0, priorities=None, deprioritise=None):
     """RRCRelease; with a redirect: ("nr", NR-ARFCN) or ("eutra", EARFCN),
-    the E-UTRA one to EPC"""
+    the E-UTRA one to EPC; @priorities, dedicated ones
+    (CellReselectionPriorities): {"eutra": [(EARFCN, p)], "nr": [(NR-ARFCN,
+    p)], "t320": minutes}; @deprioritise: ("frequency" or "nr", minutes),
+    its frequency or all of NR to be ranked lowest for so long"""
     def body(b):
         b.int(tid, 0, 3).choice(0, 2)
-        b.bool(redirect is not None).put(0, 5)
+        b.bool(redirect is not None).bool(priorities is not None)
+        b.bool(False).bool(deprioritise is not None).put(0, 2)
         if redirect and redirect[0] == "nr":
             b.choice(0, 2, ext=True)
             b.put(0, 1).bool(False)             # CarrierInfoNR (ext; smtc)
@@ -817,6 +849,23 @@ def nr_release(redirect=None, tid=0):
             b.bool(True)                        # (its cnType)
             b.int(redirect[1], 0, 262143)
             b.enum(0, 2)                        # epc
+        if priorities:
+            eutra, nr, t320 = (priorities.get(k) for k in
+                               ("eutra", "nr", "t320"))
+            b.put(0, 1)                         # (no extension)
+            b.bool(eutra is not None).bool(nr is not None)
+            b.bool(t320 is not None)
+            for freqs, top in ((eutra, 262143), (nr, 3279165)):
+                if freqs:
+                    b.int(len(freqs), 1, 8)
+                    for f, priority in freqs:   # (no sub-priority)
+                        b.bool(False).int(f, 0, top).int(priority, 0, 7)
+            if t320 is not None:
+                b.enum(T320_MINUTES.index(t320), 8)
+        if deprioritise:
+            kind, minutes = deprioritise
+            b.enum(("frequency", "nr").index(kind), 2)
+            b.enum((5, 10, 15, 30).index(minutes), 4)
     return nr_dcch(2, body)
 
 
@@ -1460,9 +1509,15 @@ class Play:
                  f"SecurityModeCommand (eea{eea}, eia{eia})")
         self.rrc(UL_DCCH, security_mode_complete(), "SecurityModeComplete")
 
-    def release(self, redirect=None, cause=1):
+    def release(self, redirect=None, cause=1, idle=None):
         where = f" (to {redirect[0]} {redirect[1]})" if redirect else ""
-        self.rrc(DL_DCCH, connection_release(cause, redirect),
+        if idle:
+            where += " (priorities: " + ", ".join(
+                f"{kind.upper()} {f} at {p}" for kind in ("eutra", "geran",
+                                                         "utra")
+                for f, p in idle.get(kind) or []) + \
+                f", for {idle.get('t320')} min)"
+        self.rrc(DL_DCCH, connection_release(cause, redirect, idle=idle),
                  f"RRCConnectionRelease{where}")
         self.connected = False
         self.ue.secure = None                   # (its AS context gone; NAS's
@@ -1594,9 +1649,19 @@ class Play:
         self.nr_rrc(NR_UL_DCCH, nr_security_mode_complete(),
                     "SecurityModeComplete")
 
-    def nr_release(self, redirect=None):
+    def nr_release(self, redirect=None, priorities=None, deprioritise=None):
         where = f" (to {redirect[0]} {redirect[1]})" if redirect else ""
-        self.nr_rrc(NR_DL_DCCH, nr_release(redirect), f"RRCRelease{where}")
+        if priorities:
+            where += " (priorities: " + ", ".join(
+                f"{kind.upper()} {f} at {p}" for kind in ("eutra", "nr")
+                for f, p in priorities.get(kind) or []) + \
+                f", for {priorities.get('t320')} min)"
+        if deprioritise:
+            where += f" ({deprioritise[0]} deprioritised, " \
+                f"{deprioritise[1]} min)"
+        self.nr_rrc(NR_DL_DCCH, nr_release(redirect, priorities=priorities,
+                                           deprioritise=deprioritise),
+                    f"RRCRelease{where}")
         self.ue.secure = None
         self.wait(0.3)
 
@@ -1849,6 +1914,25 @@ def sc_sib_priority(p):
     p.camp(HOME)
 
 
+def sc_release_priority(p):
+    """a downgrade by a release's dedicated priorities: the catcher's cell
+    releases the modem's connection with priorities of its own
+    (IdleModeMobilityControlInfo), GERAN's (DCS 1800, ARFCN 871) at 7 and
+    its own frequency at 1, for three hours (T320): the modem would go to 2G
+    as soon as it heard it, and stay; this one has no GSM, and finds its home
+    network's LTE again"""
+    p.camp(HOME)
+    p.wait(2)
+    p.camp(FAKE, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
+    p.connect(by_tmsi=True)
+    p.first(tau_request(p.ue), sht=1)
+    p.release(idle={"eutra": [(FAKE["earfcn"], 1)], "geran": [(871, 7)],
+                    "t320": 180})
+    p.wait(3)
+    p.camp(HOME)
+    p.tau()
+
+
 def sc_null_cipher(p):
     """an attach on a network that turns ciphering off: NAS and AS security
     with EEA0 (integrity EIA2)"""
@@ -1933,6 +2017,24 @@ def sc_nr_sib_priority(p):
               sibs=[nr_system_information(nr_sib2(2),
                                           nr_sib5(FAKE["earfcn"], 7))])
     p.wait(2)
+    sc_catcher_tail(p)
+
+
+def sc_nr_release_priority(p):
+    """a downgrade from 5G by a release: the stranger's gNB releases the
+    modem's connection with dedicated priorities, the LTE catcher's EARFCN
+    at 7 and its own NR frequency at 1, for an hour, and all of NR
+    deprioritised for 30 minutes (deprioritisationReq): the modem goes to
+    the LTE catcher, which asks its IMSI"""
+    p.nr_camp(NR_HOME)
+    p.wait(2)
+    p.nr_camp(NR_FAKE, scheduled=False, note=" (a stranger, loud)")
+    p.nr_connect()
+    p.nr_first(registration_request(p.ue, kind=2))
+    p.nr_release(priorities={"eutra": [(FAKE["earfcn"], 7)],
+                             "nr": [(NR_FAKE["nr_arfcn"], 1)], "t320": 60},
+                 deprioritise=("nr", 30))
+    p.wait(1)
     sc_catcher_tail(p)
 
 
@@ -2057,6 +2159,8 @@ SCENARIOS = {
     "redirect-3g": (sc_redirect_3g, "an informational event"),
     "sib-priority": (sc_sib_priority, "2G priority above LTE's: High"),
     "null-cipher": (sc_null_cipher, "null cipher (EEA0), RRC and NAS: High"),
+    "release-priority": (sc_release_priority, "an incomplete SIB "
+                         "(informational); not the release's priorities"),
     "imsi-paging": (sc_imsi_paging, "nothing"),
     "roaming": (sc_roaming, "IMSI requested, abroad: Low"),
     "clone": (sc_clone, "IMSI requested: High if it knows the home PLMN "
@@ -2068,6 +2172,9 @@ SCENARIOS = {
                     "requested, High if it knows the home PLMN"),
     "nr-sib-priority": (sc_nr_sib_priority, "the LTE catcher it leads to: "
                         "IMSI requested, High if it knows the home PLMN"),
+    "nr-release-priority": (sc_nr_release_priority, "the LTE catcher it "
+                            "leads to: IMSI requested, High if it knows the "
+                            "home PLMN"),
     "nr-null-cipher": (sc_nr_null_cipher, "nothing (it reads no NR)"),
     "nr-suci-null": (sc_nr_suci_null, "nothing (it reads no NR)"),
     "silent-sms": (sc_silent_sms, "nothing (it reads no SMS)"),
