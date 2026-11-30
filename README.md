@@ -88,7 +88,8 @@ analog FPV transmitter on F4, whose picture FlipCTL's FPV Receiver app shows (wi
 time). With `--modem` a 5G modem is
 in its M.2 slot, the 5G module's Quectel RM520N-GL, on the board's hub at USB 3 with
 the module's five interfaces (DIAG, NMEA, two AT ports, QMI): ModemManager registers it
-on a network of its own (LTE with an NR cell), NetworkManager's calls on it reach this
+on a network of its own (LTE with an NR cell; NR alone on the air's 5G standalone
+cells, which ModemManager follows), NetworkManager's calls on it reach this
 PC's network (IPv4, through passt), its AT ports answer Quectel's commands, its GNSS
 receiver gives a fix where `--gnss` puts it (NMEA on `ttyUSB1`, started as on the device:
 ModemManager's gps-unmanaged), and FlipCTL's 5G Modem page shows it. Its DIAG port

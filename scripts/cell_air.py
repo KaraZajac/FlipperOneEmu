@@ -18,7 +18,9 @@ from here, through the device's cell-air.sock (the launcher makes it with
 - its measurement of the cell it is on (LTE ML1's serving cell measurement,
   0xB17F, version 5: RSRP, RSRQ, RSSI; NR ML1's measurement database update,
   0xB97F, version 2.9: RSRP, RSRQ);
-- the cell it is on, which the model's QMI and AT answers give from then on;
+- the cell it is on, which the model's QMI and AT answers give from then on
+  (an NR cell alone on 5G standalone), and NAS's indications tell
+  ModemManager;
 - and on 5G standalone, NR's RRC messages (0xB821, log version 0x1a: UPER,
   as TS 38.331 has them) and its 5GS NAS messages (TS 24.501): 5GMM's
   (0xB80A in, 0xB80B out) in the clear, as SCAT reads them;
@@ -1487,7 +1489,11 @@ class Play:
     # SIB1 and SI messages heard as it camps
     def camp(self, c, sched=SCHED_FULL, sibs=None, note=""):
         self.c = dict(c)
-        self.air.cell(self.c)
+        # (its NR leg, if it has one: the home gNB's signal, as the model
+        # starts with it, not an NR cell's camped on before)
+        leg = {"nr_rsrp": NR_HOME["rsrp"], "nr_rsrq": -10, "nr_snr": 15} \
+            if c["nr_arfcn"] else {}
+        self.air.cell(dict(self.c, rat="lte", **leg))
         self.say(f"cell  PLMN {c['mcc']:03d}-{c['mnc']:02d} TAC {c['tac']} "
                  f"ECI {c['eci']:07x} PCI {c['pci']} EARFCN {c['earfcn']} "
                  f"(band {lte_band(c['earfcn'])}) RSRP {c['rsrp']}{note}")
@@ -1621,12 +1627,17 @@ class Play:
                  f"{' [protected]' if sht else ''}")
         self.wait(0.05)
 
-    # the modem on an NR cell: its MIB, SIB1 and SI messages heard as it
-    # camps (the model's QMI and AT answers stay LTE's); a real gNB's: SIB2
-    # (NR's priority 7) and SIB5 (E-UTRA's home carrier, priority 5); its
-    # measurement of the cell
+    # the modem on an NR cell, alone (5G SA): the model's QMI and AT answers
+    # its from now; its MIB, SIB1 and SI messages heard as it camps; a real
+    # gNB's: SIB2 (NR's priority 7) and SIB5 (E-UTRA's home carrier, priority
+    # 5); its measurement of the cell
     def nr_camp(self, c, scheduled=True, sibs=None, note=""):
         self.nc = dict(c)
+        self.air.cell({"rat": "nr", "mcc": c["mcc"], "mnc": c["mnc"],
+                       "tac": c["tac"], "nci": c["nci"], "pci": c["pci"],
+                       "nr_arfcn": c["nr_arfcn"], "nr_rsrp": c["rsrp"],
+                       "nr_rsrq": c.get("rsrq", -11),
+                       "nr_snr": c.get("snr", 15), "name": c["name"]})
         self.say(f"NR cell  PLMN {c['mcc']:03d}-{c['mnc']:02d} TAC "
                  f"{c['tac']} NCI {c['nci']:09x} PCI {c['pci']} NR-ARFCN "
                  f"{c['nr_arfcn']} RSRP {c['rsrp']}{note}")

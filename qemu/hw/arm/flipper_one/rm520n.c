@@ -128,19 +128,30 @@ enum {
 #define DIAG_QUEUE_MAX  1024
 #define AIR_LINE_MAX    16384
 
-/* the cell it is on */
+/* the cell it is on: LTE's (an NR cell beside it, if any: EN-DC, 5G NSA),
+ * or NR's alone (5G SA: its PCI, TAC, NCI, NR-ARFCN and signal, nr_*) */
+enum { RAT_LTE, RAT_NR };
+
 typedef struct {
+    uint8_t rat;                        /* RAT_* */
     uint16_t mcc, mnc;
     uint8_t mnc_digits;                 /* (2 or 3) */
-    uint16_t tac;
+    uint32_t tac;                       /* (16 bits on LTE, 24 on NR) */
     uint32_t eci;                       /* (28 bits: the eNB's, its cell's) */
+    uint64_t nci;                       /* (36 bits: the gNB's, its cell's) */
     uint32_t earfcn;
-    uint16_t pci;
-    uint32_t nr_arfcn;                  /* the NR cell beside it (0: none) */
-    int rssi, rsrq, rsrp, snr;          /* dBm, dB */
-    int nr_rsrp, nr_rsrq, nr_snr;
+    uint16_t pci;                       /* (the serving cell's) */
+    uint32_t nr_arfcn;                  /* the NR cell's (on LTE: beside it;
+                                           0, none) */
+    int rssi, rsrq, rsrp, snr;          /* dBm, dB: LTE's */
+    int nr_rsrp, nr_rsrq, nr_snr;       /* NR's */
     char name[32];                      /* its network's */
 } RM520NCell;
+
+/* the NAS indications a client registered for (Register Indications) */
+#define NAS_IND_SERVING 1               /* Serving System */
+#define NAS_IND_SYSINFO 2               /* System Info */
+#define NAS_IND_SIGNAL  4               /* Signal Info */
 
 struct RM520NState {
     USBDevice parent_obj;
@@ -149,6 +160,7 @@ struct RM520NState {
     GQueue resp;                        /* QMUX frames for the host */
     int notify;                         /* RESPONSE_AVAILABLE owed */
     uint8_t next_cid[256];              /* each service's last client ID */
+    uint8_t nas_ind[256];               /* each NAS client's NAS_IND_* */
     uint8_t opmode;                     /* DMS's operating mode */
     uint32_t link_layer;                /* WDA's: 1 802.3, 2 raw IP */
 
@@ -465,6 +477,9 @@ static void qmi_ctl(RM520NState *s, uint8_t tid, uint16_t msg,
         if (v[0] == SVC_WDS) {
             s->family[b[1]] = 0;
         }
+        if (v[0] == SVC_NAS) {
+            s->nas_ind[b[1]] = 0;
+        }
         tlv(&q, 0x01, b, 2);
         qmi_answer(s, SVC_CTL, 0, tid, msg, QMI_ERR_NONE, &q);
         break;
@@ -476,6 +491,9 @@ static void qmi_ctl(RM520NState *s, uint8_t tid, uint16_t msg,
         }
         if (v[0] == SVC_WDS && v[1] == s->call_cid) {
             s->connected = false;               /* (its call goes with it) */
+        }
+        if (v[0] == SVC_NAS) {
+            s->nas_ind[v[1]] = 0;
         }
         tlv(&q, 0x01, v, 2);
         qmi_answer(s, SVC_CTL, 0, tid, msg, QMI_ERR_NONE, &q);
@@ -694,7 +712,10 @@ static void qmi_uim(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
     qmi_answer(s, SVC_UIM, cid, tid, msg, QMI_ERR_NONE, &q);
 }
 
-/* NAS: registered (while online) on its network, LTE with an NR cell */
+/* NAS: registered (while online) on its network: LTE with an NR cell, or
+ * (the air's) an NR cell alone; its indications (Serving System, System
+ * Info, Signal Info) to the clients that registered for them, as the cell
+ * moves */
 /* a PLMN as 3GPP's BCD (TS 24.008, 10.5.1.3: MCC 2 | MCC 1, MNC 3 | MCC 3,
  * MNC 2 | MNC 1; a two-digit MNC's third F) */
 static void plmn_bcd(const RM520NCell *c, uint8_t *b)
@@ -730,6 +751,172 @@ static int lte_band(uint32_t earfcn)
     return 0;
 }
 
+/* an NR channel's band (TS 38.104's NR-ARFCNs; the common ones, n78 before
+ * n77, which takes its range in), and whether it is TDD */
+static int nr_band(uint32_t arfcn)
+{
+    static const struct {
+        uint32_t lo, hi;
+        int band;
+    } bands[] = {
+        { 620000, 653333, 78 }, { 620000, 680000, 77 },
+        { 693334, 733333, 79 }, { 499200, 537999, 41 },
+        { 422000, 434000, 1 }, { 361000, 376000, 3 },
+        { 151600, 160600, 28 }, { 123400, 130400, 71 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(bands); i++) {
+        if (arfcn >= bands[i].lo && arfcn <= bands[i].hi) {
+            return bands[i].band;
+        }
+    }
+    return 78;
+}
+
+static bool nr_tdd(int band)
+{
+    return band == 41 || band == 77 || band == 78 || band == 79;
+}
+
+/* a 3GPP RAT's system info (LTE's v2, NR5G's: their 29 octets): its domain
+ * (2 PS, 3 CS and PS), roaming off, not forbidden, no LAC, its cell (an
+ * NCI's 32 LSBs on NR), no reject, its network, its TAC (16 bits) */
+static void nas_rat_info(const RM520NCell *c, uint8_t *b, uint8_t domain)
+{
+    char plmn[8];
+
+    memset(b, 0, 29);
+    b[0] = 1;                                   /* domain */
+    b[1] = domain;
+    b[2] = 1;                                   /* (its capability, the same) */
+    b[3] = domain;
+    b[4] = 1;                                   /* roaming off */
+    b[6] = 1;                                   /* not forbidden */
+    b[11] = 1;                                  /* its cell */
+    stl_le_p(b + 12, c->rat == RAT_NR ? (uint32_t)c->nci : c->eci);
+    b[19] = 1;                                  /* its network: MCC, MNC */
+    snprintf(plmn, sizeof(plmn), c->mnc_digits == 3 ? "%03u%03u" :
+             "%03u%02u\xff", c->mcc % 1000, c->mnc % 1000);
+    memcpy(b + 20, plmn, 6);
+    b[26] = 1;                                  /* its TAC */
+    stw_le_p(b + 27, c->tac);
+}
+
+/* NAS's serving system: Get Serving System's answer, its indication's */
+static void nas_serving_system(RM520NState *s, QBuf *q)
+{
+    const RM520NCell *c = &s->cell;
+    bool online = s->opmode == 0, nr = c->rat == RAT_NR;
+    uint8_t b[48];
+
+    b[0] = online ? 1 : 0;                      /* registered, or not */
+    b[1] = online && !nr ? 1 : 2;               /* CS (LTE's, combined), PS: */
+    b[2] = online ? 1 : 2;                      /* attached */
+    b[3] = 2;                                   /* 3GPP */
+    b[4] = online ? 1 : 0;                      /* its radio: NR5G, or LTE */
+    b[5] = nr ? 0x0c : 8;
+    tlv(q, 0x01, b, online ? 6 : 5);
+    if (!online) {
+        return;
+    }
+    tlv_u8(q, 0x10, 1);                         /* (roaming off) */
+    if (!nr) {
+        b[0] = 1;
+        b[1] = 0x0b;                            /* (data: LTE; NR has no
+                                                   number of its own) */
+        tlv(q, 0x11, b, 2);
+    }
+    stw_le_p(b, c->mcc);
+    stw_le_p(b + 2, c->mnc);
+    b[4] = strlen(c->name);
+    memcpy(b + 5, c->name, b[4]);
+    tlv(q, 0x12, b, 5 + b[4]);
+    tlv_u32(q, 0x1d, nr ? (uint32_t)c->nci : c->eci);
+    tlv_u16(q, 0x24, c->tac);
+}
+
+/* NAS's system info: Get System Info's answer, or (@ind) its indication's,
+ * which numbers NR5G's TLVs apart: LTE's service (and EN-DC's NR cell), or
+ * NR5G's (5G SA: PS alone; its 24-bit TAC besides) */
+static void nas_system_info(RM520NState *s, QBuf *q, bool ind)
+{
+    const RM520NCell *c = &s->cell;
+    bool online = s->opmode == 0;
+    bool lte = online && c->rat == RAT_LTE, nr = online && c->rat == RAT_NR;
+    uint8_t b[32];
+
+    b[0] = lte ? 2 : 0;                         /* LTE: available, or none */
+    b[1] = b[0];
+    b[2] = lte;                                 /* (the preferred data path) */
+    tlv(q, 0x14, b, 3);
+    if (lte) {
+        nas_rat_info(c, b, 3);                  /* (CS and PS) */
+        tlv(q, 0x19, b, 29);
+        tlv_u8(q, ind ? 0x50 : 0x4e, c->nr_arfcn != 0);  /* EN-DC: an NR
+                                                   cell */
+    }
+    if (nr) {
+        b[0] = 2;                               /* NR5G: available */
+        b[1] = 2;
+        b[2] = 1;
+        tlv(q, ind ? 0x4c : 0x4a, b, 3);
+        nas_rat_info(c, b, 2);                  /* (PS alone) */
+        tlv(q, ind ? 0x4d : 0x4b, b, 29);
+        b[0] = c->tac >> 16;
+        b[1] = c->tac >> 8;
+        b[2] = c->tac;
+        tlv(q, ind ? 0x52 : 0x50, b, 3);
+    }
+}
+
+/* NAS's signal info: Get Signal Info's answer, its indication's (the same
+ * TLVs): LTE's, NR5G's (EN-DC's NR cell, or NR alone) */
+static void nas_signal_info(RM520NState *s, QBuf *q)
+{
+    const RM520NCell *c = &s->cell;
+    uint8_t b[8];
+
+    if (s->opmode != 0) {
+        return;
+    }
+    if (c->rat == RAT_LTE) {
+        b[0] = (uint8_t)c->rssi;                /* LTE */
+        b[1] = (uint8_t)c->rsrq;
+        stw_le_p(b + 2, c->rsrp);
+        stw_le_p(b + 4, c->snr * 10);
+        tlv(q, 0x14, b, 6);
+    }
+    if (c->rat == RAT_NR || c->nr_arfcn) {
+        stw_le_p(b, c->nr_rsrp);                /* NR */
+        stw_le_p(b + 2, c->nr_snr * 10);
+        tlv(q, 0x17, b, 4);
+        tlv_u16(q, 0x18, c->nr_rsrq);
+    }
+}
+
+/* the cell moved: NAS's indications, to each client that asked for them */
+static void nas_indicate(RM520NState *s)
+{
+    for (int cid = 1; cid < ARRAY_SIZE(s->nas_ind); cid++) {
+        QBuf q = { .n = 0 };
+
+        if (s->nas_ind[cid] & NAS_IND_SYSINFO) {
+            nas_system_info(s, &q, true);
+            qmi_send(s, SVC_NAS, cid, 0, 0x004e, true, &q);
+            q.n = 0;
+        }
+        if (s->nas_ind[cid] & NAS_IND_SERVING) {
+            nas_serving_system(s, &q);
+            qmi_send(s, SVC_NAS, cid, 0, 0x0024, true, &q);
+            q.n = 0;
+        }
+        if (s->nas_ind[cid] & NAS_IND_SIGNAL) {
+            nas_signal_info(s, &q);
+            qmi_send(s, SVC_NAS, cid, 0, 0x0051, true, &q);
+        }
+    }
+}
+
 static void qmi_nas(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
                     const uint8_t *t, int n)
 {
@@ -737,88 +924,43 @@ static void qmi_nas(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
     const RM520NCell *c = &s->cell;
     QBuf q = { .n = 0 };
     uint8_t b[64];
-    int k;
+    int k, len;
 
     switch (msg) {
     case 0x0002:                                /* Set Event Report */
-    case 0x0003:                                /* Register Indications */
     case 0x0033:                                /* Set System Selection
                                                    Preference */
     case 0x0050:                                /* Config Signal Info */
     case 0x006c:                                /* ... v2 */
         break;
-    case 0x0024:                                /* Get Serving System */
-        b[0] = online ? 1 : 0;                  /* registered, or not */
-        b[1] = online ? 1 : 2;                  /* CS, PS attached */
-        b[2] = online ? 1 : 2;
-        b[3] = 2;                               /* 3GPP */
-        b[4] = online ? 1 : 0;                  /* LTE */
-        b[5] = 8;
-        tlv(&q, 0x01, b, online ? 6 : 5);
-        if (!online) {
-            break;
+    case 0x0003: {                              /* Register Indications: the
+                                                   ones it sends */
+        static const struct {
+            uint8_t type, flag;
+        } ind[] = {
+            { 0x13, NAS_IND_SERVING },          /* Serving System Events */
+            { 0x18, NAS_IND_SYSINFO },          /* System Info */
+            { 0x19, NAS_IND_SIGNAL },           /* Signal Info */
+        };
+
+        for (k = 0; k < ARRAY_SIZE(ind); k++) {
+            const uint8_t *v = tlv_find(t, n, ind[k].type, &len);
+
+            if (v && len >= 1) {
+                s->nas_ind[cid] = v[0] ? s->nas_ind[cid] | ind[k].flag :
+                                  s->nas_ind[cid] & ~ind[k].flag;
+            }
         }
-        tlv_u8(&q, 0x10, 1);                    /* (roaming off) */
-        b[0] = 1;
-        b[1] = 0x0b;                            /* (data: LTE) */
-        tlv(&q, 0x11, b, 2);
-        stw_le_p(b, c->mcc);
-        stw_le_p(b + 2, c->mnc);
-        b[4] = strlen(c->name);
-        memcpy(b + 5, c->name, b[4]);
-        tlv(&q, 0x12, b, 5 + b[4]);
-        tlv_u32(&q, 0x1d, c->eci);
-        tlv_u16(&q, 0x24, c->tac);
+        break;
+    }
+    case 0x0024:                                /* Get Serving System */
+        nas_serving_system(s, &q);
         break;
     case 0x004d:                                /* Get System Info */
-        b[0] = online ? 2 : 0;                  /* LTE: available */
-        b[1] = b[0];
-        b[2] = online;                          /* (the preferred data path) */
-        tlv(&q, 0x14, b, 3);
-        if (!online) {
-            break;
-        }
-        memset(b, 0, 29);
-        b[0] = 1;                               /* domain: CS and PS */
-        b[1] = 3;
-        b[2] = 1;                               /* (its capability, the same) */
-        b[3] = 3;
-        b[4] = 1;                               /* roaming off */
-        b[5] = 0;
-        b[6] = 1;                               /* not forbidden */
-        b[7] = 0;
-        b[8] = 0;                               /* (no LAC) */
-        b[11] = 1;                              /* its cell */
-        stl_le_p(b + 12, c->eci);
-        b[16] = 0;                              /* (no reject) */
-        b[19] = 1;                              /* its network: MCC, MNC */
-        {
-            char plmn[8];
-
-            snprintf(plmn, sizeof(plmn), c->mnc_digits == 3 ? "%03u%03u" :
-                     "%03u%02u\xff", c->mcc % 1000, c->mnc % 1000);
-            memcpy(b + 20, plmn, 6);
-        }
-        b[26] = 1;                              /* its TAC */
-        stw_le_p(b + 27, c->tac);
-        tlv(&q, 0x19, b, 29);
-        tlv_u8(&q, 0x4e, c->nr_arfcn != 0);     /* EN-DC: an NR cell */
+        nas_system_info(s, &q, false);
         break;
     case 0x004f:                                /* Get Signal Info */
-        if (!online) {
-            break;
-        }
-        b[0] = (uint8_t)c->rssi;                /* LTE */
-        b[1] = (uint8_t)c->rsrq;
-        stw_le_p(b + 2, c->rsrp);
-        stw_le_p(b + 4, c->snr * 10);
-        tlv(&q, 0x14, b, 6);
-        if (c->nr_arfcn) {
-            stw_le_p(b, c->nr_rsrp);            /* NR */
-            stw_le_p(b + 2, c->nr_snr * 10);
-            tlv(&q, 0x17, b, 4);
-            tlv_u16(&q, 0x18, c->nr_rsrq);
-        }
+        nas_signal_info(s, &q);
         break;
     case 0x0020:                                /* Get Signal Strength */
         if (!online) {
@@ -826,9 +968,12 @@ static void qmi_nas(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
                                                    service) */
             return;
         }
-        b[0] = (uint8_t)c->rssi;
-        b[1] = 8;
+        b[0] = (uint8_t)(c->rat == RAT_NR ? c->nr_rsrp : c->rssi);
+        b[1] = c->rat == RAT_NR ? 0x0c : 8;     /* NR5G, LTE */
         tlv(&q, 0x01, b, 2);
+        if (c->rat == RAT_NR) {
+            break;
+        }
         b[0] = (uint8_t)c->rsrq;
         tlv(&q, 0x16, b, 2);
         tlv_u16(&q, 0x17, c->snr * 10);
@@ -836,6 +981,20 @@ static void qmi_nas(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
         break;
     case 0x0043:                                /* Get Cell Location Info */
         if (!online) {
+            break;
+        }
+        if (c->rat == RAT_NR) {                 /* NR5G's cell: its PLMN, */
+            plmn_bcd(c, b);                     /* TAC (24 bits, big-endian), */
+            b[3] = c->tac >> 16;                /* NCI, PCI; RSRQ, RSRP, SNR */
+            b[4] = c->tac >> 8;                 /* (tenths of a dB) */
+            b[5] = c->tac;
+            stq_le_p(b + 6, c->nci);
+            stw_le_p(b + 14, c->pci);
+            stw_le_p(b + 16, c->nr_rsrq * 10);
+            stw_le_p(b + 18, c->nr_rsrp * 10);
+            stw_le_p(b + 20, c->nr_snr * 10);
+            tlv(&q, 0x2f, b, 22);
+            tlv_u32(&q, 0x2e, c->nr_arfcn);
             break;
         }
         b[0] = 0;                               /* (connected) */
@@ -1528,11 +1687,16 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
     } else if (IS("+CREG?") || IS("+CGREG?") || IS("+CEREG?") ||
                IS("+C5GREG?")) {
         g_autofree char *name = g_strndup(cmd, strlen(cmd) - 1);
+        bool nr = c->rat == RAT_NR;
 
-        at_info(s, port, "%s: 0,%d", name, online ? 1 : 0);
+        /* (5GS's on NR alone; EPS's on LTE, CS's and GPRS's with it) */
+        at_info(s, port, "%s: 0,%d", name,
+                online && (IS("+C5GREG?") ? nr : !nr) ? 1 : 0);
     } else if (IS("+COPS?")) {
         if (online) {
-            at_info(s, port, "+COPS: 0,0,\"%s\",13", c->name);
+            at_info(s, port, "+COPS: 0,0,\"%s\",%d", c->name,  /* (NR on 5GC,
+                                                   E-UTRA-NR, E-UTRAN) */
+                    c->rat == RAT_NR ? 11 : c->nr_arfcn ? 13 : 7);
         } else {
             at_info(s, port, "+COPS: 0");
         }
@@ -1542,7 +1706,13 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
     } else if (PREFIX("+COPS=")) {
         return true;
     } else if (IS("+QNWINFO")) {
-        if (online) {
+        if (online && c->rat == RAT_NR) {
+            int band = nr_band(c->nr_arfcn);
+
+            at_info(s, port, "+QNWINFO: \"%s NR5G\",\"%s\",\"NR5G BAND %d\","
+                    "%u", nr_tdd(band) ? "TDD" : "FDD", plmn, band,
+                    c->nr_arfcn);
+        } else if (online) {
             at_info(s, port, "+QNWINFO: \"FDD LTE\",\"%s\",\"LTE BAND %d\",%u",
                     plmn, lte_band(c->earfcn), c->earfcn);
         } else {
@@ -1558,6 +1728,18 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
             at_info(s, port, "+QENG: \"servingcell\",\"SEARCH\"");
             return true;
         }
+        if (c->rat == RAT_NR) {                 /* (its bandwidth's code 12:
+                                                   100 MHz; 30 kHz) */
+            int band = nr_band(c->nr_arfcn);
+
+            at_info(s, port, "+QENG: \"servingcell\",\"%s\",\"NR5G-SA\","
+                    "\"%s\",%03u,%0*u,%" PRIX64 ",%u,%X,%u,%d,12,%d,%d,%d,1,-",
+                    s->connected ? "CONNECT" : "NOCONN",
+                    nr_tdd(band) ? "TDD" : "FDD", c->mcc, c->mnc_digits,
+                    c->mnc, c->nci, c->pci, c->tac, c->nr_arfcn, band,
+                    c->nr_rsrp, c->nr_rsrq, c->nr_snr);
+            return true;
+        }
         if (c->nr_arfcn) {
             nr = g_strdup_printf("\r\n+QENG: \"NR5G-NSA\",%03u,%0*u,501,%d,%d,"
                                  "%d,%u,78,12,1", c->mcc, c->mnc_digits,
@@ -1570,15 +1752,23 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
                 c->mnc_digits, c->mnc, c->eci, c->pci, c->earfcn,
                 lte_band(c->earfcn), c->tac, c->rsrp, c->rsrq, c->rssi,
                 c->snr, nr ?: "");
-    } else if (IS("+QRSRP")) {
-        at_info(s, port, "+QRSRP: %d,%d,%d,%d,LTE", c->rsrp, c->rsrp - 1,
-                c->rsrp - 3, c->rsrp - 2);
-    } else if (IS("+QRSRQ")) {
-        at_info(s, port, "+QRSRQ: %d,%d,%d,%d,LTE", c->rsrq, c->rsrq,
-                c->rsrq - 1, c->rsrq - 1);
-    } else if (IS("+QSINR")) {
-        at_info(s, port, "+QSINR: %d,%d,%d,%d,LTE", c->snr, c->snr - 1,
-                c->snr - 2, c->snr - 1);
+    } else if (IS("+QRSRP") || IS("+QRSRQ") || IS("+QSINR")) {
+        bool nr = c->rat == RAT_NR;             /* (its four antennas') */
+        int v = IS("+QRSRP") ? (nr ? c->nr_rsrp : c->rsrp) :
+                IS("+QRSRQ") ? (nr ? c->nr_rsrq : c->rsrq) :
+                (nr ? c->nr_snr : c->snr);
+        int d[3] = { -1, -3, -2 };
+
+        if (IS("+QRSRQ")) {
+            d[0] = 0;
+            d[1] = d[2] = -1;
+        } else if (IS("+QSINR")) {
+            d[0] = d[2] = -1;
+            d[1] = -2;
+        }
+        at_info(s, port, "%s: %d,%d,%d,%d,%s", IS("+QRSRP") ? "+QRSRP" :
+                IS("+QRSRQ") ? "+QRSRQ" : "+QSINR", v, v + d[0], v + d[1],
+                v + d[2], nr ? "NR5G" : "LTE");
     } else if (IS("+QTEMP")) {
         at_info(s, port, "+QTEMP:\"modem-lte-sub6-pa1\",\"38\"\r\n"
                 "+QTEMP:\"modem-sdr0-pa0\",\"0\"\r\n"
@@ -2076,10 +2266,11 @@ static void diag_rx(RM520NState *s, const uint8_t *b, int n)
  *    to DIAG's host if C's bit is set (the air plays the network, and the
  *    modem's side of it: the RRC and NAS messages it hears and sends, its
  *    measurements, as the firmware logs them);
- *  - {"cell": {...}}: the cell it is on from now (mcc, mnc, mnc_digits,
- *    tac, eci, pci, earfcn, nr_arfcn: 0 none, rssi, rsrq, rsrp, snr,
- *    nr_rsrp, nr_rsrq, nr_snr, name; each optional), which QMI's and AT's
- *    answers give;
+ *  - {"cell": {...}}: the cell it is on from now (rat: "lte" or "nr", NR's
+ *    alone, 5G SA; mcc, mnc, mnc_digits, tac, eci, nci, pci, earfcn,
+ *    nr_arfcn: on LTE 0 none, rssi, rsrq, rsrp, snr, nr_rsrp, nr_rsrq,
+ *    nr_snr, name; each optional, the rest as they were), which QMI's and
+ *    AT's answers give, and NAS's indications tell;
  *  - {"gnss": {"lat": D, "lon": D, "alt": D}}: where its GNSS receiver is
  *    from now (degrees, metres; alt optional): the device on a journey.
  * To the air: the modem's identities and whether DIAG's host logs anything,
@@ -2107,6 +2298,7 @@ static void air_cell(RM520NState *s, QDict *d)
 {
     RM520NCell *c = &s->cell;
     const char *name = qdict_get_try_str(d, "name");
+    const char *rat = qdict_get_try_str(d, "rat");
 
 #define CELL_INT(f) (c->f = qdict_get_try_int(d, #f, c->f))
     CELL_INT(mcc);
@@ -2114,6 +2306,7 @@ static void air_cell(RM520NState *s, QDict *d)
     CELL_INT(mnc_digits);
     CELL_INT(tac);
     CELL_INT(eci);
+    CELL_INT(nci);
     CELL_INT(pci);
     CELL_INT(earfcn);
     CELL_INT(nr_arfcn);
@@ -2129,6 +2322,10 @@ static void air_cell(RM520NState *s, QDict *d)
     if (name) {
         g_strlcpy(c->name, name, sizeof(c->name));
     }
+    if (rat) {
+        c->rat = !strcmp(rat, "nr") ? RAT_NR : RAT_LTE;
+    }
+    nas_indicate(s);
 }
 
 /* @key's value in @d, if it is a number */
@@ -2233,7 +2430,8 @@ static void air_event(void *opaque, QEMUChrEvent event)
 static void rm520n_cell_default(RM520NCell *c)
 {
     *c = (RM520NCell) {
-        .mcc = NET_MCC, .mnc = NET_MNC, .mnc_digits = 2, .tac = NET_TAC,
+        .rat = RAT_LTE, .mcc = NET_MCC, .mnc = NET_MNC, .mnc_digits = 2,
+        .tac = NET_TAC,
         .eci = NET_ECI, .earfcn = NET_EARFCN, .pci = NET_PCI,
         .nr_arfcn = NET_NR_ARFCN, .rssi = SIG_RSSI, .rsrq = SIG_RSRQ,
         .rsrp = SIG_RSRP, .snr = SIG_SNR, .nr_rsrp = SIG_NR_RSRP,
@@ -2417,6 +2615,7 @@ static void rm520n_handle_reset(USBDevice *dev)
 
     rm520n_flush(s);
     memset(s->next_cid, 0, sizeof(s->next_cid));
+    memset(s->nas_ind, 0, sizeof(s->nas_ind));
     s->opmode = 0;                              /* online */
     s->link_layer = 1;                          /* 802.3, until told */
     s->connected = false;

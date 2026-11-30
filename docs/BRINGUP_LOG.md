@@ -4743,3 +4743,32 @@ register headers.
      - Rayhunter 0.13: nothing. The Rayhunter port's *Release Priority Downgrade*, on
        the emulated Flipper One: Medium ("ranked all of LTE lowest for 30 min").
      - **Checked.** The 27 scenarios from before give the same bytes as before.
+
+148. **5G standalone, as ModemManager sees it.** On an NR cell alone, the model answered
+     as the LTE cell it had started on; and it sent no NAS indications, so ModemManager
+     kept what it had read when it started (its signal too, once read on a cell gone).
+     Now the air's cell can be NR's alone (`{"cell": {"rat": "nr", "nci", "pci", "tac",
+     "nr_arfcn", "nr_rsrp", "nr_rsrq", "nr_snr"}}`, which `cell_air.py`'s NR camps send;
+     its LTE camps `"rat": "lte"`, with the home NR leg's signal if they have one).
+     - QMI's NAS answers it, by libqmi's TLV numbers (an indication's NR5G ones apart
+       from the answer's): System Info, LTE's service none and NR5G's available (its
+       service status; its system info: PS alone, its cell, its network, its TAC; its
+       24-bit TAC); Serving System's radio interface NR5G (0x0C); Signal Info, NR5G's
+       alone; Cell Location Info, its NR5G cell (PLMN, TAC, NCI, PCI, RSRQ, RSRP, SNR)
+       and NR-ARFCN.
+     - Register Indications is kept per client (Serving System Events, System Info,
+       Signal Info), and as the air moves the cell each client has its indications.
+       ModemManager registers for System Info and Signal Info, and follows: on
+       `nr-attach`'s gNB "registered home FlipperOneEmu 5gnr", its cell info the NR cell
+       (TAC 2A1F, NCI 1A2B0301, PCI 501, NR-ARFCN 636666, RSRP -82, RSRQ -11, SINR 15);
+       back on LTE "lte,5gnr 78", its signal fresh again.
+     - AT: `+QENG="servingcell"`'s NR5G-SA line as Quectel's manual has it (on the home
+       gNB: `"NR5G-SA","TDD",001,01,1A2B0301,501,2A1F,636666,78,12,-82,-11,15,1,-`);
+       `+COPS` access technology 11 on NR alone, 13 with EN-DC's NR cell, 7 for LTE
+       alone (it had been 13 for any cell); `+QNWINFO` "TDD NR5G" and its band;
+       `+C5GREG` registered on NR alone, `+CEREG`, `+CREG` and `+CGREG` on LTE;
+       `+QRSRP`, `+QRSRQ` and `+QSINR`, NR5G's.
+     - **Checked.** `linux_check`: PASS (420 s); `--uboot`: PASS (369 s): ModemManager at
+       boot as before (LTE with its NR cell, 78 %), the DIAG capture (its 5G catcher
+       now moving the model to NR and back), QMI's cell after the commute. The
+       scenarios' bytes are unchanged.

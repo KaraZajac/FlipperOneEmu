@@ -268,8 +268,9 @@ screen and its CLI.
 - ☑ The M.2 slot (Key B: its USB on the hub's port 4) and a 5G modem in it (`run
       --modem`): a Quectel RM520N-GL's QMI interface (rm520n.c), qmi_wwan's, on while
       Linux's tree has the slot's supply up and its power-off and reset lines released;
-      CTL, DMS, UIM (a USIM, ready), NAS (registered: LTE with an NR cell, its signal,
-      its cell) and WDA, which ModemManager registers and FlipCTL's 5G Modem page shows
+      CTL, DMS, UIM (a USIM, ready), NAS (registered: LTE with an NR cell, or NR alone
+      on the air's word; its signal, its cell, its indications) and WDA, which
+      ModemManager registers and FlipCTL's 5G Modem page shows
       (2026-11-27, log 121); its data: WDS's call, raw IP on the bulk endpoints, through
       passt (the modem's addresses passt's, by DHCP), IPv4 (an IPv6 call refused), its
       rates and counters; a call dropped when the modem goes off line (2026-11-27,
@@ -352,9 +353,9 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       (log 141); SMS in NAS, LTE's and 5G's: a silent one, commands for the SIM card
       (log 142); a location server's LPP requests, the modem's answers (log 143), its
       SUPL INIT by SMS (log 144); NR's serving cell measured (log 145); releases' own
-      priorities, to 2G and from 5G (log 146), a reject's (log 147). Not yet: QMI's
-      indications and AT's answers as the cell moves (and on NR), the SMS reaching
-      ModemManager
+      priorities, to 2G and from 5G (log 146), a reject's (log 147); QMI's indications
+      and AT's answers as the cell moves, on 5G standalone too (log 148). Not yet: the
+      SMS reaching ModemManager
 - ◐ LoRa (`run --lora`): the module's RP2350 (a second one, its own cluster, flash and
       OTP) on the GPIO header's USB (`1-1.1`, `fo_usb_dev.c`), an SX1262 on its SPI1
       (`sx1262.c`: RadioLib's commands, BUSY, DIO1, time on air), its air a socket
