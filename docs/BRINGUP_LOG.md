@@ -4696,3 +4696,21 @@ register headers.
        the emulated Flipper One: High ("a location server (10.0.0.42) asked by SMS ...
        by A-GPS, its user's privacy overridden").
      - **Checked.** The 24 scenarios from before give the same bytes as before.
+
+145. **NR's serving cell measured.** `cell_air.py` logs NR ML1's measurement database
+     update (0xB97F, version 2.9, as SCAT's `parse_nr_ml1_meas_db_update` reads it) each
+     time the modem camps on an NR cell, as LTE's ML1 serving cell measurement (0xB17F,
+     log 140) on LTE's: one layer, its NR-ARFCN, its serving cell's PCI and RSRP (two
+     receive chains', in Q7), the cell in its list with its RSRP and RSRQ. SCAT's own
+     parser (its modules loaded alone, the packages they import but this parse doesn't
+     use stubbed) reads it back: NR-ARFCN 636666, PCI 501, RSRP -82.00/-84.00, RSRQ
+     -11.00. `modem_diag.py` names and describes it ("NR ML1 meas v2.9 NR-ARFCN 636666
+     PCI 501 RSRP -82.0 dBm") and turns it on with its other codes.
+     - The Rayhunter port reads it (versions 2.7 to 3.0) and gives its cell map 5G's
+       loudness: on the emulated Flipper One, with a fresh map of home, `nr-catcher`'s
+       gNB is "23 dB louder than any cell ever measured around" (Medium), beside its
+       other warnings. Testing it showed a fault of the map's, fixed there: a catcher's
+       measurement had raised the place's loudest to its own -52 dBm, and its TAC become
+       the place's; a cell now sets a place's norms once heard there on three days.
+     - **Checked.** The LTE scenarios give the same bytes as before; the NR ones a log
+       more each. `linux_check --uboot` (its capture plays `nr-catcher`): PASS (347 s).

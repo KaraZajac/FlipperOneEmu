@@ -16,7 +16,8 @@ from here, through the device's cell-air.sock (the launcher makes it with
   went ciphered; and, once security is on, as sent (0xB0EA/0xB0EB,
   0xB0E0/0xB0E1);
 - its measurement of the cell it is on (LTE ML1's serving cell measurement,
-  0xB17F, version 5: RSRP, RSRQ, RSSI);
+  0xB17F, version 5: RSRP, RSRQ, RSSI; NR ML1's measurement database update,
+  0xB97F, version 2.9: RSRP, RSRQ);
 - the cell it is on, which the model's QMI and AT answers give from then on;
 - and on 5G standalone, NR's RRC messages (0xB821, log version 0x1a: UPER,
   as TS 38.331 has them) and its 5GS NAS messages (TS 24.501): 5GMM's
@@ -610,6 +611,7 @@ NR_FAKE = {"mcc": 1, "mnc": 1, "tac": 4243, "nci": 0x000000a01,
            "name": "FlipperOneEmu"}
 
 LOG_NR_RRC = 0xB821
+LOG_NR_ML1_MEAS = 0xB97F
 MM5G_IN, MM5G_OUT = 0xB80A, 0xB80B
 
 # 0xB821's version 0x1a: its PDU numbers (channels), as SCAT has them
@@ -620,6 +622,23 @@ NR_CHANNEL = {NR_BCCH_BCH: "BCCH-BCH", NR_BCCH_DL_SCH: "BCCH-DL-SCH",
               NR_DL_CCCH: "DL-CCCH", NR_DL_DCCH: "DL-DCCH",
               NR_PCCH: "PCCH", NR_UL_CCCH: "UL-CCCH",
               NR_UL_DCCH: "UL-DCCH"}
+
+
+def nr_ml1_meas(c):
+    """NR ML1's measurement database update (0xB97F, version 2.9, as SCAT's
+    parse_nr_ml1_meas_db_update reads it): one layer, its NR-ARFCN, its
+    serving cell's PCI and RSRP (two receive chains', the second 2 dB down),
+    the cell in its list with its RSRP and RSRQ; each in Q7: -(256 -
+    integer) + fraction / 128"""
+    def q7(dbm):
+        return round((dbm + 256) * 128) & 0x7fff
+    rsrp, rsrq = c["rsrp"], c.get("rsrq", -11)
+    return struct.pack("<HH", 9, 2) + \
+        struct.pack("<IBBHII", 0, 1, 2, 0, 0, 0) + \
+        struct.pack("<IBBHB3sIIHHH2sHH", c["nr_arfcn"], 1, 0, c["pci"], 0,
+                    bytes(3), q7(rsrp), q7(rsrp - 2), 0xffff, 0xffff, 0,
+                    bytes(2), 0, 0) + \
+        struct.pack("<HHB3sII", c["pci"], 0, 0, bytes(3), q7(rsrp), q7(rsrq))
 
 
 def nr_mib(sfn):
@@ -1530,7 +1549,8 @@ class Play:
 
     # the modem on an NR cell: its MIB, SIB1 and SI messages heard as it
     # camps (the model's QMI and AT answers stay LTE's); a real gNB's: SIB2
-    # (NR's priority 7) and SIB5 (E-UTRA's home carrier, priority 5)
+    # (NR's priority 7) and SIB5 (E-UTRA's home carrier, priority 5); its
+    # measurement of the cell
     def nr_camp(self, c, scheduled=True, sibs=None, note=""):
         self.nc = dict(c)
         self.say(f"NR cell  PLMN {c['mcc']:03d}-{c['mnc']:02d} TAC "
@@ -1545,6 +1565,8 @@ class Play:
                 if scheduled else []
         for s in sibs:
             self.nr_rrc(NR_BCCH_DL_SCH, s, "SystemInformation")
+        self.air.log(LOG_NR_ML1_MEAS, nr_ml1_meas(self.nc))
+        self.say(f"NR ML1 serving cell: RSRP {self.nc['rsrp']} dBm")
         self.wait(0.5)
 
     def nr_connect(self, cause=3):

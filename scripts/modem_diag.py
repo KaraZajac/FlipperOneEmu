@@ -39,14 +39,14 @@ RAYHUNTER = (0x5226, 0x512f, 0x412f, 0xb0c0, 0xb821, 0x713a, 0xb0e2, 0xb0e3,
              0xb114)
 # ... and, for all: NAS as sent (EMM, ESM), 5GS NAS, NR's and LTE's cells
 MORE = (0xb0ea, 0xb0eb, 0xb0e0, 0xb0e1, 0xb800, 0xb801, 0xb80a, 0xb80b,
-        0xb814, 0xb0c1, 0xb0c2, 0xb822, 0xb823)
+        0xb814, 0xb0c1, 0xb0c2, 0xb822, 0xb823, 0xb97f)
 
 NAMES = {0xb0c0: "LTE RRC", 0xb821: "NR RRC", 0xb0ec: "EMM in",
          0xb0ed: "EMM out", 0xb0ea: "EMM in (as sent)",
          0xb0eb: "EMM out (as sent)", 0xb0e2: "ESM in", 0xb0e3: "ESM out",
          0xb0e0: "ESM in (as sent)", 0xb0e1: "ESM out (as sent)",
          0xb80a: "5GMM in", 0xb80b: "5GMM out", 0xb800: "5GSM in",
-         0xb801: "5GSM out"}
+         0xb801: "5GSM out", 0xb97f: "NR ML1 meas"}
 # LTE RRC OTA's PDU numbers, by its log's version
 RRC_26 = {1: "BCCH-BCH", 3: "BCCH-DL-SCH", 6: "MCCH", 7: "PCCH",
           8: "DL-CCCH", 9: "DL-DCCH", 10: "UL-CCCH", 11: "UL-DCCH"}
@@ -220,6 +220,11 @@ def describe(code, body):
         pdu, n = body[24], struct.unpack_from("<H", body, 29)[0]
         return f"{name} v{body[0]:#x} {NR_RRC.get(pdu, pdu)} PCI {pci} " \
             f"NR-ARFCN {arfcn} len {n}"
+    if code == 0xb97f and len(body) >= 40 and \
+            struct.unpack_from("<HH", body) == (9, 2):
+        arfcn, pci, rsrp = struct.unpack_from("<I2xH4xI", body, 20)
+        return f"{name} v2.9 NR-ARFCN {arfcn} PCI {pci} RSRP " \
+            f"{(rsrp >> 7 & 0xff) - 256 + (rsrp & 0x7f) / 128:.1f} dBm"
     if code in (0xb80a, 0xb80b) and len(body) >= 10:
         nas = body[7:]
         what = MM5G.get(nas[2], f"type {nas[2]:#x}")
