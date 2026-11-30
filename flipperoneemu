@@ -136,7 +136,7 @@ def cmd_run(args):
         make_lora_flash(d, lora)
     for sock in ("panel.sock", "monitor.sock", "cli.sock", "host.sock",
                  "usb.sock", "linux.sock", "linux4.sock", "lan.sock",
-                 "lora-air.sock"):
+                 "lora-air.sock", "cell-air.sock"):
         (d / sock).unlink(missing_ok=True)
     # the MCU's OTP: blank the first time, which the machine makes as the
     # chip leaves the factory (its IDs), the device's own from then on
@@ -240,8 +240,11 @@ def cmd_run(args):
     if getattr(args, "modem", False):
         # a 5G modem in the M.2 slot (a Quectel RM520N-GL, on the board's
         # hub): ModemManager's; its data through passt, if there; its GNSS
-        # receiver's fix where told
-        cmd += ["-machine", "modem=on"]
+        # receiver's fix where told; its cell's air a socket (scripts/
+        # cell_air.py connects there: the network, and what DIAG logs of it)
+        cmd += ["-machine", "modem=on",
+                "-chardev", f"socket,id=cell-air,path={d / 'cell-air.sock'},"
+                "server=on,wait=off", "-global", "rm520n.air=cell-air"]
         if shutil.which("passt"):
             cmd += ["-nic", "passt,model=rm520n"]
         if args.gnss:

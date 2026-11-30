@@ -36,10 +36,16 @@
 #include <math.h>
 #include "qemu/bswap.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
+#include "qobject/qdict.h"
+#include "qobject/qjson.h"
+#include "qobject/qobject.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/usb/usb.h"
 #include "hw/usb/desc.h"
+#include "chardev/char-fe.h"
 #include "net/net.h"
 #include "net/eth.h"
 #include "flipper_one.h"
@@ -95,7 +101,8 @@ enum {
 #define SIM_IMSI        "001010123456789"
 #define SIM_SPN         "FlipperOneEmu"
 
-/* its network: LTE on band 3 with an NR cell beside it (EN-DC: 5G NSA) */
+/* its network, as it starts: LTE on band 3 with an NR cell beside it
+ * (EN-DC: 5G NSA); the cell's air may move it (s->cell) */
 #define NET_MCC         1
 #define NET_MNC         1
 #define NET_NAME        "FlipperOneEmu"
@@ -111,6 +118,28 @@ enum {
 #define SIG_NR_RSRP     (-82)
 #define SIG_NR_SNR      15
 #define SIG_NR_RSRQ     (-10)
+
+/* DIAG's: a frame's most (as the host sends it), its log masks' items (each
+ * equipment ID's), frames waiting for the host, at most; the air's line */
+#define DIAG_FRAME_MAX  8192
+#define LOG_EQUIP       16
+#define LOG_ITEMS_MAX   4096
+#define DIAG_QUEUE_MAX  1024
+#define AIR_LINE_MAX    16384
+
+/* the cell it is on */
+typedef struct {
+    uint16_t mcc, mnc;
+    uint8_t mnc_digits;                 /* (2 or 3) */
+    uint16_t tac;
+    uint32_t eci;                       /* (28 bits: the eNB's, its cell's) */
+    uint32_t earfcn;
+    uint16_t pci;
+    uint32_t nr_arfcn;                  /* the NR cell beside it (0: none) */
+    int rssi, rsrq, rsrp, snr;          /* dBm, dB */
+    int nr_rsrp, nr_rsrq, nr_snr;
+    char name[32];                      /* its network's */
+} RM520NCell;
 
 struct RM520NState {
     USBDevice parent_obj;
@@ -150,6 +179,25 @@ struct RM520NState {
     bool gnss_blocked;                  /* W_DISABLE2# low */
     int64_t gnss_since;                 /* (its start, ns) */
     QEMUTimer *nmea;
+
+    /* its network's cell */
+    RM520NCell cell;
+
+    /* DIAG: the host's frame being read, the frames for it (the first
+     * partly sent), each equipment ID's log mask; events, F3 messages */
+    uint8_t diag_in[DIAG_FRAME_MAX];
+    int diag_in_len;
+    bool diag_esc, diag_long;
+    GQueue diag_q;
+    int diag_off;
+    uint8_t log_mask[LOG_EQUIP][LOG_ITEMS_MAX / 8];
+    bool events;
+    uint32_t diag_requests, diag_logs;  /* (counts, for its log) */
+
+    /* the cell's air (a chardev: scripts/cell_air.py), its line read */
+    CharFrontend air;
+    char air_line[AIR_LINE_MAX];
+    int air_len;
 };
 
 /* ------------------------------------------------------------ USB side */
@@ -646,10 +694,46 @@ static void qmi_uim(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
 }
 
 /* NAS: registered (while online) on its network, LTE with an NR cell */
+/* a PLMN as 3GPP's BCD (TS 24.008, 10.5.1.3: MCC 2 | MCC 1, MNC 3 | MCC 3,
+ * MNC 2 | MNC 1; a two-digit MNC's third F) */
+static void plmn_bcd(const RM520NCell *c, uint8_t *b)
+{
+    bool three = c->mnc_digits == 3;
+    int n1 = three ? c->mnc / 100 : c->mnc / 10;
+    int n2 = three ? c->mnc / 10 % 10 : c->mnc % 10;
+    int n3 = three ? c->mnc % 10 : 0xf;
+
+    b[0] = (c->mcc / 10 % 10) << 4 | c->mcc / 100;
+    b[1] = n3 << 4 | c->mcc % 10;
+    b[2] = n2 << 4 | n1;
+}
+
+/* an LTE channel's band (TS 36.101's downlink EARFCNs; the common ones) */
+static int lte_band(uint32_t earfcn)
+{
+    static const struct { uint32_t lo, hi; int band; } t[] = {
+        { 0, 599, 1 }, { 600, 1199, 2 }, { 1200, 1949, 3 },
+        { 1950, 2399, 4 }, { 2400, 2649, 5 }, { 2750, 3449, 7 },
+        { 3450, 3799, 8 }, { 5010, 5179, 12 }, { 5180, 5279, 13 },
+        { 5280, 5379, 14 }, { 5730, 5849, 17 }, { 6150, 6449, 20 },
+        { 8040, 8689, 25 }, { 8690, 9039, 26 }, { 9210, 9659, 28 },
+        { 37750, 38249, 38 }, { 38650, 39649, 40 }, { 39650, 41589, 41 },
+        { 66436, 67335, 66 }, { 68586, 68935, 71 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(t); i++) {
+        if (earfcn >= t[i].lo && earfcn <= t[i].hi) {
+            return t[i].band;
+        }
+    }
+    return 0;
+}
+
 static void qmi_nas(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
                     const uint8_t *t, int n)
 {
     bool online = s->opmode == 0;
+    const RM520NCell *c = &s->cell;
     QBuf q = { .n = 0 };
     uint8_t b[64];
     int k;
@@ -677,13 +761,13 @@ static void qmi_nas(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
         b[0] = 1;
         b[1] = 0x0b;                            /* (data: LTE) */
         tlv(&q, 0x11, b, 2);
-        stw_le_p(b, NET_MCC);
-        stw_le_p(b + 2, NET_MNC);
-        b[4] = strlen(NET_NAME);
-        memcpy(b + 5, NET_NAME, b[4]);
+        stw_le_p(b, c->mcc);
+        stw_le_p(b + 2, c->mnc);
+        b[4] = strlen(c->name);
+        memcpy(b + 5, c->name, b[4]);
         tlv(&q, 0x12, b, 5 + b[4]);
-        tlv_u32(&q, 0x1d, NET_ECI);
-        tlv_u16(&q, 0x24, NET_TAC);
+        tlv_u32(&q, 0x1d, c->eci);
+        tlv_u16(&q, 0x24, c->tac);
         break;
     case 0x004d:                                /* Get System Info */
         b[0] = online ? 2 : 0;                  /* LTE: available */
@@ -704,29 +788,36 @@ static void qmi_nas(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
         b[7] = 0;
         b[8] = 0;                               /* (no LAC) */
         b[11] = 1;                              /* its cell */
-        stl_le_p(b + 12, NET_ECI);
+        stl_le_p(b + 12, c->eci);
         b[16] = 0;                              /* (no reject) */
-        b[19] = 1;                              /* its network: 001, 01 */
-        memcpy(b + 20, "001", 3);
-        memcpy(b + 23, "01\xff", 3);
+        b[19] = 1;                              /* its network: MCC, MNC */
+        {
+            char plmn[8];
+
+            snprintf(plmn, sizeof(plmn), c->mnc_digits == 3 ? "%03u%03u" :
+                     "%03u%02u\xff", c->mcc % 1000, c->mnc % 1000);
+            memcpy(b + 20, plmn, 6);
+        }
         b[26] = 1;                              /* its TAC */
-        stw_le_p(b + 27, NET_TAC);
+        stw_le_p(b + 27, c->tac);
         tlv(&q, 0x19, b, 29);
-        tlv_u8(&q, 0x4e, 1);                    /* EN-DC: an NR cell */
+        tlv_u8(&q, 0x4e, c->nr_arfcn != 0);     /* EN-DC: an NR cell */
         break;
     case 0x004f:                                /* Get Signal Info */
         if (!online) {
             break;
         }
-        b[0] = (uint8_t)SIG_RSSI;               /* LTE */
-        b[1] = (uint8_t)SIG_RSRQ;
-        stw_le_p(b + 2, SIG_RSRP);
-        stw_le_p(b + 4, SIG_SNR * 10);
+        b[0] = (uint8_t)c->rssi;                /* LTE */
+        b[1] = (uint8_t)c->rsrq;
+        stw_le_p(b + 2, c->rsrp);
+        stw_le_p(b + 4, c->snr * 10);
         tlv(&q, 0x14, b, 6);
-        stw_le_p(b, SIG_NR_RSRP);               /* NR */
-        stw_le_p(b + 2, SIG_NR_SNR * 10);
-        tlv(&q, 0x17, b, 4);
-        tlv_u16(&q, 0x18, SIG_NR_RSRQ);
+        if (c->nr_arfcn) {
+            stw_le_p(b, c->nr_rsrp);            /* NR */
+            stw_le_p(b + 2, c->nr_snr * 10);
+            tlv(&q, 0x17, b, 4);
+            tlv_u16(&q, 0x18, c->nr_rsrq);
+        }
         break;
     case 0x0020:                                /* Get Signal Strength */
         if (!online) {
@@ -734,41 +825,42 @@ static void qmi_nas(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
                                                    service) */
             return;
         }
-        b[0] = (uint8_t)SIG_RSSI;
+        b[0] = (uint8_t)c->rssi;
         b[1] = 8;
         tlv(&q, 0x01, b, 2);
-        b[0] = (uint8_t)SIG_RSRQ;
+        b[0] = (uint8_t)c->rsrq;
         tlv(&q, 0x16, b, 2);
-        tlv_u16(&q, 0x17, SIG_SNR * 10);
-        tlv_u16(&q, 0x18, SIG_RSRP);
+        tlv_u16(&q, 0x17, c->snr * 10);
+        tlv_u16(&q, 0x18, c->rsrp);
         break;
     case 0x0043:                                /* Get Cell Location Info */
         if (!online) {
             break;
         }
         b[0] = 0;                               /* (connected) */
-        b[1] = 0x00;                            /* PLMN 001 01, as BCD */
-        b[2] = 0xf1;
-        b[3] = 0x10;
-        stw_le_p(b + 4, NET_TAC);
-        stl_le_p(b + 6, NET_ECI);
-        stw_le_p(b + 10, NET_EARFCN);
-        stw_le_p(b + 12, NET_PCI);
+        plmn_bcd(c, b + 1);                     /* its PLMN, as BCD */
+        stw_le_p(b + 4, c->tac);
+        stl_le_p(b + 6, c->eci);
+        stw_le_p(b + 10, c->earfcn);            /* (16 bits, as QMI has it) */
+        stw_le_p(b + 12, c->pci);
         b[14] = 5;                              /* (reselection: priority, */
         b[15] = 10;                             /* thresholds) */
         b[16] = 4;
         b[17] = 30;
         b[18] = 1;                              /* the cell, measured */
         k = 19;
-        stw_le_p(b + k, NET_PCI);
-        stw_le_p(b + k + 2, SIG_RSRQ * 10);
-        stw_le_p(b + k + 4, SIG_RSRP * 10);
-        stw_le_p(b + k + 6, SIG_RSSI * 10);
+        stw_le_p(b + k, c->pci);
+        stw_le_p(b + k + 2, c->rsrq * 10);
+        stw_le_p(b + k + 4, c->rsrp * 10);
+        stw_le_p(b + k + 6, c->rssi * 10);
         stw_le_p(b + k + 8, 40);
         tlv(&q, 0x13, b, k + 10);
-        tlv_u32(&q, 0x2e, NET_NR_ARFCN);
+        if (c->nr_arfcn) {
+            tlv_u32(&q, 0x2e, c->nr_arfcn);
+        }
         break;
-    case 0x0025:                                /* Get Home Network */
+    case 0x0025:                                /* Get Home Network: the
+                                                   SIM's */
         stw_le_p(b, NET_MCC);
         stw_le_p(b + 2, NET_MNC);
         b[4] = strlen(NET_NAME);
@@ -1201,9 +1293,9 @@ static void qmi_rx(RM520NState *s, const uint8_t *b, int n)
 /* --------------------------------------------------- its serial ports */
 
 /*
- * Its serial ports, as Linux's option driver has them: ttyUSB0, DIAG (what
- * comes there is dropped: nothing answers QCDM); ttyUSB1, the GNSS
- * receiver's NMEA; ttyUSB2 and 3, AT commands. Bytes for the host wait on
+ * Its serial ports, as Linux's option driver has them: ttyUSB0, DIAG (its
+ * own section, below); ttyUSB1, the GNSS receiver's NMEA; ttyUSB2 and 3,
+ * AT commands. Bytes for the host wait on
  * each port's bulk IN endpoint (16 KiB at most: a port nobody reads loses
  * the oldest).
  *
@@ -1359,11 +1451,14 @@ void rm520n_gnss_line(USBDevice *dev, bool high)
 static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
 {
     bool online = s->opmode == 0;
+    const RM520NCell *c = &s->cell;
     int k = port - TTY_AT1;
-    char hms[16], dmy[16];
+    char hms[16], dmy[16], plmn[16];
     const char *arg;
 
     *cme = -1;
+    snprintf(plmn, sizeof(plmn), c->mnc_digits == 3 ? "%03u%03u" : "%03u%02u",
+             c->mcc % 1000, c->mnc % 1000);
 #define IS(name)    (!g_ascii_strcasecmp(cmd, name))
 #define PREFIX(name) (!g_ascii_strncasecmp(cmd, name, strlen(name)))
     if (!*cmd || IS("Q0") || IS("V1") || IS("&C1") || IS("&D2") ||
@@ -1427,7 +1522,8 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
             wds_drop(s, 3);
         }
     } else if (IS("+CSQ")) {
-        at_info(s, port, "+CSQ: %d,99", online ? (SIG_RSSI + 113) / 2 : 99);
+        at_info(s, port, "+CSQ: %d,99", online ?
+                MAX(MIN((c->rssi + 113) / 2, 31), 0) : 99);
     } else if (IS("+CREG?") || IS("+CGREG?") || IS("+CEREG?") ||
                IS("+C5GREG?")) {
         g_autofree char *name = g_strndup(cmd, strlen(cmd) - 1);
@@ -1435,46 +1531,53 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
         at_info(s, port, "%s: 0,%d", name, online ? 1 : 0);
     } else if (IS("+COPS?")) {
         if (online) {
-            at_info(s, port, "+COPS: 0,0,\"%s\",13", NET_NAME);
+            at_info(s, port, "+COPS: 0,0,\"%s\",13", c->name);
         } else {
             at_info(s, port, "+COPS: 0");
         }
     } else if (IS("+COPS=?")) {
-        at_info(s, port, "+COPS: (2,\"%s\",\"%s\",\"%03d%02d\",13),,"
-                "(0,1,2,3,4),(0,1,2)", NET_NAME, NET_NAME, NET_MCC, NET_MNC);
+        at_info(s, port, "+COPS: (2,\"%s\",\"%s\",\"%s\",13),,"
+                "(0,1,2,3,4),(0,1,2)", c->name, c->name, plmn);
     } else if (PREFIX("+COPS=")) {
         return true;
     } else if (IS("+QNWINFO")) {
         if (online) {
-            at_info(s, port, "+QNWINFO: \"FDD LTE\",\"%03d%02d\",\"LTE BAND "
-                    "3\",%d", NET_MCC, NET_MNC, NET_EARFCN);
+            at_info(s, port, "+QNWINFO: \"FDD LTE\",\"%s\",\"LTE BAND %d\",%u",
+                    plmn, lte_band(c->earfcn), c->earfcn);
         } else {
             at_info(s, port, "+QNWINFO: No Service");
         }
     } else if (IS("+QSPN")) {
-        at_info(s, port, "+QSPN: \"%s\",\"%s\",\"\",0,\"%03d%02d\"", NET_NAME,
-                NET_NAME, NET_MCC, NET_MNC);
+        at_info(s, port, "+QSPN: \"%s\",\"%s\",\"\",0,\"%s\"", c->name,
+                c->name, plmn);
     } else if (IS("+QENG=\"SERVINGCELL\"")) {
+        g_autofree char *nr = NULL;
+
         if (!online) {
             at_info(s, port, "+QENG: \"servingcell\",\"SEARCH\"");
             return true;
         }
+        if (c->nr_arfcn) {
+            nr = g_strdup_printf("\r\n+QENG: \"NR5G-NSA\",%03u,%0*u,501,%d,%d,"
+                                 "%d,%u,78,12,1", c->mcc, c->mnc_digits,
+                                 c->mnc, c->nr_rsrp, c->nr_snr, c->nr_rsrq,
+                                 c->nr_arfcn);
+        }
         at_info(s, port, "+QENG: \"servingcell\",\"%s\"\r\n"
-                "+QENG: \"LTE\",\"FDD\",%03d,%02d,%X,%d,%d,3,5,5,%X,%d,%d,%d,"
-                "%d,12,-,40\r\n+QENG: \"NR5G-NSA\",%03d,%02d,501,%d,%d,%d,%d,"
-                "78,12,1", s->connected ? "CONNECT" : "NOCONN", NET_MCC,
-                NET_MNC, NET_ECI, NET_PCI, NET_EARFCN, NET_TAC, SIG_RSRP,
-                SIG_RSRQ, SIG_RSSI, SIG_SNR, NET_MCC, NET_MNC, SIG_NR_RSRP,
-                SIG_NR_SNR, SIG_NR_RSRQ, NET_NR_ARFCN);
+                "+QENG: \"LTE\",\"FDD\",%03u,%0*u,%X,%u,%u,%d,5,5,%X,%d,%d,%d,"
+                "%d,12,-,40%s", s->connected ? "CONNECT" : "NOCONN", c->mcc,
+                c->mnc_digits, c->mnc, c->eci, c->pci, c->earfcn,
+                lte_band(c->earfcn), c->tac, c->rsrp, c->rsrq, c->rssi,
+                c->snr, nr ?: "");
     } else if (IS("+QRSRP")) {
-        at_info(s, port, "+QRSRP: %d,%d,%d,%d,LTE", SIG_RSRP, SIG_RSRP - 1,
-                SIG_RSRP - 3, SIG_RSRP - 2);
+        at_info(s, port, "+QRSRP: %d,%d,%d,%d,LTE", c->rsrp, c->rsrp - 1,
+                c->rsrp - 3, c->rsrp - 2);
     } else if (IS("+QRSRQ")) {
-        at_info(s, port, "+QRSRQ: %d,%d,%d,%d,LTE", SIG_RSRQ, SIG_RSRQ,
-                SIG_RSRQ - 1, SIG_RSRQ - 1);
+        at_info(s, port, "+QRSRQ: %d,%d,%d,%d,LTE", c->rsrq, c->rsrq,
+                c->rsrq - 1, c->rsrq - 1);
     } else if (IS("+QSINR")) {
-        at_info(s, port, "+QSINR: %d,%d,%d,%d,LTE", SIG_SNR, SIG_SNR - 1,
-                SIG_SNR - 2, SIG_SNR - 1);
+        at_info(s, port, "+QSINR: %d,%d,%d,%d,LTE", c->snr, c->snr - 1,
+                c->snr - 2, c->snr - 1);
     } else if (IS("+QTEMP")) {
         at_info(s, port, "+QTEMP:\"modem-lte-sub6-pa1\",\"38\"\r\n"
                 "+QTEMP:\"modem-sdr0-pa0\",\"0\"\r\n"
@@ -1644,6 +1747,469 @@ static void at_rx(RM520NState *s, int port, const uint8_t *b, int n)
     }
 }
 
+/* --------------------------------------------------------------- DIAG */
+
+/*
+ * DIAG (ttyUSB0): Qualcomm's diagnostic protocol as the RM520N's firmware
+ * speaks it on its interface 0 (what QXDM, Quectel's QLog, SCAT and QCSuper
+ * read there): frames of a command code and its payload, their CRC-16/X-25
+ * after them (little-endian), 0x7E and 0x7D escaped (0x7D, then the byte
+ * XOR 0x20), a 0x7E after each. A request is answered with its own command
+ * code, or with 0x13 (DIAG_BAD_CMD_F) and the request, as a command the
+ * firmware does not take:
+ *  - 0x00, its version (as ModemManager's libqcdm and SCAT read it); 0x7C,
+ *    its build's ID (AT+CGMR's revision); 0x1D, its time;
+ *  - 0x73, the log masks: each equipment ID's items (LTE's, 0xB, holds NR's
+ *    too: 0xB800-0xB9FF), a mask set, got, all cleared;
+ *  - 0x60, 0x81, 0x82, events and their mask, and 0x7D, F3 messages' masks
+ *    (neither is ever sent);
+ * and its log packets (0x10) go to the host for the codes whose bit is set:
+ * what the cell's air brings (below), stamped with the modem's time (GPS
+ * time in 1.25 ms ticks since 1980-01-06). A frame waits whole for the host
+ * (DIAG_QUEUE_MAX of them: then the oldest is dropped).
+ *
+ * ModemManager does not open the port: its Quectel plugin has it as QCDM
+ * (its udev rules' hint) but needs no QCDM, so lists it as ignored without
+ * a byte sent (mm-port-probe.c's probe_qcdm). An app reads it as the
+ * device's root, or its dialout group, as ttyUSB0's.
+ */
+
+#define DIAG_BAD_CMD    0x13
+
+/* each equipment ID's log items, as its GET_LOG_RANGE gives them */
+static const uint16_t log_items[LOG_EQUIP] = {
+    [0x1] = 0x0847, [0x4] = 0x0ff7, [0x5] = 0x0ff7, [0x7] = 0x0b5e,
+    [0xa] = 0x0392, [0xb] = 0x09ff, [0xd] = 0x0207,
+};
+
+static uint16_t crc_x25(const uint8_t *b, int n)
+{
+    uint16_t c = 0xffff;
+
+    while (n--) {
+        c ^= *b++;
+        for (int i = 0; i < 8; i++) {
+            c = c & 1 ? (c >> 1) ^ 0x8408 : c >> 1;
+        }
+    }
+    return ~c;
+}
+
+/* a frame for the host: @p's @n bytes, their CRC, escaped, then 0x7E */
+static void diag_send(RM520NState *s, const uint8_t *p, int n)
+{
+    GByteArray *f = g_byte_array_sized_new(n + n / 8 + 8);
+    uint8_t crc[2], esc[2] = { 0x7d, 0 }, end = 0x7e;
+
+    stw_le_p(crc, crc_x25(p, n));
+    for (int i = 0; i < n + 2; i++) {
+        uint8_t ch = i < n ? p[i] : crc[i - n];
+
+        if (ch == 0x7e || ch == 0x7d) {
+            esc[1] = ch ^ 0x20;
+            g_byte_array_append(f, esc, 2);
+        } else {
+            g_byte_array_append(f, &ch, 1);
+        }
+    }
+    g_byte_array_append(f, &end, 1);
+    if (g_queue_get_length(&s->diag_q) >= DIAG_QUEUE_MAX) {
+        /* (the oldest, unless the host has had some of it) */
+        g_byte_array_unref(g_queue_pop_nth(&s->diag_q, s->diag_off ? 1 : 0));
+    }
+    g_queue_push_tail(&s->diag_q, f);
+    usb_wakeup(usb_ep_get(USB_DEVICE(s), USB_TOKEN_IN, EP_DIAG), 0);
+}
+
+/* the modem's time, as DIAG gives it: GPS time (UTC and its 18 leap
+ * seconds) in 1.25 ms ticks since 1980-01-06, then 1/32 chips of the tick
+ * (40960 to the millisecond) */
+static uint64_t diag_time(void)
+{
+    int64_t us = g_get_real_time() - (315964800LL - 18) * G_USEC_PER_SEC;
+
+    return (uint64_t)(us / 1250) << 16 | ((us % 1250) * 40960 / 1000);
+}
+
+static bool diag_logging(RM520NState *s, uint16_t code)
+{
+    int e = code >> 12, i = code & 0xfff;
+
+    return s->log_mask[e][i / 8] & 1 << (i % 8);
+}
+
+static bool diag_any_log(RM520NState *s)
+{
+    const uint8_t *m = &s->log_mask[0][0];
+
+    for (int i = 0; i < sizeof(s->log_mask); i++) {
+        if (m[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* a log packet for the host, if its code's bit is set: DIAG_LOG_F, the
+ * log's lengths (its 12-byte header and @body), its code, the time */
+static void diag_log(RM520NState *s, uint16_t code, const uint8_t *body,
+                     int n)
+{
+    g_autofree uint8_t *p = NULL;
+
+    if (!diag_logging(s, code) || n > DIAG_FRAME_MAX - 16) {
+        return;
+    }
+    p = g_malloc(16 + n);
+    p[0] = 0x10;
+    p[1] = 0;
+    stw_le_p(p + 2, 12 + n);
+    stw_le_p(p + 4, 12 + n);
+    stw_le_p(p + 6, code);
+    stq_le_p(p + 8, diag_time());
+    memcpy(p + 16, body, n);
+    diag_send(s, p, 16 + n);
+    s->diag_logs++;
+}
+
+static void air_logging(RM520NState *s);
+
+/* DIAG_LOG_CONFIG_F: its operation (0 all off, 1 each equipment ID's
+ * items, 3 a mask set, 4 got), its status (0: done; 1: invalid) */
+static void diag_log_config(RM520NState *s, const uint8_t *r, int n)
+{
+    uint8_t a[20 + LOG_ITEMS_MAX / 8] = { 0x73 };
+    uint32_t op = n >= 8 ? ldl_le_p(r + 4) : ~0u;
+    uint32_t e = n >= 12 ? ldl_le_p(r + 8) : LOG_EQUIP;
+    uint32_t items;
+    int k = 12;
+
+    stl_le_p(a + 4, op);
+    switch (op) {
+    case 0:
+        memset(s->log_mask, 0, sizeof(s->log_mask));
+        air_logging(s);
+        break;
+    case 1:
+        for (int i = 0; i < LOG_EQUIP; i++) {
+            stl_le_p(a + 12 + 4 * i, log_items[i]);
+        }
+        k = 12 + 4 * LOG_EQUIP;
+        break;
+    case 3:
+    case 4:
+        if (e >= LOG_EQUIP || (op == 3 && n < 16)) {
+            stl_le_p(a + 8, 1);
+            break;
+        }
+        items = op == 3 ? MIN(ldl_le_p(r + 12), LOG_ITEMS_MAX) : log_items[e];
+        if (op == 3) {
+            memset(s->log_mask[e], 0, sizeof(s->log_mask[e]));
+            memcpy(s->log_mask[e], r + 16, MIN((items + 7) / 8, n - 16));
+            if (items % 8) {                    /* (no bits past its items) */
+                s->log_mask[e][items / 8] &= (1 << (items % 8)) - 1;
+            }
+            air_logging(s);
+        }
+        stl_le_p(a + 12, e);
+        stl_le_p(a + 16, items);
+        memcpy(a + 20, s->log_mask[e], (items + 7) / 8);
+        k = 20 + (items + 7) / 8;
+        break;
+    default:
+        stl_le_p(a + 8, 1);
+        break;
+    }
+    diag_send(s, a, k);
+}
+
+/* DIAG_EXT_MSG_CONFIG_F: F3 messages' masks (its status the other way:
+ * 1, done). Its SSIDs' ranges, their build masks (all levels), their
+ * masks (as set: none is ever sent) */
+static void diag_msg_config(RM520NState *s, const uint8_t *r, int n)
+{
+    static const uint16_t ssid[][2] = {
+        { 0, 130 }, { 500, 527 }, { 1000, 1012 }, { 2000, 2023 },
+        { 3000, 3014 }, { 4000, 4016 }, { 4500, 4583 }, { 5000, 5045 },
+        { 5500, 5531 }, { 6000, 6081 }, { 6500, 6521 }, { 7000, 7003 },
+        { 7100, 7109 }, { 8000, 8013 }, { 9000, 9008 }, { 9500, 9509 },
+    };
+    uint8_t a[8 + 4 * 256] = { 0x7d, n >= 2 ? r[1] : 0 };
+    uint16_t first = n >= 4 ? lduw_le_p(r + 2) : 0;
+    uint16_t last = n >= 6 ? lduw_le_p(r + 4) : 0;
+    int k = 8, cnt = last >= first ? MIN(last - first + 1, 256) : 0;
+
+    switch (a[1]) {
+    case 1:                                     /* the SSIDs' ranges */
+        a[2] = 1;
+        stl_le_p(a + 4, ARRAY_SIZE(ssid));
+        for (int i = 0; i < ARRAY_SIZE(ssid); i++, k += 4) {
+            stw_le_p(a + k, ssid[i][0]);
+            stw_le_p(a + k + 2, ssid[i][1]);
+        }
+        break;
+    case 2:                                     /* a range's build masks */
+    case 3:                                     /* ... its masks */
+        stw_le_p(a + 2, first);
+        stw_le_p(a + 4, last);
+        a[6] = 1;
+        for (int i = 0; i < cnt; i++, k += 4) {
+            stl_le_p(a + k, a[1] == 2 ? 0x1f : 0);
+        }
+        break;
+    case 4:                                     /* a range's masks set */
+        stw_le_p(a + 2, first);
+        stw_le_p(a + 4, last);
+        a[6] = 1;
+        k = 8 + MIN(MAX(n - 8, 0), 4 * cnt);
+        memcpy(a + 8, r + 8, k - 8);
+        break;
+    case 5:                                     /* all set */
+        a[2] = 1;
+        stl_le_p(a + 4, n >= 8 ? ldl_le_p(r + 4) : 0);
+        break;
+    default:
+        k = 0;
+        break;
+    }
+    if (!k) {
+        a[0] = DIAG_BAD_CMD;
+        memcpy(a + 1, r, MIN(n, 64));
+        k = 1 + MIN(n, 64);
+    }
+    diag_send(s, a, k);
+}
+
+/* a request, its CRC checked and taken off */
+static void diag_request(RM520NState *s, const uint8_t *r, int n)
+{
+    uint8_t a[300] = { r[0] };
+    int k = 1;
+
+    if (++s->diag_requests <= 32) {
+        qemu_log("rm520n: DIAG: command 0x%02x, %d bytes\n", r[0], n);
+    }
+    switch (r[0]) {
+    case 0x00:                                  /* DIAG_VERNO_F */
+        memcpy(a + 1, "Jan 14 2025", 11);       /* (compiled: date, time; */
+        memcpy(a + 12, "09:27:12", 8);
+        memcpy(a + 20, "Jan 14 2025", 11);      /* released) */
+        memcpy(a + 31, "09:27:12", 8);
+        memcpy(a + 39, "SDX62   ", 8);          /* (its chip) */
+        k = 55;                                 /* (scm, CAI, model, its
+                                                   firmware's, slot cycle,
+                                                   MSM: 0) */
+        break;
+    case 0x7c:                                  /* DIAG_EXT_BUILD_ID_F */
+        stl_le_p(a + 4, 0x001b60e1);            /* (its hardware's version) */
+        k = 12;
+        k += sprintf((char *)a + k, "RM520NGLAAR03A07M4G") + 1;
+        k += sprintf((char *)a + k, "RM520N-GL") + 1;
+        break;
+    case 0x1d:                                  /* DIAG_TS_F */
+        stq_le_p(a + 1, diag_time());
+        k = 9;
+        break;
+    case 0x60:                                  /* DIAG_EVENT_REPORT_F */
+        s->events = n >= 2 && r[1];
+        k = 3;
+        break;
+    case 0x73:
+        diag_log_config(s, r, n);
+        return;
+    case 0x7d:
+        diag_msg_config(s, r, n);
+        return;
+    case 0x81:                                  /* DIAG_EVENT_MASK_GET_F */
+    case 0x82:                                  /* ... SET_F: */
+        stw_le_p(a + 4, 2048);                  /* (2048 events, none sent) */
+        k = 6 + 256;
+        if (r[0] == 0x82 && n > 6) {
+            memcpy(a + 6, r + 6, MIN(n - 6, 256));
+        }
+        break;
+    default:
+        a[0] = DIAG_BAD_CMD;
+        memcpy(a + 1, r, MIN(n, (int)sizeof(a) - 1));
+        k = 1 + MIN(n, (int)sizeof(a) - 1);
+        break;
+    }
+    diag_send(s, a, k);
+}
+
+/* the host's bytes: frames, each to its 0x7E (a 0x7E alone: none) */
+static void diag_rx(RM520NState *s, const uint8_t *b, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint8_t ch = b[i];
+        int len = s->diag_in_len;
+
+        if (ch == 0x7e) {
+            if (len >= 3 && !s->diag_long &&
+                crc_x25(s->diag_in, len - 2) ==
+                lduw_le_p(s->diag_in + len - 2)) {
+                diag_request(s, s->diag_in, len - 2);
+            } else if (len) {
+                qemu_log_mask(LOG_GUEST_ERROR, "rm520n: DIAG: a frame of %d "
+                              "bytes dropped (its CRC, or too long)\n", len);
+            }
+            s->diag_in_len = 0;
+            s->diag_esc = s->diag_long = false;
+        } else if (ch == 0x7d) {
+            s->diag_esc = true;
+        } else if (len < DIAG_FRAME_MAX) {
+            s->diag_in[s->diag_in_len++] = s->diag_esc ? ch ^ 0x20 : ch;
+            s->diag_esc = false;
+        } else {
+            s->diag_long = true;
+        }
+    }
+}
+
+/* ------------------------------------------------------------ the air */
+
+/*
+ * The cell's air (its "air" chardev: scripts/cell_air.py at the other end):
+ * JSON lines. From the air:
+ *  - {"log": {"code": C, "body": HEX}}: a log packet of the modem's, sent
+ *    to DIAG's host if C's bit is set (the air plays the network, and the
+ *    modem's side of it: the RRC and NAS messages it hears and sends, its
+ *    measurements, as the firmware logs them);
+ *  - {"cell": {...}}: the cell it is on from now (mcc, mnc, mnc_digits,
+ *    tac, eci, pci, earfcn, nr_arfcn: 0 none, rssi, rsrq, rsrp, snr,
+ *    nr_rsrp, nr_rsrq, nr_snr, name; each optional), which QMI's and AT's
+ *    answers give.
+ * To the air: the modem's identities and whether DIAG's host logs anything,
+ * as it connects ({"modem": {"imsi", "imei", "logging"}}), and that again
+ * as the masks change ({"diag": {"logging"}}).
+ */
+
+static void air_write(RM520NState *s, const char *line)
+{
+    if (qemu_chr_fe_backend_connected(&s->air)) {
+        qemu_chr_fe_write_all(&s->air, (const uint8_t *)line, strlen(line));
+    }
+}
+
+static void air_logging(RM520NState *s)
+{
+    g_autofree char *line = g_strdup_printf("{\"diag\": {\"logging\": %s}}\n",
+                                            diag_any_log(s) ? "true" :
+                                            "false");
+
+    air_write(s, line);
+}
+
+static void air_cell(RM520NState *s, QDict *d)
+{
+    RM520NCell *c = &s->cell;
+    const char *name = qdict_get_try_str(d, "name");
+
+#define CELL_INT(f) (c->f = qdict_get_try_int(d, #f, c->f))
+    CELL_INT(mcc);
+    CELL_INT(mnc);
+    CELL_INT(mnc_digits);
+    CELL_INT(tac);
+    CELL_INT(eci);
+    CELL_INT(pci);
+    CELL_INT(earfcn);
+    CELL_INT(nr_arfcn);
+    CELL_INT(rssi);
+    CELL_INT(rsrq);
+    CELL_INT(rsrp);
+    CELL_INT(snr);
+    CELL_INT(nr_rsrp);
+    CELL_INT(nr_rsrq);
+    CELL_INT(nr_snr);
+#undef CELL_INT
+    c->mnc_digits = c->mnc_digits == 3 ? 3 : 2;
+    if (name) {
+        g_strlcpy(c->name, name, sizeof(c->name));
+    }
+}
+
+static void air_log(RM520NState *s, QDict *d)
+{
+    const char *hex = qdict_get_try_str(d, "body");
+    int64_t code = qdict_get_try_int(d, "code", -1);
+    int n = hex ? strlen(hex) / 2 : 0;
+    g_autofree uint8_t *body = NULL;
+
+    if (code < 0 || code > 0xffff || !hex || n > DIAG_FRAME_MAX - 16) {
+        return;
+    }
+    body = g_malloc(n + 1);
+    for (int i = 0; i < n; i++) {
+        unsigned v;
+
+        if (sscanf(hex + 2 * i, "%2x", &v) != 1) {
+            return;
+        }
+        body[i] = v;
+    }
+    diag_log(s, code, body, n);
+}
+
+static int air_can_receive(void *opaque)
+{
+    return AIR_LINE_MAX;
+}
+
+static void air_receive(void *opaque, const uint8_t *buf, int size)
+{
+    RM520NState *s = opaque;
+
+    for (int i = 0; i < size; i++) {
+        QObject *o;
+        QDict *d, *x;
+
+        if (buf[i] != '\n') {
+            if (s->air_len < AIR_LINE_MAX - 1) {
+                s->air_line[s->air_len++] = buf[i];
+            }
+            continue;
+        }
+        s->air_line[s->air_len] = 0;
+        s->air_len = 0;
+        o = qobject_from_json(s->air_line, NULL);
+        d = qobject_to(QDict, o);
+        if (d && (x = qdict_get_qdict(d, "cell"))) {
+            air_cell(s, x);
+        }
+        if (d && (x = qdict_get_qdict(d, "log"))) {
+            air_log(s, x);
+        }
+        qobject_unref(o);
+    }
+}
+
+static void air_event(void *opaque, QEMUChrEvent event)
+{
+    RM520NState *s = opaque;
+    g_autofree char *line = NULL;
+
+    if (event != CHR_EVENT_OPENED) {
+        return;
+    }
+    s->air_len = 0;
+    line = g_strdup_printf("{\"modem\": {\"imsi\": \"%s\", \"imei\": "
+                           "\"866758040612340\", \"logging\": %s}}\n",
+                           SIM_IMSI, diag_any_log(s) ? "true" : "false");
+    air_write(s, line);
+}
+
+static void rm520n_cell_default(RM520NCell *c)
+{
+    *c = (RM520NCell) {
+        .mcc = NET_MCC, .mnc = NET_MNC, .mnc_digits = 2, .tac = NET_TAC,
+        .eci = NET_ECI, .earfcn = NET_EARFCN, .pci = NET_PCI,
+        .nr_arfcn = NET_NR_ARFCN, .rssi = SIG_RSSI, .rsrq = SIG_RSRQ,
+        .rsrp = SIG_RSRP, .snr = SIG_SNR, .nr_rsrp = SIG_NR_RSRP,
+        .nr_rsrq = SIG_NR_RSRQ, .nr_snr = SIG_NR_SNR,
+    };
+    g_strlcpy(c->name, NET_NAME, sizeof(c->name));
+}
+
 static void rm520n_handle_control(USBDevice *dev, USBPacket *p, int request,
                                   int value, int index, int length,
                                   uint8_t *data)
@@ -1698,6 +2264,37 @@ static void rm520n_handle_data(USBDevice *dev, USBPacket *p)
         g_byte_array_remove_range(t, 0, n);
         return;
     }
+    if (p->pid == USB_TOKEN_IN && p->ep->nr == EP_DIAG) {
+        int done = 0;                           /* DIAG's frames, as many as
+                                                   fit */
+        while (done < p->iov.size) {
+            GByteArray *f = g_queue_peek_head(&s->diag_q);
+            int m;
+
+            if (!f) {
+                break;
+            }
+            m = MIN(f->len - s->diag_off, p->iov.size - done);
+            usb_packet_copy(p, f->data + s->diag_off, m);
+            done += m;
+            s->diag_off += m;
+            if (s->diag_off == f->len) {
+                g_byte_array_unref(g_queue_pop_head(&s->diag_q));
+                s->diag_off = 0;
+            }
+        }
+        if (!done) {
+            p->status = USB_RET_NAK;
+        }
+        return;
+    }
+    if (p->pid == USB_TOKEN_OUT && p->ep->nr == EP_DIAG) {
+        g_autofree uint8_t *b = g_malloc(p->iov.size + 1);
+
+        usb_packet_copy(p, b, p->iov.size);
+        diag_rx(s, b, p->iov.size);
+        return;
+    }
     if (p->pid == USB_TOKEN_OUT && p->ep->nr != EP_QMI_OUT) {
         uint8_t b[1024];
         int n = MIN(p->iov.size, sizeof(b));
@@ -1705,12 +2302,12 @@ static void rm520n_handle_data(USBDevice *dev, USBPacket *p)
         usb_packet_copy(p, b, n);
         if (p->ep->nr == EP_AT1_OUT || p->ep->nr == EP_AT2_OUT) {
             at_rx(s, p->ep->nr == EP_AT1_OUT ? TTY_AT1 : TTY_AT2, b, n);
-        }                                       /* (DIAG's, NMEA's: dropped) */
+        }                                       /* (NMEA's: dropped) */
         return;
     }
     if (p->pid == USB_TOKEN_IN && p->ep->nr != EP_QMI_INT &&
-        p->ep->nr != EP_QMI_IN) {               /* (DIAG, the serial ports'
-                                                   line states: none) */
+        p->ep->nr != EP_QMI_IN) {               /* (the serial ports' line
+                                                   states: none) */
         p->status = USB_RET_NAK;
         return;
     }
@@ -1776,6 +2373,10 @@ static void rm520n_flush(RM520NState *s)
             g_byte_array_set_size(s->tty[i], 0);
         }
     }
+    while ((f = g_queue_pop_head(&s->diag_q))) {
+        g_byte_array_unref(f);
+    }
+    s->diag_off = 0;
 }
 
 static void rm520n_handle_reset(USBDevice *dev)
@@ -1792,6 +2393,13 @@ static void rm520n_handle_reset(USBDevice *dev)
     s->cmee = 0;
     s->gnss = false;
     timer_del(s->nmea);
+    s->diag_in_len = 0;                         /* (DIAG as the firmware */
+    s->diag_esc = s->diag_long = false;         /* starts: no logs, no */
+    s->events = false;                          /* events) */
+    if (diag_any_log(s)) {
+        memset(s->log_mask, 0, sizeof(s->log_mask));
+        air_logging(s);
+    }
 }
 
 /* the M.2 slot's power and reset: on USB while both are released */
@@ -1841,6 +2449,10 @@ static void rm520n_realize(USBDevice *dev, Error **errp)
     s->nmea = timer_new_ns(QEMU_CLOCK_VIRTUAL, nmea_tick, s);
     g_queue_init(&s->resp);
     g_queue_init(&s->down);
+    g_queue_init(&s->diag_q);
+    rm520n_cell_default(&s->cell);
+    qemu_chr_fe_set_handlers(&s->air, air_can_receive, air_receive, air_event,
+                             NULL, s, NULL, true);
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
     s->nic = qemu_new_nic(&rm520n_net_info, &s->conf,
                           object_get_typename(OBJECT(dev)),
@@ -1862,11 +2474,13 @@ static void rm520n_unrealize(USBDevice *dev)
     if (s->nic) {
         qemu_del_nic(s->nic);
     }
+    qemu_chr_fe_deinit(&s->air, false);
 }
 
 static const Property rm520n_props[] = {
     DEFINE_NIC_PROPERTIES(RM520NState, conf),
     DEFINE_PROP_STRING("gnss", RM520NState, gnss_prop),
+    DEFINE_PROP_CHR("air", RM520NState, air),
 };
 
 static void rm520n_class_init(ObjectClass *oc, const void *data)
