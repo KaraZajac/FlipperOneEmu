@@ -2120,8 +2120,15 @@ def main():
         sys.exit("the device did not start")
     lan_host = web = air = None
     if args.mcu_update:                 # (the MCU's own image, to be fetched)
-        fw = pathlib.Path(json.loads((d / "firmware.json").read_text())[
-            "uf2"].replace("-recovery-", "-firmware-"))
+        uf2 = pathlib.Path(json.loads((d / "firmware.json").read_text())["uf2"])
+        fw = uf2.with_name(uf2.name.replace("-recovery-", "-firmware-"))
+        if fw == uf2 or not fw.exists():
+            subprocess.run([sys.executable, str(st.LAUNCHER), "stop", "-n",
+                            name], stdout=subprocess.DEVNULL)
+            sys.exit(f"--mcu-update: no update image beside {uf2.name} (CI's "
+                     "flipper-one-mcu-TARGET-firmware-*.uf2, a "
+                     "try-before-you-buy image, which a build with "
+                     "-DFW_RECOVERY=ON does not make)")
         port = 18000 + os.getpid() % 1000
         web = subprocess.Popen(
             [sys.executable, "-m", "http.server", "--bind", "127.0.0.1",

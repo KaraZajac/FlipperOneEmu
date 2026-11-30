@@ -11,7 +11,7 @@ written at its address (0x10000000 is the flash's first byte). A recovery
 .uf2 carries absolute addresses: the partition table at 0, the firmware in
 partition A after it. A firmware .uf2's blocks are for the boot ROM to place
 in a partition (family rp2350-arm-s); this tool writes only "absolute" ones
-and says so for the rest. On a chip whose flash has no partition table (a
+and refuses the rest. On a chip whose flash has no partition table (a
 module's RP2350) the boot ROM writes every block at its address, whatever
 its family: `--place-all` does too. `--info` lists what a UF2 holds.
 """
@@ -77,16 +77,23 @@ def main():
                 continue
             if family is not None and FAMILIES.get(family) != "absolute" \
                     and not args.place_all:
-                skipped[FAMILIES.get(family, hex(family))] = \
-                    skipped.get(FAMILIES.get(family, hex(family)), 0) + 1
+                name = FAMILIES.get(family, hex(family))
+                n = skipped.setdefault(path, {})
+                n[name] = n.get(name, 0) + 1
                 continue
             off = addr - FLASH
             if not 0 <= off <= SIZE - len(payload):
                 raise SystemExit(f"{path}: a block at {addr:#x} is outside the flash")
             flash[off:off + len(payload)] = payload
-    for family, n in skipped.items():
-        print(f"skipped {n} blocks of family {family} (for the boot ROM to "
-              "place; use a recovery .uf2)", file=sys.stderr)
+    for path, families in skipped.items():
+        raise SystemExit(
+            f"{path}: " + ", ".join(f"{n} blocks of family {family}"
+                                    for family, n in families.items()) +
+            ": partition-relative, for the boot ROM to place in a partition "
+            "(this tool writes absolute blocks only). Give a recovery .uf2, "
+            "the partition table and the firmware at their addresses: CI's "
+            "flipper-one-mcu-TARGET-recovery-*.uf2, or a build's "
+            "recovery.uf2 (cmake -DFW_RECOVERY=ON)")
     with open(args.out, "wb") as f:
         f.write(flash)
     return 0
