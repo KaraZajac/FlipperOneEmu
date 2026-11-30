@@ -657,6 +657,48 @@ def nr_sib1(c, scheduled=True):
     return b.bytes()
 
 
+def nr_system_information(*sibs):
+    """BCCH-DL-SCH's SystemInformation: its SIBs, each (its index among
+    sib2 to sib9, its encoder)"""
+    b = Bits()
+    b.choice(0, 2).choice(0, 2)                 # c1, systemInformation
+    b.choice(0, 2)                              # its IEs
+    b.put(0, 2)                                 # (no extensions)
+    b.int(len(sibs), 1, 32)
+    for index, enc in sibs:
+        b.choice(index, 8, ext=True)
+        enc(b)
+    return b.bytes()
+
+
+def nr_sib2(priority=7):
+    """SIB2: reselection from this cell, its own frequency's priority"""
+    def enc(b):
+        b.put(0, 1)                             # (ext)
+        b.put(0, 1).put(0, 4).enum(4, 16)      # cellReselectionInfoCommon: dB4
+        b.put(0, 1).put(0, 4)                   # cellReselectionServingFreqInfo:
+        b.int(2, 0, 31).int(priority, 0, 7)     # threshServingLowP, priority
+        b.put(0, 1).put(0, 9)                   # intraFreqCellReselectionInfo:
+        b.int(-64, -70, -22).int(10, 0, 31)     # q-RxLevMin, s-IntraSearchP,
+        b.int(1, 0, 7).bool(False)              # t-ReselectionNR, deriveSSB...
+    return 0, enc
+
+
+def nr_sib5(earfcn, priority):
+    """SIB5: an E-UTRA carrier to reselect to, and its priority"""
+    def enc(b):
+        b.put(0, 1).put(0b100, 3)               # (ext; its carriers alone)
+        b.int(1, 1, 8)
+        b.put(0b000100, 6)                      # (its priority alone)
+        b.int(earfcn, 0, 262143)
+        b.enum(3, 6).bool(False)                # mbw50; no antenna port 1
+        b.int(priority, 0, 7)
+        b.int(4, 0, 31).int(2, 0, 31)           # threshX-High, threshX-Low
+        b.int(-64, -70, -22).int(-20, -34, -3).int(23, -30, 33)
+        b.int(1, 0, 7)                          # t-ReselectionEUTRA
+    return 3, enc
+
+
 def nr_setup_request(rng, s_tmsi=None, cause=3):
     """UL-CCCH's RRCSetupRequest: by the 5G-S-TMSI's 39 LSBs, or a random
     value; mo-Signalling"""
@@ -1157,9 +1199,10 @@ class Play:
                  f"{' [protected]' if sht else ''}")
         self.wait(0.05)
 
-    # the modem on an NR cell: its MIB and SIB1 heard as it camps (the
-    # model's QMI and AT answers stay LTE's)
-    def nr_camp(self, c, scheduled=True, note=""):
+    # the modem on an NR cell: its MIB, SIB1 and SI messages heard as it
+    # camps (the model's QMI and AT answers stay LTE's); a real gNB's: SIB2
+    # (NR's priority 7) and SIB5 (E-UTRA's home carrier, priority 5)
+    def nr_camp(self, c, scheduled=True, sibs=None, note=""):
         self.nc = dict(c)
         self.say(f"NR cell  PLMN {c['mcc']:03d}-{c['mnc']:02d} TAC "
                  f"{c['tac']} NCI {c['nci']:09x} PCI {c['pci']} NR-ARFCN "
@@ -1167,6 +1210,12 @@ class Play:
         self.nr_rrc(NR_BCCH_BCH, nr_mib(self.sfn()[0]), "MIB")
         self.nr_rrc(NR_BCCH_DL_SCH, nr_sib1(self.nc, scheduled),
                      "SIB1" + ("" if scheduled else " (no other SIBs)"))
+        if sibs is None:
+            sibs = [nr_system_information(nr_sib2(7),
+                                          nr_sib5(HOME["earfcn"], 5))] \
+                if scheduled else []
+        for s in sibs:
+            self.nr_rrc(NR_BCCH_DL_SCH, s, "SystemInformation")
         self.wait(0.5)
 
     def nr_connect(self):
@@ -1423,6 +1472,19 @@ def sc_nr_redirect(p):
     sc_catcher_tail(p)
 
 
+def sc_nr_sib_priority(p):
+    """a downgrade from 5G by broadcast: a stranger's gNB whose SIB2 gives its
+    own frequency priority 2 and whose SIB5 gives the LTE catcher's EARFCN
+    priority 7: the modem reselects to it, which asks its IMSI"""
+    p.nr_camp(NR_HOME)
+    p.wait(2)
+    p.nr_camp(NR_FAKE, scheduled=False, note=" (a stranger, loud)",
+              sibs=[nr_system_information(nr_sib2(2),
+                                          nr_sib5(FAKE["earfcn"], 7))])
+    p.wait(2)
+    sc_catcher_tail(p)
+
+
 def sc_nr_null_cipher(p):
     """5G standalone with ciphering off: a registration whose NAS and AS
     security are NEA0 (integrity NIA2)"""
@@ -1486,6 +1548,8 @@ SCENARIOS = {
     "nr-catcher": (sc_nr_catcher, "nothing (it reads no NR)"),
     "nr-redirect": (sc_nr_redirect, "the LTE catcher it leads to: IMSI "
                     "requested, High if it knows the home PLMN"),
+    "nr-sib-priority": (sc_nr_sib_priority, "the LTE catcher it leads to: "
+                        "IMSI requested, High if it knows the home PLMN"),
     "nr-null-cipher": (sc_nr_null_cipher, "nothing (it reads no NR)"),
     "nr-suci-null": (sc_nr_suci_null, "nothing (it reads no NR)"),
 }

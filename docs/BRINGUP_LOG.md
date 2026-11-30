@@ -4619,3 +4619,17 @@ register headers.
        measurements among them (0xB17F is among Rayhunter's codes); Rayhunter 0.13's
        verdicts unchanged (it parses the log, and no heuristic of its reads it). PASS
        (345 s).
+
+141. **NR's reselection priorities on the air.** A real gNB of `cell_air.py`'s now
+     broadcasts SystemInformation after its SIB1: SIB2 (its own frequency's reselection
+     priority, 7) and SIB5 (the home LTE carrier, EARFCN 1850, at 5), in UPER as TS
+     38.331 v16.5.0 has them; hampi's decoder gives the priorities and EARFCNs back.
+     - A new scenario, `nr-sib-priority`: a stranger's gNB whose SIB2 gives its own
+       frequency priority 2 and whose SIB5 gives the LTE catcher's EARFCN (1650) priority
+       7, the 5G counterpart of `sib-priority`; the modem reselects to the LTE catcher,
+       which asks its IMSI. Rayhunter 0.13 sees the LTE catcher alone. The Rayhunter
+       port's *5G SIB Downgrade* takes the gNB for what it is: Medium ("gives LTE
+       (EARFCN 1650) reselection priority 7, above its own frequency's 2"); on
+       `nr-attach`, with the home gNB's SIB2 and SIB5, nothing.
+     - **Checked.** `linux_check --uboot` (its capture plays `nr-catcher`, whose home gNB
+       now sends these): PASS (344 s).
