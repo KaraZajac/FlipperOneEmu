@@ -103,7 +103,8 @@ computer enumerates; in Rockusb's Loader mode over USB/IP (fo_rockusb.py)
 sectors read are the card's, and 64 KiB written read back the same and are
 in the card's image (then put back); `boot` goes on. Then: the machine loads
 U-Boot from the card's u-boot.itb as SPL would, and U-Boot sees the board's
-revision and the 4 GiB of DRAM the DDR blob left word of; it finds the
+revision and the 4 GiB of DRAM the DDR blob left word of (or the
+--memory model's: 8, or 16 and a 128 GB UFS); it finds the
 card's boot entries and shows its boot menu on the Flipper's screen; the
 Flipper's keys pick the Minimal profile of the build's kernel, and U-Boot
 boots it with the entry's own options, a seed for KASLR (from the TRNG) and
@@ -200,6 +201,9 @@ import fetch_birriasdr as birria        # noqa: E402  (BirriaSDR's release)
 
 ROOT = st.ROOT
 TEMPLATE = ROOT / "build" / "linux-check"
+# the device's model (--memory): GB of DRAM, and of UFS (MODELS: as sold)
+MODELS = {4: 64, 8: 64, 16: 128}
+MEMORY_GB, UFS_GB = 4, 64
 MIC_HZ, MIC_PEAK = 440, 1638            # the microphone's file: -26 dBFS
 KMSG = re.compile(r"^\[\s*\d+\.\d+\]")
 # terminal escapes: CSI (with intermediates: agetty's \e[!p), OSC (\e]104\a),
@@ -761,6 +765,19 @@ def lora_checks(check, d):
     return con
 
 
+def ufs_aus():
+    """the UFS's 4 MiB allocation units, as the machine has them (64 GB:
+    15258; 128 GB: 30517)"""
+    return UFS_GB * 10**9 // (4 << 20)
+
+
+def dram_range():
+    """what the kernel says of its memory: all of the DRAM past TF-A's
+    2 MiB, one range (the RK3576's DRAM port has no hole)"""
+    end = 0x40000000 + (MEMORY_GB << 30) - 1
+    return rf"node\s+0: \[mem 0x0000000040200000-0x{end:016x}\]"
+
+
 def ufs_scheme():
     """The configuration descriptor the Flipper OS installer writes to this
     UFS (its config/flipperos-ufs.toml for the device's geometry; its own run
@@ -771,8 +788,9 @@ def ufs_scheme():
     c[0], c[1], c[3], c[5], c[6] = 0xe6, 0x01, 1, 1, 0x7f
     c[0x10], c[0x11] = 1, 1
     struct.pack_into(">I", c, 0x12, 0x400)
-    for i, (boot, mem, units) in enumerate([(0, 0, 15218), (1, 3, 4),
-                                            (2, 3, 4), (0, 3, 32)]):
+    for i, (boot, mem, units) in enumerate([(0, 0, ufs_aus() - 40),
+                                            (1, 3, 4), (2, 3, 4),
+                                            (0, 3, 32)]):
         p = 0x16 + i * 0x1a
         c[p], c[p + 1], c[p + 3] = 1, boot, mem
         struct.pack_into(">I", c, p + 4, units)
@@ -811,6 +829,8 @@ def checks(check, d, out, first_boot, off, net):
           text_of(qlog)[-200:])
     check("the kernel boots on the Flipper One's device tree",
           wait_text(linux, r"Machine model: Flipper One", 60))
+    check(f"... with all of the DRAM past TF-A's 2 MiB ({MEMORY_GB} GiB)",
+          wait_text(linux, dram_range(), 30))
     check("the MCU sees the kernel's driver (CPU state 2)",
           st.wait_log(d, r"CPU State: 2", 120))
     before = panel.screen()
@@ -865,9 +885,9 @@ def checks(check, d, out, first_boot, off, net):
            f"{hc}/attributes/boot_lun_enabled")
     ufs = con.run(lus)
     check("its UFS as its maker ships it (run --ufs-factory): one LU, all of "
-          "it (64.0 GB), its boot feature off",
-          [u.strip() for u in ufs or []] == ["0 124993536 0x00", "0x00",
-                                             "0x00000000"], str(ufs))
+          f"it ({UFS_GB}.0 GB), its boot feature off",
+          [u.strip() for u in ufs or []] == [f"0 {ufs_aus() * 8192} 0x00",
+                                             "0x00", "0x00000000"], str(ufs))
     # ... provisioned as the Flipper OS installer does it (its "Reprovision
     # UFS", scripts/ufs_provision.py sent in): the configuration descriptor
     # written, bBootLunEn A, fDeviceInit (the device applies it), the data
@@ -881,11 +901,12 @@ def checks(check, d, out, first_boot, off, net):
                    f"python3 /tmp/ufs_provision.py provision {ufs_scheme()} 1 "
                    "&& sudo udevadm settle", 120)
     ufs = con.run(lus)
-    want = ["0 124665856 0x00", "1 32768 0x01", "2 32768 0x02",
+    lu0 = (ufs_aus() - 40) * 8192               # (512-byte sectors)
+    want = [f"0 {lu0} 0x00", "1 32768 0x01", "2 32768 0x02",
             "3 262144 0x00", "0x01", "0x00000001"]
     check("... provisioned as the installer does it, to its scheme: LU 0 "
-          "(63.8 GB), boot LUs A and B (16 MiB), recovery (128 MiB); its "
-          "boot feature on, boot LU A enabled",
+          f"({lu0 * 512 / 1e9:.1f} GB), boot LUs A and B (16 MiB), recovery "
+          "(128 MiB); its boot feature on, boot LU A enabled",
           prov == ["provisioned"] and
           [u.strip() for u in ufs or []] == want, f"{prov} {ufs}")
     # PCIe0: the NVMe in the M.2 slot (`run --nvme`), behind the root port,
@@ -1654,9 +1675,9 @@ def uboot_checks(check, d, out, port, net):
           wait_text(qlog, r"SPL: U-Boot at 0x40800000", 20) and
           wait_text(qlog, r"the RK3576 starts", 20), text_of(qlog)[-300:])
     check("U-Boot starts on the board's revision, with the DDR blob's word "
-          "on the DRAM (4 GiB)",
+          f"on the DRAM ({MEMORY_GB} GiB)",
           wait_text(linux, r"Model: Flipper One rev\. F0B0C1", 120) and
-          wait_text(linux, r"DRAM:\s+4 GiB", 30))
+          wait_text(linux, rf"DRAM:\s+{MEMORY_GB} GiB", 30))
     before = panel.screen()
     picked = uboot_pick(panel, linux, want, 0, out / "uboot-menu.png")
     check("its boot menu on the Flipper's screen, with the card's boot "
@@ -1671,8 +1692,7 @@ def uboot_checks(check, d, out, port, net):
     check("... the kernel with a seed for KASLR (U-Boot's, from the TRNG)",
           wait_text(linux, r"KASLR enabled", 60))
     check("... and all of the DRAM past TF-A's 2 MiB",
-          wait_text(linux, r"node\s+0: \[mem 0x0000000040200000-"
-                           r"0x000000013fffffff\]", 30))
+          wait_text(linux, dram_range(), 30))
     if not check("Flipper OS reaches its login",
                  wait_text(linux, r"login:", 1200)):
         return None
@@ -1957,9 +1977,9 @@ def loader_checks(check, d, port, rock, enumerated):
         chip = ld.command(0x1B, 16)
         check("chip-info: the RK3576's (6753)", chip[:4] == b"6753",
               chip.hex(" "))
-        # (LU 0 as the launcher gives it: the 64 GB less 160 MiB for the
-        # other LUs, in whole 4 MiB allocation units)
-        lu0 = (64 * 10**9 - (160 << 20)) // (4 << 20) * (4 << 20)
+        # (LU 0 as the launcher gives it: the UFS (64 GB, or 128) less
+        # 160 MiB for the other LUs, in whole 4 MiB allocation units)
+        lu0 = (ufs_aus() - 40) * (4 << 20)
         for name, image, index, size in (
                 ("the UFS's LU 0", "ufs.img", 12, lu0),
                 ("the card", "sd.img", 2, (d / "sd.img").stat().st_size)):
@@ -2163,7 +2183,14 @@ def main():
                     "(the Flipper OS installer's installer-falcon-loader.bin)")
     ap.add_argument("--out", help="where the screenshots go "
                     "(default: a new folder in the system's temp)")
+    ap.add_argument("--memory", type=int, choices=sorted(MODELS),
+                    default=4, metavar="GB",
+                    help="the device's model (run --memory): 4 GB of DRAM "
+                    "and a 64 GB UFS unless told, 8 GB, or 16 GB and a "
+                    "128 GB UFS")
     args = ap.parse_args()
+    global MEMORY_GB, UFS_GB
+    MEMORY_GB, UFS_GB = args.memory, MODELS[args.memory]
 
     if args.loader and not (args.maskrom and args.loader.is_file()):
         sys.exit("--loader: a file, with --maskrom")
@@ -2219,6 +2246,7 @@ def main():
         port = st.free_port()
         run = [sys.executable, str(st.LAUNCHER), "run", "-n", name,
                "--detach", "--uboot", "--usbip", str(port)]
+    run += ["--memory", str(args.memory)]
     if subprocess.run(run).returncode:
         sys.exit("the device did not start")
     lan_host = web = air = None

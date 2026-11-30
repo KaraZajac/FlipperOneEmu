@@ -124,6 +124,7 @@ struct FlipperOneState {
     bool modem;                 /* a 5G modem in the M.2 slot (property) */
     bool ufs_factory;           /* its UFS as its maker ships it, until it
                                    is provisioned (property) */
+    uint32_t ufs_gb;            /* ... its size: 64 GB, or 128 (property) */
     struct USBDevice *rm520n;   /* ... it, on the hub's port 4 */
     char *lora;                 /* a LoRa module on the GPIO header: its
                                    RP2350's flash image (property) */
@@ -159,9 +160,10 @@ struct FlipperOneState {
 
 #define FO_REV_DEFAULT  "f0b0c1"
 
-/* its UFS: 64 GB, in whole allocation units of 4 MiB (15258) */
+/* its UFS: 64 GB (128 on the 16 GB model), in whole allocation units of
+ * 4 MiB (15258, 30517) */
 #define FO_UFS_AU       (4 * MiB)
-#define FO_UFS_AUS      ((uint32_t)(64000000000ULL / FO_UFS_AU))
+#define FO_UFS_AUS(s)   ((uint32_t)((s)->ufs_gb * 1000000000ULL / FO_UFS_AU))
 
 /*
  * The front panel's buttons, on the expander's pins (pressed: low), and its
@@ -1675,7 +1677,8 @@ static void flipper_one_modify_dtb(const struct arm_boot_info *info,
 }
 
 /*
- * The CPU, the RK3576, and its DRAM at 0x40000000 (-m, 4 GiB unless told).
+ * The CPU, the RK3576, and its DRAM at 0x40000000 (-m: 4 GiB unless told,
+ * or 8 or 16, the campaign's upgrades; the UFS's size is ufs-gb's).
  * A kernel (-kernel, -dtb, -initrd, -append) starts on it when the MCU
  * switches its rail on, as U-Boot would start it: at EL2, PSCI from QEMU
  * over SMC; or U-Boot from its microSD card (uboot=on); without either its
@@ -1686,10 +1689,11 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
     object_initialize_child(OBJECT(ms), "rk3576", &s->rk3576, TYPE_RK3576);
     s->rk3576.uart4_chr = flipper_one_uart_link(s, 0);
     /* its UFS's own state (patch 0017): -drive if=none,id=ufsnv; the
-     * Flipper One's 64 GB in whole 4 MiB allocation units (patch 0030) */
+     * Flipper One's 64 GB (or 128) in whole 4 MiB allocation units (patch
+     * 0030) */
     s->rk3576.ufs_nvram = blk_by_name("ufsnv");
     s->rk3576.ufs_boot_enable = true;
-    s->rk3576.ufs_capacity = FO_UFS_AUS * FO_UFS_AU;
+    s->rk3576.ufs_capacity = (uint64_t)FO_UFS_AUS(s) * FO_UFS_AU;
     s->rk3576.ufs_factory = s->ufs_factory;
     s->rk3576.saradc_in = flipper_one_saradc;
     s->rk3576.saradc_in_opaque = s;
@@ -1753,12 +1757,12 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
      * next initialisation (patch 0030)
      */
     {
-        static const struct {
+        const struct {
             const char *id;
             uint8_t boot, mem;
             uint32_t units;
         } lus[] = {
-            { "ufs", 0, 0, FO_UFS_AUS - 40 }, { "ufs1", 1, 3, 4 },
+            { "ufs", 0, 0, FO_UFS_AUS(s) - 40 }, { "ufs1", 1, 3, 4 },
             { "ufs2", 2, 3, 4 }, { "ufs3", 0, 3, 32 }, { "ufs4" },
             { "ufs5" }, { "ufs6" }, { "ufs7" },
         };
@@ -1953,6 +1957,21 @@ static void flipper_one_init(MachineState *ms)
     if (!ms->firmware) {
         error_report("flipper-one: -bios FILE is the RP2350's boot ROM "
                      "(bootrom-combined.bin, 32 KiB)");
+        exit(1);
+    }
+    {
+        int ranks, row;
+        bool row_3_4;
+
+        if (!rk3576_ddr_geometry(ms->ram_size, &ranks, &row, &row_3_4)) {
+            error_report("flipper-one: -m: the RK3576's LPDDR5: 4G, 8G or "
+                         "16G as the Flipper One is sold (or another power "
+                         "of two from 512M, or 3/4 of one)");
+            exit(1);
+        }
+    }
+    if (s->ufs_gb != 64 && s->ufs_gb != 128) {
+        error_report("flipper-one: ufs-gb: 64, or 128 (the 16 GB model's)");
         exit(1);
     }
     /* the MCU's system clock: 150 MHz, as its firmware sets it */
@@ -2183,6 +2202,19 @@ static void flipper_one_instance_init(Object *obj)
     s->ambient_dc = 250;                        /* 25 °C */
     s->battery.temp_dk = 2982;
     fo_battery_set_percent(&s->battery, 80);
+    s->ufs_gb = 64;
+}
+
+static void flipper_one_get_ufs_gb(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &FLIPPER_ONE(obj)->ufs_gb, errp);
+}
+
+static void flipper_one_set_ufs_gb(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &FLIPPER_ONE(obj)->ufs_gb, errp);
 }
 
 static bool flipper_one_get_bootsel(Object *obj, Error **errp)
@@ -2324,7 +2356,8 @@ static void flipper_one_class_init(ObjectClass *oc, const void *data)
     mc->desc = "Flipper One: its MCU (a Raspberry Pi RP2350B) and its CPU "
                "(a Rockchip RK3576)";
     mc->init = flipper_one_init;
-    mc->default_ram_size = 4 * GiB;             /* the RK3576's DRAM */
+    mc->default_ram_size = 4 * GiB;             /* the RK3576's DRAM: 4 GB,
+                                                   or 8 or 16 as upgrades */
     mc->default_ram_id = "flipper-one.dram";
     /* the RP2350's two cores and the RK3576's eight, and a module's RP2350's
      * two (-machine lora=...): TCG makes room for as many threads as this
@@ -2402,6 +2435,11 @@ static void flipper_one_class_init(ObjectClass *oc, const void *data)
         "Its UFS as its maker ships it, until it is provisioned: one LU, all "
         "of it, its boot feature off (the device's own state decides once it "
         "has one: a new device's)");
+    object_class_property_add(oc, "ufs-gb", "uint32", flipper_one_get_ufs_gb,
+                              flipper_one_set_ufs_gb, NULL, NULL);
+    object_class_property_set_description(oc, "ufs-gb",
+        "Its UFS's size in GB: 64 unless told, or 128, as the model with "
+        "16 GB of DRAM has it (-m 16G)");
     object_class_property_add_bool(oc, "modem", flipper_one_get_modem,
                                    flipper_one_set_modem);
     object_class_property_set_description(oc, "modem",

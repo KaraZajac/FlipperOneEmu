@@ -34,8 +34,8 @@ fact marked (inferred) was not read anywhere but follows from what was.*
 | | |
 |---|---|
 | SoC | RK3576: 4× Cortex-A72 + 4× Cortex-A53 (MPIDR 0x100–0x103 and 0–3), Mali-G52 MC3, 6 TOPS NPU. Its own Cortex-M0 is unused |
-| RAM | 8 GB in the press; "TBD, LPDDR4 or LPDDR5" in the docs (`general/Tech-Specs.md`) |
-| Storage | 64 GB UFS 2.2 (`rockchip,rk3576-ufshc`); microSD (`rockchip,rk3576-dw-mshc`); the eMMC controller is off |
+| RAM | 4 GB of LPDDR5; 8 GB, or 16 GB with a 128 GB UFS, as upgrades during the Kickstarter campaign (its update of 2026-11-30, "RAM and UFS Upgrade Options"; after the campaign probably 4 GB alone). The docs had said "TBD, LPDDR4 or LPDDR5" (`general/Tech-Specs.md`), the press 8 GB |
+| Storage | 64 GB UFS 2.2 (`rockchip,rk3576-ufshc`), 128 GB on the 16 GB model; microSD (`rockchip,rk3576-dw-mshc`, not microSD Express); the eMMC controller is off |
 | PMIC | RK806 on I2C1 |
 | Ethernet | 2× gigabit: `rockchip,rk3576-gmac` / `snps,dwmac-4.20a`, RGMII, RTL8211F PHYs; `end0`, `end1` |
 | Wi-Fi, BT | MediaTek MT7921AUN module (`0e8d:7961`, `mt7921u`) on USB 3, behind a Corechips SL6341 hub (`3431:6341`) |
@@ -80,6 +80,41 @@ testing program yet.
 | `flipperone-testing` | Soak tests (stress-ng, glmark2, temperatures) and `fake-flipctl`, the UI before FlipCTL |
 | `flipperone-ui` | Figma links; no code |
 | raspberrypi/`pico-bootrom-rp2350` | The RP2350 boot ROM's source, and releases A2 to A4 with `bootrom-combined.bin` and ELFs |
+
+### A real Flipper One, measured
+
+Flipper benchmarks the device with sbc-bench, and its run is in that project's results
+(ThomasKaiser/sbc-bench, `results/Xd38a.txt`, listed in `Results.md` as "Flipper One
+(RK3576)"): a rev. F0B0C1 on 2026-05-05, Debian 13 from a microSD card, kernel
+`7.1.0-rc1-gad296806eadf` (build 1113, `CONFIG_HZ=250`, `PREEMPT`), zswap on. What it
+shows of the hardware:
+
+- **Memory.** 8 GB (`free`: 7.8 GiB; 7-Zip: 7938 MB). Its rails `vdd2_1v05_ddr_s3`
+  (1.05 V) and `vddq0v51_ddr_s0` (0.507 V) are LPDDR5's VDD2H and VDDQ.
+- **Cores.** Cortex-A53 r0p4 (0-3) and Cortex-A72 r1p0 (4-7), BogoMIPS 48.00. OPPs:
+  A53s 408-2016 MHz (700-900 mV), A72s 408-2208 MHz (700-925 mV), the GPU 300-950 MHz
+  (`27800000.gpu`, simple_ondemand). Measured clocks run 3-7 % above the OPPs.
+- **Device tree.** `flipper,one-rev-f0b0c1`, `rockchip,rk3576`. The OTP's first bytes:
+  `35 76 22 00 ff 00 01 01 4e 59 31 37 48 00`.
+- **Sensors** (lm-sensors, on I2C2): INA4230s at 0x40, 0x41, 0x43, 0x44 and 0x46, four
+  rails each (`vdd_0v75_s3`, `vcc_3v3_control`, `vdd0v85_ddr_s0`, `vcc_3v3_s3`;
+  `vddq0v51_ddr_s0`, `vdd0v75_npu_s0`, `vdd0v75_gpu_s0`, `vdd0v75_logic_s0`;
+  `vdd0v75_cpu_big_s0`, `vdda_1v2_s0`, `vcca_1v8_s0`, `vdd0v75_cpu_lit_s0`;
+  `vdda_0v75_s0`, `vdda_0v85_s0`, `vdda0v75_hdmi_s0`, `vdda0v85_ddr_pll_s0`;
+  `vcca_3v3_s0`, `vccio_3v3_sd_s0` (1.80 V: the card at UHS), `vdd2_1v05_ddr_s3`,
+  `vcc_1v8_s3`), with their voltages, currents, power and energy under load (the NPU's
+  rail off, at 0 V; some channels' currents negative, the same in both readings of the
+  run); an INA219 at 0x45 (8.21 V, 0.41 A); the BQ28Z610 gauge at 0x55 (8.09 V, 1.74 A,
+  45.8 °C); a TCPM source at 0x22 (9 V, 2.25 A); the bq257xx charger (8.26 V, 1.83 A);
+  thermal zones bigcore, littlecore, ddr, gpu, npu, package, and the MT7921's.
+- **Regulators.** vdd_cpu_big_s0 925 mV, vdd_cpu_lit_s0 900 mV, vdd_ddr_s0 850 mV,
+  vdd_gpu_s0 700 mV, vdd_npu_s0 750 mV, vdda_ddr_pll_s0 850 mV.
+
+The same update describes the software: FlipCTL draws each frame on the CPU into a
+256×144 buffer of 8-bit grey and hands it to the kernel through DRM/KMS, whose display
+driver sends it over SPI (to the MCU, which drives the panel). Flipper OS's Basic
+profile uses about 190 MB of RAM after boot (systemd, NetworkManager, ModemManager,
+Samba, Wi-Fi and Bluetooth up, FlipCTL and its web server).
 
 ## 3. The MCU firmware
 
@@ -261,7 +296,8 @@ power trees for the kernel's drivers to go on, UFS or dw-mshc, GMAC.
 
 ## 9. Open questions
 
-- RAM size and type (docs undecided).
+- ~~RAM size and type~~: LPDDR5; 4 GB, or 8 or 16 GB as campaign upgrades (update of
+  2026-11-30).
 - Which RK3576 UART meets which MCU UART; how BOOT1's voltages map to boot sources;
   how the main I2C bus passes between the MCU and the CPU (inferred, not documented).
 - Rev F0B0C1: the device tree names a TCA6416 at 0x20 where the `f1` firmware writes

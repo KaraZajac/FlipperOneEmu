@@ -302,34 +302,85 @@ static uint32_t atag_hash(const uint8_t *p, size_t len)
 /*
  * What Rockchip's DDR blob leaves when it has trained the DRAM:
  *   PMU1_GRF's OS_REG2 and OS_REG3: the DRAM's kind and geometry, as
- *     U-Boot's rockchip_sdram_size() and Linux's DFI read them: LPDDR4X
- *     (type 8: its low bits in OS_REG2, its high one in OS_REG3, whose
- *     words are of the blob's version 3; the docs leave the Flipper One's
- *     kind open, LPDDR4 or 5, and the blob handles both), one channel of
- *     one rank, up to 4 GiB (U-Boot takes 3 GiB at most from it, what is
- *     below 4 GiB: it places itself there);
+ *     U-Boot's rockchip_sdram_size() and Linux's DFI read them. LPDDR5, as
+ *     Flipper's campaign has it (its update of 2026-11-30: 4 GB, or 8 or
+ *     16 GB as upgrades; and the sbc-bench run of a rev. F0B0C1 names its
+ *     rails vdd2_1v05_ddr and vddq0v51_ddr, LPDDR5's VDD2H and VDDQ): type
+ *     9, its low bits in OS_REG2 and its high ones in OS_REG3, whose words
+ *     are of the blob's version 3. The RK3576's two channels of 16 bits,
+ *     of dies of 16 banks and 10 column bits each, one rank to a channel
+ *     up to 4 GiB and two from 8 GiB, and the rows that make the size;
+ *     three quarters of a power of two is a row_3_4 part (3, 6, 12 GiB);
  *   an ATAG_DDR_MEM at the top of TF-A's 2 MiB (0x401fe000), the DRAM as
- *     one bank: U-Boot gives the kernel all of it from there.
+ *     one bank (the RK3576's DRAM port: 16 GiB from 0x40000000, without a
+ *     hole): U-Boot gives the kernel all of it from there.
  */
 #define ATAG_DDR_MEM    0x54410052
 #define ATAG_ADDR       (RK3576_DRAM_BASE + 2 * MiB - 8 * KiB)
 #define ATAG_WORDS      48              /* its header, and tag_ddr_mem's 46 */
-#define DDR_LPDDR4X     8               /* (Rockchip's types: DDR4 is 0) */
+#define DDR_LPDDR5      9               /* (Rockchip's types: DDR4 is 0) */
 #define DDR_REG_VERSION 3               /* OS_REG3's: the type's high bits */
+#define DDR_CHANNELS    2
+
+bool rk3576_ddr_geometry(uint64_t size, int *ranks, int *row, bool *row_3_4)
+{
+    uint64_t mb = size >> 20;
+    bool three = false;
+    int n;
+
+    if (!mb || size & (MiB - 1) || size > RK3576_DRAM_MAX) {
+        return false;
+    }
+    if (!is_power_of_2(mb)) {                   /* 3/4 of a power of two */
+        if (mb % 3 || !is_power_of_2(mb / 3)) {
+            return false;
+        }
+        mb = mb / 3 * 4;
+        three = true;
+    }
+    *ranks = mb >= 8 * KiB ? 2 : 1;             /* (in MiB: 8 GiB) */
+    /* a rank's MiB: 2^(row + 10 columns + 4 banks + 1 (16 bits) - 20) */
+    n = ctz64(mb / DDR_CHANNELS / *ranks) + 5;
+    if (n < 13 || n > 17) {
+        return false;
+    }
+    *row = n;
+    *row_3_4 = three;
+    return true;
+}
 
 void rk3576_ddr_words(RK3576State *s, uint64_t size)
 {
-    uint64_t mb = MIN(size, 4 * GiB) >> 20;
-    int n = mb ? 63 - clz64(mb) : 8;            /* log2 of it, rounded down */
-    int col = MAX(9, MIN(12, n + 15 - 16));     /* row + col = n + 15 */
-    int row = MAX(13, MIN(16, n + 15 - col));   /* (+ bk 3, bw 2; bank
-                                                   groups are DDR4's) */
+    uint32_t reg2 = (DDR_LPDDR5 & 7) << 13 | (DDR_CHANNELS - 1) << 12;
+    uint32_t reg3 = DDR_REG_VERSION << 28 | (DDR_LPDDR5 >> 3) << 12;
+    int ranks, row;
+    bool row_3_4;
 
-    s->pmu1_grf.regs[(PMU_GRF_OS_REG + 8) / 4] = (DDR_LPDDR4X & 7) << 13 |
-                                                  (row - 13) << 6 |
-                                                  (col - 9) << 9;
-    s->pmu1_grf.regs[(PMU_GRF_OS_REG + 12) / 4] = DDR_REG_VERSION << 28 |
-                                                   (DDR_LPDDR4X >> 3) << 12;
+    if (!rk3576_ddr_geometry(size, &ranks, &row, &row_3_4)) {
+        ranks = 1;                              /* (4 GiB: the machine */
+        row = 16;                               /*  takes no other) */
+        row_3_4 = false;
+    }
+    for (int ch = 0; ch < DDR_CHANNELS; ch++) { /* as sdram_org_config() */
+        int sh = 16 * ch;
+
+        reg2 |= (uint32_t)row_3_4 << (30 + ch) |
+                1u << (28 + ch) |               /* the channel is there */
+                (uint32_t)(ranks - 1) << (11 + sh) |
+                1u << (9 + sh) |                /* 10 column bits */
+                1u << (8 + sh) |                /* LPDDR5's 16 banks */
+                (uint32_t)((row - 13) & 3) << (6 + sh) |
+                1u << (2 + sh) |                /* 16 bits wide */
+                1u << sh;                       /* ... of dies of 16 */
+        reg3 |= (uint32_t)((row - 13) >> 2) << (5 + 2 * ch) |
+                1u << (2 * ch);                 /* rank 1's columns: 10 */
+        if (ranks > 1) {                        /* rank 1's rows: rank 0's */
+            reg2 |= (uint32_t)((row - 13) & 3) << (4 + sh);
+            reg3 |= (uint32_t)((row - 13) >> 2) << (4 + 2 * ch);
+        }
+    }
+    s->pmu1_grf.regs[(PMU_GRF_OS_REG + 8) / 4] = reg2;
+    s->pmu1_grf.regs[(PMU_GRF_OS_REG + 12) / 4] = reg3;
 }
 
 void rk3576_ddr_blob(RK3576State *s, uint64_t size)

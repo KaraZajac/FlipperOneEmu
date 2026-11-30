@@ -7,6 +7,9 @@
     ./flipperoneemu run [-n NAME] [--uf2 FILE] [--detach] [--gdb PORT]
     ./flipperoneemu run --linux [BUILD] ...  Flipper OS's kernel on the RK3576
                                          (scripts/fetch_os.py fetches a build)
+    ./flipperoneemu run --memory 8|16 ...  a device of the model with 8 GB of
+                                         DRAM, or 16 GB and a 128 GB UFS
+                                         (4 GB and 64 GB unless told)
     ./flipperoneemu gui [-n NAME] [--linux]  the window; it starts the device too
     ./flipperoneemu stop [-n NAME]
     ./flipperoneemu status [-n NAME]
@@ -115,6 +118,38 @@ def make_lora_flash(d, uf2):
         "made": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=1) + "\n")
 
 
+# the Flipper One as its campaign sells it (update of 2026-11-30): GB of
+# LPDDR5 against GB of UFS: 4 GB and 64 GB, or as upgrades 8 GB, or 16 GB
+# and a 128 GB UFS
+MODELS = {4: 64, 8: 64, 16: 128}
+
+
+def device_model(d, memory):
+    """The device's model, {"memory": GB, "ufs": GB}, kept in
+    devices/NAME/model.json: a new device's as @memory asks (4 GB unless
+    told), an older one's 4 GB and 64 GB. A 4 GB and an 8 GB Flipper One
+    differ only in their DRAM, so --memory changes that; the 16 GB one's
+    UFS is another size, a device's own from its start"""
+    f = d / "model.json"
+    try:
+        model = json.loads(f.read_text())
+        model = {"memory": int(model["memory"]), "ufs": int(model["ufs"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        model = None
+    if model is None or model["memory"] not in MODELS:
+        made = any((d / n).exists() for n in ("ufs.img", "ufs-nv.img"))
+        model = {"memory": 4, "ufs": 64} if made or not memory else \
+            {"memory": memory, "ufs": MODELS[memory]}
+    if memory and memory != model["memory"]:
+        if MODELS[memory] != model["ufs"]:
+            die(f"{d.name} has a {model['ufs']} GB UFS, and a Flipper One "
+                f"with {memory} GB of DRAM a {MODELS[memory]} GB one: that "
+                "is another device (-n NAME)")
+        model["memory"] = memory
+    f.write_text(json.dumps(model) + "\n")
+    return model
+
+
 def cmd_run(args):
     d = device_dir(args.name)
     if not QEMU.exists():
@@ -129,6 +164,7 @@ def cmd_run(args):
         die(f"--ufs-factory: for a new device ({args.name}'s UFS has its own "
             "state: its ufs-nv.img)")
     d.mkdir(parents=True, exist_ok=True)
+    model = device_model(d, getattr(args, "memory", None))
     if args.uf2 or not (d / "flash.bin").exists():
         make_flash(d, args.uf2)
     lora = getattr(args, "lora", None)
@@ -145,7 +181,7 @@ def cmd_run(args):
         with open(otp, "wb") as f:
             f.truncate(16 << 10)
     machine = (f"flipper-one,flash={d / 'flash.bin'},otp={otp},"
-               "log=mculog")
+               f"log=mculog,ufs-gb={model['ufs']}")
     if args.bootsel:
         machine += ",bootsel=on"
     if getattr(args, "hdmi", False):            # a monitor from the start
@@ -159,7 +195,7 @@ def cmd_run(args):
                 f.truncate(16 << 10)
         machine += (f",lora={d / 'lora-flash.bin'},lora-otp={lora_otp},"
                     "lora-air=lora-air")
-    cmd = [str(QEMU), "-M", machine,
+    cmd = [str(QEMU), "-M", machine, "-m", f"{model['memory']}G",
            "-chardev", f"file,id=mculog,path={d / 'mcu.log'}",
            # the LoRa module's air (scripts/lora_air.py connects there)
            *(["-chardev", f"socket,id=lora-air,path={d / 'lora-air.sock'},"
@@ -410,6 +446,10 @@ def cmd_status(args):
     if fw.exists():
         info = json.loads(fw.read_text())
         print(f"  firmware: {pathlib.Path(info['uf2']).name}")
+    model = d / "model.json"
+    if model.exists():
+        m = json.loads(model.read_text())
+        print(f"  model: {m['memory']} GB of LPDDR5, a {m['ufs']} GB UFS")
     return 0
 
 
@@ -761,8 +801,9 @@ def device_disks(d, info):
     """QEMU's arguments for the device's microSD card and UFS. The card: a
     build's image the first time (@info: its os.json; QEMU's SD cards are a
     power of 2 in size: 8 GiB, sparse), or without one blank; the device's
-    from then on. The UFS, the Flipper One's own 64 GB: blank (sparse) the
-    first time, as one that nothing was installed on"""
+    from then on. The UFS, the Flipper One's own 64 GB (the 16 GB model's
+    128): blank (sparse) the first time, as one that nothing was installed
+    on"""
     card = d / "sd.img"
     if not card.exists():
         if info:
@@ -945,6 +986,13 @@ def main():
             p.add_argument("--bootsel", action="store_true",
                            help="start with BOOTSEL held: the boot ROM's USB "
                                 "boot (its drive and PICOBOOT)")
+            p.add_argument("--memory", type=int, choices=sorted(MODELS),
+                           metavar="GB",
+                           help="the model, as the campaign sells it: 4 GB "
+                                "of LPDDR5 and a 64 GB UFS (the default), "
+                                "8 GB, or 16 GB and a 128 GB UFS; a device "
+                                "keeps its own (devices/NAME/model.json), "
+                                "whose UFS's size is its own from its start")
             p.add_argument("--linux", nargs="?", const="", metavar="BUILD",
                            help="start Flipper OS's kernel on the RK3576 (a "
                                 "build fetched by scripts/fetch_os.py; the "

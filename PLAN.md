@@ -104,7 +104,8 @@ screen and its CLI.
       power domains, the TRNG, the Rockchip timer (the broadcast clockevent), the
       DesignWare UARTs (UART0 the console, UART4 the MCU's line) (2026-11-24); GRFs,
       pinctrl and the GPIO banks as unimplemented registers so far; the GMACs' 125 MHz
-      sources at CPLL / 8, the DDR blob's word LPDDR4X (Linux's DFI), PMU0_GRF's boot
+      sources at CPLL / 8, the DDR blob's word LPDDR4X (Linux's DFI; LPDDR5 since log
+      149), PMU0_GRF's boot
       mode (`reboot` into the MaskROM) (2026-11-26, log 98); the CRU's other reset
       values (a divider at 0 leaves a clock at its PLL's rate: refclko25m_gmac0_out at
       1188 MHz)
@@ -145,6 +146,11 @@ screen and its CLI.
       the configuration descriptor written, applied at fDeviceInit, its LUs carved anew
       (each LU's drive sized to its allocation units), kept in the device's own state
       (patch 0030, 2026-11-28, log 124)
+- ☑ The models as the campaign sells them (its update of 2026-11-30): 4 GB of LPDDR5
+      and a 64 GB UFS, 8 GB, or 16 GB and a 128 GB UFS (`run --memory 8|16`, a device's
+      own, `devices/NAME/model.json`); the DDR blob's words LPDDR5 on two 16-bit
+      channels, one rank or two, as U-Boot and Linux's DFI read them (2026-11-30, log
+      149)
 - ◐ The MCU powers it: `VCC5V0_SYS_S5_EN` (the main expander's pin 12) switches it on
       and off, and Linux's PSCI SYSTEM_OFF and SYSTEM_RESET are its own (QEMU patch
       0005) (2026-11-24); `MASKROM_EN` (BOOT0): the RK3576 waits in its MaskROM when

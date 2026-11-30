@@ -4772,3 +4772,45 @@ register headers.
        boot as before (LTE with its NR cell, 78 %), the DIAG capture (its 5G catcher
        now moving the model to NR and back), QMI's cell after the commute. The
        scenarios' bytes are unchanged.
+
+149. **The models as sold: LPDDR5, and 4, 8 or 16 GB.** Flipper's campaign update of
+     2026-11-30 ("RAM and UFS Upgrade Options") settles the DRAM the docs had left open:
+     LPDDR5, 4 GB in the base model, and as upgrades during the campaign 8 GB, or 16 GB
+     with a 128 GB UFS. The sbc-bench run of a rev. F0B0C1 in that project's results
+     (`results/Xd38a.txt`, an 8 GB unit; RESEARCH.md has what it shows) agrees: its
+     rails `vdd2_1v05_ddr_s3` and `vddq0v51_ddr_s0` are LPDDR5's VDD2H and VDDQ.
+     - **The DDR blob's words** say LPDDR5 (type 9: its low bits in OS_REG2, its high
+       ones in OS_REG3, of version 3), on the RK3576's two channels of 16 bits, of dies
+       of 16 banks and 10 column bits; one rank to a channel up to 4 GiB and two from
+       8 GiB, and the rows that make the size; three quarters of a power of two is a
+       row_3_4 part (3, 6, 12 GiB). U-Boot 2026.10's `rockchip_sdram_size()`, which
+       reads LPDDR5's bank bit as 16 banks where the other kinds' says 4, gives back
+       every size from 384 MiB to 16 GiB, played over the words. They had said LPDDR4X
+       on one channel and stopped at 4 GiB.
+     - **Linux's DFI** takes them: type 9, both channels, 16 bits wide. Its
+       `rockchip_ddr` PMU counts on the LPDDR5 path (which reads the DDR monitor's
+       version first, 0 here) without an error; it counts 0, as the DDR monitor's
+       counters are not modelled.
+     - **The machine** takes `-m` as such a part (4G, 8G or 16G as sold, or another
+       power of two from 512M, or 3/4 of one; the RK3576's DRAM port is 16 GiB from
+       0x40000000, without a hole, so the ATAG's one bank covers it), and the UFS's size
+       as `ufs-gb` (64, or 128): 15258 or 30517 allocation units of 4 MiB, LU 0 all but
+       40 of them in the installer's scheme.
+     - **`run --memory 8|16`** gives a device its model, which it keeps in
+       `devices/NAME/model.json` (4 GB and 64 GB unless told, and for devices made
+       before). A 4 GB and an 8 GB Flipper One differ only in their DRAM, so `--memory`
+       moves a device between them; the 16 GB one's UFS is another size, so it is a
+       device of its own from its start. `status` shows the model.
+     - **On the 16 GB model:** U-Boot "DRAM: 16 GiB"; Linux all of it past TF-A's
+       2 MiB (`[mem 0x0000000040200000-0x000000043fffffff]`); the UFS as its maker
+       ships it one LU of 249995264 sectors (128.0 GB), and provisioned by the
+       installer's scheme LU 0 of 249667584 (127.8 GB), which a usbplug's Loader mode
+       gives as its storage 12.
+     - **Against the update's figure** for Flipper OS's Basic profile, some 190 MB in
+       use after its boot: build 2505's Minimal profile on the 4 GB model, after its
+       automatic login, 324 MiB (`free`; MemTotal 4013872 kB, the kernel's "Memory:
+       3988908K/4192256K available").
+     - **Checked.** On the 16 GB model `linux_check --memory 16`: PASS (410 s);
+       `--uboot --memory 16`: PASS (348 s); `--maskrom --memory 16`: PASS (15 s). On
+       the 4 GB model as before: `linux_check` PASS (402 s), `--uboot` PASS (344 s),
+       `--maskrom` PASS (16 s). The check takes `--memory` for its device's model.

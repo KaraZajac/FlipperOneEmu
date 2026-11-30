@@ -482,11 +482,12 @@ void rk_saradc_init(struct RK3576State *s, RkSaradc *a, hwaddr base,
                     qemu_irq irq);
 void rk_saradc_reset(RkSaradc *a);
 
-#define RK3576_NCPUS        8
+#define RK3576_NCPUS        8           /* 4 Cortex-A53, then 4 Cortex-A72 */
 #define RK3576_NI2C         9           /* I2C0 ... I2C8 */
 #define RK3576_NGPIO        5           /* GPIO0 ... GPIO4 */
-#define RK3576_NSAI         3           /* those Flipper OS enables */           /* 4 Cortex-A53, then 4 Cortex-A72 */
+#define RK3576_NSAI         3           /* those Flipper OS enables */
 #define RK3576_DRAM_BASE    0x40000000ULL
+#define RK3576_DRAM_MAX     (16 * GiB)  /* its DRAM port's (MSCH_DDR_PORT) */
 #define RK3576_GIC_SPIS     448         /* the GIC-400's, as the SoC has it */
 
 struct RK3576State {
@@ -587,6 +588,12 @@ void rk3576_ddr_blob(RK3576State *s, uint64_t size);
 /* ... of which its words in PMU1_GRF alone (the DRAM's kind and geometry,
  * which Linux's DFI reads), for a boot that skips the blob */
 void rk3576_ddr_words(RK3576State *s, uint64_t size);
+/* the geometry of @size bytes of LPDDR5 on the RK3576's two channels: its
+ * ranks to a channel, rows, and whether a row's last quarter is missing
+ * (a part of 3/4 of a power of two); false if no such part is that size
+ * (a power of two from 512 MiB to 16 GiB, or 3/4 of one: 384 MiB to
+ * 12 GiB) */
+bool rk3576_ddr_geometry(uint64_t size, int *ranks, int *row, bool *row_3_4);
 /* the bus of I2C@n, for what the board has on it */
 I2CBus *rk3576_i2c_bus(RK3576State *s, int n);
 /* SAI @n (0, 2 or 6) */

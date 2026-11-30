@@ -42,11 +42,13 @@ SPI to the MCU firmware, which shows them) and answers its keys (which the MCU f
 passes on over their I2C link). Its CPU clusters' clocks come from TF-A's SCMI
 (cpufreq), its temperature sensors, calibrated from its OTP, read the chip warming as
 its cores run, its SARADC reads the boot-order strap, the MCU's BOOT1 and the board's
-revision (which U-Boot tells the board by), and its 64 GB UFS (UFS 2.2 on an HS-G3
-link, new), provisioned as the Flipper OS installer has it (a system LU, boot LUs A and
-B, recovery), is blank until something is installed on it; or it comes as its maker
-ships it (`run --ufs-factory`: one LU, its boot feature off), and the installer
-provisions it, as on the device. Its two Ethernet ports have
+revision (which U-Boot tells the board by). It has 4 GB of LPDDR5, or one of the
+campaign's upgrades (`run --memory 8`, or `16` with a 128 GB UFS), which the DDR blob's
+words give U-Boot and Linux. Its 64 GB UFS (UFS 2.2 on an HS-G3 link, new), provisioned
+as the Flipper OS installer has it (a system LU, boot LUs A and B, recovery), is blank
+until something is installed on it; or it comes as its maker ships it (`run
+--ufs-factory`: one LU, its boot feature off), and the installer provisions it, as on
+the device. Its two Ethernet ports have
 their PHYs, and with `--net` the first is on this PC's network: DHCP, DNS, and the
 internet through NAT. Its USB controllers come up, the second with the board's USB hub
 on it (a CoreChips SL6341: its USB 2.0 and SuperSpeed hubs, the MT7921 at SuperSpeed on
@@ -225,6 +227,10 @@ scripts/lora_air.py -n NAME [-n NAME2]  # its air: what one module sends the oth
 ./flipperoneemu run --linux --ufs-factory ...  # ... a new device's UFS as its maker
                                      # ships it: one LU, its boot feature off, until the
                                      # installer provisions it (its Reprovision UFS)
+./flipperoneemu run --linux --memory 16 ...  # ... the model with 16 GB of DRAM and a
+                                     # 128 GB UFS (or 8: 8 GB and 64 GB; 4 GB and 64 GB
+                                     # unless told); a device keeps its model
+                                     # (devices/NAME/model.json), the UFS's size its own
 ./flipperoneemu run --linux --cpus 4 ...  # ... on four of its eight cores (the device has
                                      # eight; here both boot to the login in some 70-110 s,
                                      # since QEMU patches 0019-0022)
