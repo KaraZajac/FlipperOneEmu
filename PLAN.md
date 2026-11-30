@@ -347,8 +347,9 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       Rayhunter itself ported, in a repository of its own (GPL-3.0): its daemon
       reading this DIAG port, the SIM's home PLMN and the GNSS from ModemManager, a
       service and an app on the panel, detections past Rayhunter's (2026-11-30, log
-      138). Not yet: NR in the port's analysis, measurement logs, QMI's indications
-      and AT's answers as the cell moves (and on NR), the cell's place against GNSS
+      138). The air moves the GNSS: a journey, a cloned cell, for the port's cell map
+      (2026-11-30, log 139). Not yet: measurement logs, QMI's indications and AT's
+      answers as the cell moves (and on NR)
 - ◐ LoRa (`run --lora`): the module's RP2350 (a second one, its own cluster, flash and
       OTP) on the GPIO header's USB (`1-1.1`, `fo_usb_dev.c`), an SX1262 on its SPI1
       (`sx1262.c`: RadioLib's commands, BUSY, DIO1, time on air), its air a socket

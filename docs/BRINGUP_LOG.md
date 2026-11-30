@@ -4568,3 +4568,35 @@ register headers.
      - **Not yet:** the modem's QMI and AT answers stay LTE's while a scenario is on NR;
        NR's SIB2 to SIB5 (its reselection priorities, a downgrade's other way); a long
        NR message in segments (0xB821's newer versions split them); paging on NR.
+
+139. **The device on a journey: its GNSS moved by the air; two scenarios for a cell map.**
+     The Rayhunter port keeps a map of the cells it hears, across recordings: each cell's
+     identity (its SIB1's PLMN, TAC and cell identity), the radio it came on (the RRC
+     log's PCI and channel) and where the device was (the modem's GNSS, through
+     ModemManager). A cell-site simulator shows against it: a cell never heard in a place
+     the device knows, with a TAC of its own; a real cell's identity on another radio, or
+     heard where it never was. Testing the last needs the device to move:
+     - **The air moves the GNSS.** `{"gnss": {"lat": D, "lon": D, "alt": D}}` on the
+       modem's air (`cell-air.sock`) puts its receiver there from then on: its NMEA fixes
+       are there the next second (`alt` optional, numbers only, in range). `cell_air.py`'s
+       scenarios move with `go(place)`, which waits 40 s after: ModemManager reads the
+       receiver's NMEA every 30 s (its GPS refresh rate), so a position is only its own
+       that long after the move.
+     - **Two scenarios.** `clone`: the home cell heard three times, then a catcher that
+       copies its identity (PLMN 001-01, ECI 0x1a2b03) on a PCI, EARFCN and TAC of its
+       own (37, 1650, 4242), and asks the IMSI before any authentication. `far`: at home
+       (Paris), the home cell heard three times; then 390 km away (Lyon), a cell with the
+       home cell's very identity, radio and TAC; then home again. Rayhunter 0.13 sees the
+       clone's IMSI request (it can't see the copy) and nothing of the journey. The
+       eleven earlier LTE scenarios' packets are unchanged.
+     - **What the port made of them,** on the emulated Flipper One, its map seeded with
+       five days around its GNSS position (as a device that has lived there a week would
+       have it: the home cell and two of the street's): the catcher's cell, Medium ("never
+       heard before, in a place this device has been on 5 days, and in a tracking area
+       never heard there"); the clone, High (the home cell's identity "on another radio
+       (it was always PCI 101 on EARFCN 1850)", and in another tracking area); the far
+       one, Medium ("heard 394 km from wherever it was heard before"). The home cells
+       themselves, at home: nothing. The map, saved every 30 s, had the home cell's two
+       places afterwards: Paris (16 sightings) and Lyon (1).
+     - **Checked.** The regression passes: the smoke test (42 s), MaskROM (16 s),
+       linux_check (425 s), its U-Boot run (350 s) and its LoRa run (205 s).

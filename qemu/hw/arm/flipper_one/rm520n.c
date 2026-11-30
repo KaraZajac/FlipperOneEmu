@@ -40,6 +40,7 @@
 #include "qapi/error.h"
 #include "qobject/qdict.h"
 #include "qobject/qjson.h"
+#include "qobject/qnum.h"
 #include "qobject/qobject.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -2078,7 +2079,9 @@ static void diag_rx(RM520NState *s, const uint8_t *b, int n)
  *  - {"cell": {...}}: the cell it is on from now (mcc, mnc, mnc_digits,
  *    tac, eci, pci, earfcn, nr_arfcn: 0 none, rssi, rsrq, rsrp, snr,
  *    nr_rsrp, nr_rsrq, nr_snr, name; each optional), which QMI's and AT's
- *    answers give.
+ *    answers give;
+ *  - {"gnss": {"lat": D, "lon": D, "alt": D}}: where its GNSS receiver is
+ *    from now (degrees, metres; alt optional): the device on a journey.
  * To the air: the modem's identities and whether DIAG's host logs anything,
  * as it connects ({"modem": {"imsi", "imei", "logging"}}), and that again
  * as the masks change ({"diag": {"logging"}}).
@@ -2125,6 +2128,32 @@ static void air_cell(RM520NState *s, QDict *d)
     c->mnc_digits = c->mnc_digits == 3 ? 3 : 2;
     if (name) {
         g_strlcpy(c->name, name, sizeof(c->name));
+    }
+}
+
+/* @key's value in @d, if it is a number */
+static bool air_number(QDict *d, const char *key, double *v)
+{
+    QNum *n = qobject_to(QNum, qdict_get(d, key));
+
+    if (!n) {
+        return false;
+    }
+    *v = qnum_get_double(n);
+    return true;
+}
+
+static void air_gnss(RM520NState *s, QDict *d)
+{
+    double lat, lon, alt;
+
+    if (air_number(d, "lat", &lat) && air_number(d, "lon", &lon) &&
+        fabs(lat) <= 90 && fabs(lon) <= 180) {
+        s->lat = lat;
+        s->lon = lon;
+    }
+    if (air_number(d, "alt", &alt)) {
+        s->alt = alt;
     }
 }
 
@@ -2178,6 +2207,9 @@ static void air_receive(void *opaque, const uint8_t *buf, int size)
         }
         if (d && (x = qdict_get_qdict(d, "log"))) {
             air_log(s, x);
+        }
+        if (d && (x = qdict_get_qdict(d, "gnss"))) {
+            air_gnss(s, x);
         }
         qobject_unref(o);
     }

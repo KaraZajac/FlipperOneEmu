@@ -18,7 +18,9 @@ from here, through the device's cell-air.sock (the launcher makes it with
 - the cell it is on, which the model's QMI and AT answers give from then on;
 - and on 5G standalone, NR's RRC messages (0xB821, log version 0x1a: UPER,
   as TS 38.331 has them) and its 5GS NAS messages (TS 24.501): 5GMM's
-  (0xB80A in, 0xB80B out) in the clear, as SCAT reads them.
+  (0xB80A in, 0xB80B out) in the clear, as SCAT reads them;
+- where its GNSS receiver is, for a scenario that takes the device on a
+  journey (ModemManager has the fix 30 s on).
 
 A scenario plays both sides, the network's and the modem's (what it would
 answer). Some are a network as it should be (an attach, a commute, an IMSI
@@ -72,6 +74,14 @@ STREET = [dict(HOME, eci=0x01a2b04, pci=102, rsrp=-84, rsrq=-10, rssi=-70,
 FAKE = {"mcc": 1, "mnc": 1, "tac": 4242, "eci": 0x0000a01, "pci": 37,
         "earfcn": 1650, "nr_arfcn": 0, "rsrp": -52, "rsrq": -6, "rssi": -40,
         "snr": 27, "name": "FlipperOneEmu"}
+# a catcher that copies the home cell's identity (its PLMN, its ECI), on a
+# PCI and channel of its own (the real cell keeps its own), and a TAC of its
+# own (so that the modem updates its tracking area with it)
+CLONE = dict(FAKE, eci=HOME["eci"])
+# where the device is: home (as `run --gnss` puts it in these tests), and a
+# city 390 km away
+PARIS = (48.85826, 2.29450)
+LYON = (45.76400, 4.83570)
 ABROAD = {"mcc": 1, "mnc": 2, "tac": 300, "eci": 0x0b00301, "pci": 150,
           "earfcn": 3100, "nr_arfcn": 0, "rsrp": -86, "rsrq": -11,
           "rssi": -72, "snr": 10, "name": "Roaming Partner"}
@@ -888,6 +898,9 @@ class Air:
     def cell(self, c):
         self.send({"cell": c})
 
+    def gnss(self, lat, lon):
+        self.send({"gnss": {"lat": lat, "lon": lon}})
+
     def close(self):
         if self.qmdl:
             self.qmdl.close()
@@ -994,6 +1007,13 @@ class Play:
         self.say(f"NAS {'UL' if up else 'DL'}  {what}"
                  f"{' [protected]' if sht else ''}")
         self.wait(0.05)
+
+    # the device elsewhere: its GNSS receiver's fix there; then a wait for
+    # ModemManager, which reads the receiver's NMEA every 30 s
+    def go(self, where, name):
+        self.air.gnss(*where)
+        self.say(f"GNSS  {where[0]:.5f}, {where[1]:.5f} ({name})")
+        self.wait(40)
 
     # the modem on a cell: its QMI and AT answers moved there; its MIB,
     # SIB1 and SI messages heard as it camps
@@ -1231,7 +1251,11 @@ def sc_catcher(p):
 
 def sc_catcher_tail(p):
     """the catcher's own part: from the modem's camping on its cell"""
-    p.camp(FAKE, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
+    sc_catcher_tail_on(p, FAKE)
+
+
+def sc_catcher_tail_on(p, fake):
+    p.camp(fake, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
     p.connect(by_tmsi=True)
     p.first(tau_request(p.ue), sht=1)
     p.nas(False, identity_request(1))
@@ -1399,6 +1423,31 @@ def sc_nr_suci_null(p):
     p.nr_register()
 
 
+def sc_clone(p):
+    """a catcher that copies the home cell's identity: its PLMN and ECI, on a
+    PCI and EARFCN of its own and in a TAC of its own; the IMSI asked for
+    before any authentication, as the catcher does. The home cell heard first
+    (three times), as a cell map would know it"""
+    for _ in range(3):
+        p.camp(HOME)
+        p.wait(2)
+    sc_catcher_tail_on(p, CLONE)
+
+
+def sc_far(p):
+    """the home cell's identity heard 390 km from home: the device at home
+    (its GNSS), the home cell heard three times; then in Lyon, a cell with the
+    home cell's very identity, radio and TAC; then home again"""
+    p.go(PARIS, "home")
+    for _ in range(3):
+        p.camp(HOME)
+        p.wait(2)
+    p.go(LYON, "390 km away")
+    p.camp(dict(HOME, rsrp=-60), note=" (the home cell's identity, in Lyon)")
+    p.go(PARIS, "home")
+    p.camp(HOME)
+
+
 SCENARIOS = {
     "attach": (sc_attach, "nothing"),
     "commute": (sc_commute, "nothing"),
@@ -1414,6 +1463,9 @@ SCENARIOS = {
     "null-cipher": (sc_null_cipher, "null cipher (EEA0), RRC and NAS: High"),
     "imsi-paging": (sc_imsi_paging, "nothing"),
     "roaming": (sc_roaming, "IMSI requested, abroad: Low"),
+    "clone": (sc_clone, "IMSI requested: High if it knows the home PLMN "
+              "(else Low); incomplete SIB (informational)"),
+    "far": (sc_far, "nothing"),
     "nr-attach": (sc_nr_attach, "nothing (it reads no NR)"),
     "nr-catcher": (sc_nr_catcher, "nothing (it reads no NR)"),
     "nr-redirect": (sc_nr_redirect, "the LTE catcher it leads to: IMSI "
