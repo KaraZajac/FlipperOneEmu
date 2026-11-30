@@ -22,8 +22,9 @@ from here, through the device's cell-air.sock (the launcher makes it with
   as TS 38.331 has them) and its 5GS NAS messages (TS 24.501): 5GMM's
   (0xB80A in, 0xB80B out) in the clear, as SCAT reads them;
 - SMS for the modem, in those NAS messages' transport (SMS over SGs on LTE,
-  SMS over NAS on 5G: TS 24.011's CP and RP layers, TS 23.040's TPDUs); and a
-  location server's requests, in theirs (TS 37.355's LPP, UPER);
+  SMS over NAS on 5G: TS 24.011's CP and RP layers, TS 23.040's TPDUs), one
+  a location server's SUPL INIT (OMA's ULP, UPER); and a location server's
+  requests, in theirs (TS 37.355's LPP, UPER);
 - where its GNSS receiver is, for a scenario that takes the device on a
   journey (ModemManager has the fix 30 s on).
 
@@ -946,6 +947,7 @@ SMSC = "+99900000100"
 PINGER = "+99955501234"
 FRIEND = "+99955507788"
 OTA_SERVER = "+99900000200"
+SLP_NUMBER = "+99900000300"
 
 
 def sms_digits(number):
@@ -1013,6 +1015,44 @@ def ota_sms(sender, tar, secured=True, data=b"\xa0\xa4\x00\x00\x02"):
                        pid=0x7f, dcs=0xf6, header=bytes([0x70, 0x00]))
 
 
+# SUPL (OMA's Secure User Plane Location): its client's port (IANA's
+# oma-ulp); NotificationType's privacyOverride
+SUPL_PORT = 7275
+SUPL_PRIVACY_OVERRIDE = 4
+
+
+def supl_init(pos_method=1, notification=SUPL_PRIVACY_OVERRIDE,
+              slp=bytes([10, 0, 0, 42]), session=0x2a2a2a2a):
+    """SUPL INIT (OMA's ULP 2.0, UPER): a location server's (SLP's) session,
+    its ID and IPv4 address; its positioning method (0 A-GPS SET assisted,
+    1 SET based ...); how the user is told (0 not at all, 1 told, 2 and 3
+    asked ... 4 privacy override: as for police and emergency services);
+    proxy mode. Its length first"""
+    b = Bits()
+    b.put(0, 16)                                # length (below)
+    b.put(2, 8).put(0, 8).put(0, 8)             # version 2.0.0
+    b.put(0b01, 2)                              # (no setSessionID) slpSessionID:
+    b.put(session, 32)
+    b.choice(0, 2, ext=True).choice(0, 2)       # slpId: an IPv4 address
+    b.put(int.from_bytes(slp, "big"), 32)
+    b.choice(0, 8, ext=True)                    # msSUPLINIT:
+    b.put(0, 1).put(0b10000, 5)                 # (of its options, notification)
+    b.enum(pos_method, 10, ext=True)
+    b.put(0, 1).put(0b00000, 5)                 # notification: its type alone
+    b.enum(notification, 5, ext=True)
+    b.enum(0, 2)                                # sLPMode: proxy
+    pdu = bytearray(b.bytes())
+    pdu[0:2] = len(pdu).to_bytes(2, "big")
+    return bytes(pdu)
+
+
+def supl_init_sms(sender, ulp):
+    """SMS for the SUPL client: 8-bit data to its port (the UDH's 16-bit
+    application port addressing, IEI 0x05)"""
+    ports = bytes([0x05, 0x04]) + struct.pack(">HH", SUPL_PORT, SUPL_PORT)
+    return sms_deliver(sender, ulp, dcs=0x04, header=ports)
+
+
 def rp_data_mt(ref, smsc, tpdu):
     """RP-DATA, network to MS (TS 24.011 7.3.1.1): its reference, the SMSC
     (the originator), no destination, the TPDU"""
@@ -1047,6 +1087,10 @@ def cp_what(cp):
     tpdu = rp[5 + rp[2]:]
     pid = tpdu[3 + (tpdu[1] + 1) // 2]
     kind = {0x40: ", Type 0", 0x7f: ", SIM data download"}.get(pid, "")
+    ud = tpdu[3 + (tpdu[1] + 1) // 2 + 2 + 7 + 1:]
+    if tpdu[0] & 0x40 and bytes([0x05, 0x04]) + SUPL_PORT.to_bytes(2, "big") \
+            in ud[1:1 + ud[0]]:
+        kind = ", SUPL INIT"
     return f"CP-DATA: RP-DATA: SMS-DELIVER{kind}"
 
 
@@ -1942,6 +1986,17 @@ def sc_nr_location_request(p):
     p.nr_locate(PARIS, every=8, answers=2)
 
 
+def sc_supl_init(p):
+    """a location server asking by SMS that the modem report where it is: a
+    SUPL INIT (OMA SUPL 2.0) to its SUPL client's port, by A-GPS, its user's
+    privacy overridden (as for police or emergency services). Its answer
+    goes over the internet (SUPL over TLS), which the modem's DIAG logs
+    don't carry"""
+    p.camp(HOME)
+    p.wait(2)
+    p.sms(supl_init_sms(SLP_NUMBER, supl_init()))
+
+
 def sc_clone(p):
     """a catcher that copies the home cell's identity: its PLMN and ECI, on a
     PCI and EARFCN of its own and in a TAC of its own; the IMSI asked for
@@ -1997,6 +2052,7 @@ SCENARIOS = {
     "nr-silent-sms": (sc_nr_silent_sms, "nothing (it reads no NR)"),
     "sim-ota": (sc_sim_ota, "nothing (it reads no SMS)"),
     "location-request": (sc_location_request, "nothing (it reads no LPP)"),
+    "supl-init": (sc_supl_init, "nothing (it reads no SMS)"),
     "nr-location-request": (sc_nr_location_request, "nothing (it reads no "
                             "NR)"),
 }

@@ -350,8 +350,8 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       138). The air moves the GNSS: a journey, a cloned cell, for the port's cell map
       (2026-11-30, log 139); LTE's serving cell measured (log 140); NR's SIB2 and SIB5
       (log 141); SMS in NAS, LTE's and 5G's: a silent one, commands for the SIM card
-      (log 142); a location server's LPP requests, the modem's answers (log 143). Not
-      yet: NR's measurement logs, QMI's indications and AT's answers as
+      (log 142); a location server's LPP requests, the modem's answers (log 143), its
+      SUPL INIT by SMS (log 144). Not yet: NR's measurement logs, QMI's indications and AT's answers as
       the cell moves (and on NR), the SMS reaching ModemManager
 - ◐ LoRa (`run --lora`): the module's RP2350 (a second one, its own cluster, flash and
       OTP) on the GPIO header's USB (`1-1.1`, `fo_usb_dev.c`), an SX1262 on its SPI1

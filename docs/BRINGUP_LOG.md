@@ -4682,3 +4682,17 @@ register headers.
        m"), over LTE and over 5G.
      - **Checked.** The 22 scenarios from before give the same bytes as before (DIAG's
        timestamps held at 0), the SMS ones through `Play.wake()` included.
+
+144. **A location server asking by SMS (SUPL INIT).** A location server may ask over the
+     internet instead (OMA's SUPL): its SUPL INIT comes by SMS to the phone's SUPL client
+     (port 7275), the session after it over TLS, which the modem's DIAG logs don't carry.
+     `cell_air.py` encodes a SUPL INIT (ULP 2.0, UPER: the SLP's session and IPv4
+     address, A-GPS SET based, its user's privacy overridden, proxy mode) and sends it
+     as 8-bit data to that port (the UDH's 16-bit application port addressing). The
+     scenario `supl-init`: the idle modem woken, the SMS, its acknowledgements.
+     - pycrate's ULP decodes it as written and encodes it back the same; its TPDU
+       decodes with the port addressing.
+     - Rayhunter 0.13 reads no SMS: nothing. The Rayhunter port's *Location Request*, on
+       the emulated Flipper One: High ("a location server (10.0.0.42) asked by SMS ...
+       by A-GPS, its user's privacy overridden").
+     - **Checked.** The 24 scenarios from before give the same bytes as before.
