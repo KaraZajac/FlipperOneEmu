@@ -331,6 +331,21 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       gps-unmanaged, its NMEA on `ttyUSB1`, a fix where `--gnss` puts it
       (2026-11-28, log 134). Not yet: SMS (QMI's WMS, AT's +CMGS ...), W_DISABLE1#'s
       airplane mode
+- ◐ A detector of cell-site simulators, as EFF's Rayhunter is, with what the Flipper
+      has of its modem besides (research: 2026-11-29). Its DIAG (`ttyUSB0`) as the
+      module's firmware serves it: Qualcomm's framing, its version, build, log masks,
+      its log packets for the codes set; ModemManager leaves the port alone (its
+      Quectel plugin lists it as ignored). The cell's air (`scripts/cell_air.py`, the
+      device's `cell-air.sock`): LTE's RRC (UPER) and NAS, played as both sides,
+      eleven scenarios (an attach, a commute, an IMSI catcher, a flood of rejects,
+      redirects to 2G and 3G, SIB priorities, null ciphering, IMSI paging, roaming),
+      each with what Rayhunter 0.13 makes of it, which its check tool confirms on a
+      capture through the emulated port (`scripts/modem_diag.py`); QMI's and AT's
+      cell the air's (2026-11-29, log 137). Not yet: NR's RRC and 5GS NAS (a 5G SA
+      catcher), measurement logs, QMI's indications as the cell moves, the app
+      itself (its capture beneath Rayhunter's library, detections past Rayhunter's:
+      identity exposure by rejects, unprotected rejects, 5G SA's violations, the
+      cell's place against GNSS)
 - ◐ LoRa (`run --lora`): the module's RP2350 (a second one, its own cluster, flash and
       OTP) on the GPIO header's USB (`1-1.1`, `fo_usb_dev.c`), an SX1262 on its SPI1
       (`sx1262.c`: RadioLib's commands, BUSY, DIO1, time on air), its air a socket

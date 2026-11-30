@@ -4407,3 +4407,104 @@ register headers.
        The regression passes, with this check now part of it: the smoke test
        (41 s), MaskROM (16 s), linux_check (406 s), its U-Boot run (259 s) and
        its LoRa run (210 s).
+
+137. **The modem's DIAG port, and a network to fill it: toward a detector of cell-site
+     simulators.** EFF's Rayhunter finds IMSI catchers from a Qualcomm modem's DIAG logs,
+     the RRC and NAS messages the modem hears and sends. It runs inside cheap hotspots'
+     modems, on `/dev/diag`. The Flipper One's RM520N-GL gives DIAG to Linux as its USB
+     interface 0 (`ttyUSB0`), beside QMI, AT and GNSS, so a Flipper app can see more than
+     a hotspot does. What such an app needs of the emulated modem is now there.
+     - **DIAG** (`rm520n.c`), as the module's firmware serves it:
+       - frames as Qualcomm's: the command and its payload, a CRC-16/X-25 after them
+         (little-endian), 0x7E and 0x7D escaped, a 0x7E after each;
+       - 0x00, the version: 55 bytes, as ModemManager's libqcdm reads it
+         (`DMCmdVersionInfoRsp`), and SCAT; 0x7C, the build's ID
+         (`RM520NGLAAR03A07M4G`, AT+CGMR's); 0x1D, the time;
+       - 0x73, the log masks: each equipment ID's items (the LTE one, 0xB, holds
+         NR's codes too, 0xB800-0xB9FF), a mask set, got, all cleared;
+       - 0x7D, F3 messages' masks, and 0x60, 0x81, 0x82, events' (neither is ever
+         sent); anything else gets 0x13 and the request back, as the firmware's
+         `diag_send_error_rsp`;
+       - log packets (0x10) for the codes whose bits are set, stamped with the
+         modem's time (GPS time, 1.25 ms ticks since 1980-01-06). Frames wait whole
+         for the host (1024 of them, then the oldest goes).
+       The strings and ranges are choices: what a real SDX62 answers is not published.
+     - **ModemManager leaves the port alone.** The research had it holding the port
+       open, so that an app would need a udev rule first. Its source says otherwise for
+       this modem: the Quectel plugin's udev rules tag interface 0 as QCDM, but the
+       plugin does not require QCDM, so `probe_qcdm()` marks the port "QCDM capable but
+       ignored" without sending a byte (`mm-port-probe.c`). The emulator agrees: no
+       DIAG command reaches the model before a client's. `ttyUSB0` is `root:dialout`,
+       and FlipCTL's apps have `dialout`, so an app can read DIAG without root.
+     - **The cell's air**: an `air` chardev on the modem (the launcher's
+       `devices/NAME/cell-air.sock` with `--modem`), JSON lines.
+       - From the air: a log packet (`{"log": {"code", "body"}}`), sent to DIAG's
+         host if its code is on; and the cell the modem is on
+         (`{"cell": {...}}`: PLMN, TAC, cell identity, PCI, EARFCN, NR's channel,
+         signal). QMI's and AT's answers give that cell from then on: the model's
+         constants became its state, the band now the EARFCN's.
+       - To the air: the modem's IMSI and IMEI as it connects, and whether DIAG logs
+         anything, then again as the masks change.
+     - **`scripts/cell_air.py`** plays the network and the modem's side of it (the
+       standard library alone):
+       - LTE's RRC in UPER, as TS 36.331 has them (Rayhunter's copy of its ASN.1,
+         Rel-17): MIB, SIB1, SystemInformation (SIB3, SIB7), Paging,
+         RRCConnectionRequest, Setup and SetupComplete, DL and ULInformationTransfer,
+         SecurityModeCommand and Complete, RRCConnectionRelease and its redirects;
+       - EMM and ESM (TS 24.301): attach, TAU, identity, authentication, security
+         mode, rejects, EMM information; protected as sent once NAS security is on
+         (a MAC, the COUNT, ciphered unless EEA0);
+       - logged as the firmware logs them: LTE RRC OTA (0xB0C0) in version 26,
+         which both Rayhunter and SCAT parse; NAS in the clear (0xB0EC/0xB0ED,
+         0xB0E2/0xB0E3) even when it went ciphered, and as sent (0xB0EA/0xB0EB);
+       - eleven scenarios: an attach, a commute (five cells, TAUs), an IMSI asked
+         for as networks ask, an IMSI catcher (its own TAC, SIB2 alone scheduled, an
+         Identity Request before any authentication, a TAU Reject), a flood of
+         rejects (TAU Reject #9, then attaches by IMSI, unasked, rejected), releases
+         redirecting to GERAN and to UTRA, SIB priorities that put GERAN above LTE,
+         null ciphering (EEA0, NAS's and RRC's), paging by the modem's IMSI,
+         roaming. Each says what Rayhunter 0.13 makes of it (`--list`);
+       - a scenario keeps its own clock (its steps' sum): the radio's frame numbers,
+         and so its bytes, are the same however it is played;
+       - `--qmdl FILE` writes the log packets as a QMDL file, with no emulator.
+     - **Rayhunter, as the judge.** Its check tool, built from EFF's v0.13.0
+       (`cargo build -p rayhunter-check`), decodes every RRC and plain NAS message
+       (`telcom-parser`, `pycrate-rs`); it skips only the "as sent" logs, which it
+       never asks a modem for. Its verdicts: the attach and the commute, nothing; the
+       IMSI asked for as networks ask, an informational event; the catcher, Low
+       ("UE PLMN: Unknown": it knows the home PLMN only on its hotspots, and would say
+       High then) and an incomplete SIB, informational; the flood of rejects,
+       nothing but informational events, since no Identity Request came; the 2G
+       redirect, High; the 3G one, informational; the SIB priorities, High; the null
+       cipher, High twice; the IMSI paging, nothing; roaming, Low. The flood of
+       rejects and the paging are what a better detector should catch.
+     - **From Flipper OS.** `scripts/modem_diag.py` (the standard library alone):
+       `info` (version, build, ranges), and `capture`: the masks set (Rayhunter's 17
+       codes unless told), a line per packet, a QMDL kept, the masks cleared after.
+       - `info`: `version Jan 14 2025 09:27:12 SDX62`, `build RM520NGLAAR03A07M4G`,
+         `ranges 1:0x847 4:0xff7 5:0xff7 7:0xb5e a:0x392 b:0x9ff d:0x207`.
+       - A capture while `cell_air.py` played the catcher, the 2G redirect and the
+         null cipher: 77 packets. Rayhunter's check on it, as on the offline QMDL:
+         Low, High, High, High.
+       - After the commute, `qmicli --nas-get-cell-location-info`: TAC 10785, cell
+         0x1a2d07, EARFCN 3050 (band 7), PCI 305, the commute's last cell.
+     - **Checked.** `linux_check --uboot` (its modem's checks) now also:
+       - `modem_diag.py info`, and no DIAG command before it (ModemManager's none);
+       - a capture with Rayhunter's mask while the catcher, the 2G redirect, the null
+         cipher and the commute play: 114 packets, each as played (the bodies equal,
+         the timestamps aside), and no other;
+       - Rayhunter's verdicts on that capture, when `RAYHUNTER_CHECK` names its check
+         tool;
+       - QMI's cell after.
+       The regression passes: the smoke test (42 s), MaskROM (16 s),
+       linux_check (398 s), its U-Boot run (348 s, with the DIAG checks) and its
+       LoRa run (209 s).
+     - **Not yet:**
+       - NR: its RRC (0xB821) and 5GS NAS (0xB80A ...), and a 5G SA catcher, which
+         Rayhunter cannot see at all;
+       - measurement and cell logs (LTE ML1's 0xB17F, 0xB180, 0xB193; 0xB0C2);
+       - QMI's indications (Network Reject, serving system) and AT's +CEREG as the
+         cell moves; WCDMA, the 3G redirect's other end;
+       - the app: its capture beneath Rayhunter's library, and detections past it.
+       Which log versions a real SDX62 sends is still unknown; a capture from an
+       RM520N-GL on any Linux PC would settle it.

@@ -91,7 +91,11 @@ the module's five interfaces (DIAG, NMEA, two AT ports, QMI): ModemManager regis
 on a network of its own (LTE with an NR cell), NetworkManager's calls on it reach this
 PC's network (IPv4, through passt), its AT ports answer Quectel's commands, its GNSS
 receiver gives a fix where `--gnss` puts it (NMEA on `ttyUSB1`, started as on the device:
-ModemManager's gps-unmanaged), and FlipCTL's 5G Modem page shows it. With `--lora` the
+ModemManager's gps-unmanaged), and FlipCTL's 5G Modem page shows it. Its DIAG port
+(`ttyUSB0`) speaks Qualcomm's diagnostic protocol as the module's firmware does, and logs
+what a program of this PC's plays as the network around it (`scripts/cell_air.py`: LTE's
+RRC and NAS messages, a commute, an IMSI catcher, a 2G redirect ...), which EFF's
+Rayhunter reads as it would a real modem's. With `--lora` the
 LoRa module is on its GPIO header: an RP2350 of its own on the hub's USB 2.0 port 1,
 running Meshtastic's firmware for the Pico 2 (until Flipper's own is published), with an
 SX1262 on its SPI whose air a program of this PC's relays (`scripts/lora_air.py`: other
@@ -185,6 +189,9 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
                                      # which ModemManager registers on its network; its
                                      # calls through passt; --gnss LAT,LON[,ALT]: where
                                      # its GNSS receiver is (Greenwich unless told)
+scripts/cell_air.py -n NAME SCENARIO...  # the network around its modem, as its DIAG logs
+                                     # it (--list: an attach, a commute, an IMSI catcher,
+                                     # a 2G redirect ...); --qmdl FILE: as a QMDL file
 ./flipperoneemu run --linux --lora ...  # ... and the LoRa module on the GPIO header: an
                                      # RP2350 of its own (Meshtastic's firmware for the
                                      # Pico 2: scripts/fetch_lora.py once, or --lora
@@ -389,6 +396,28 @@ scripts/lora_air.py                  # the air, in a terminal of its own (-n NAM
 ./flipperoneemu key run ok           # Send: the bot answers on the channel
 ```
 
+An app that watches the cellular network itself, as EFF's Rayhunter does for cell-site
+simulators, reads the modem's DIAG port (`ttyUSB0`): Qualcomm's diagnostic protocol, its
+log packets of the RRC and NAS messages the modem hears and sends, decrypted NAS among
+them. On the device it is the RM520N-GL's interface 0. ModemManager leaves the port
+alone (its Quectel plugin lists it as ignored), and FlipCTL's apps may open it (its
+`dialout` group). The emulated modem answers the protocol as the module's firmware does;
+what it logs comes from `scripts/cell_air.py`, which plays the network and the modem's
+side of it: an attach, a commute, an IMSI asked for as networks ask, and a cell-site
+simulator's tricks (an IMSI catcher, a flood of rejects, a release to 2G or 3G, 2G given
+priority in the broadcasts, null ciphering, paging by IMSI). `scripts/modem_diag.py` is a
+client of the port for Flipper OS's shell: it sets the log masks (Rayhunter's codes
+unless told) and keeps what comes as a QMDL file, which Rayhunter's check tool reads as it
+would a real modem's (each scenario says what Rayhunter 0.13 makes of it: `--list`).
+
+```sh
+./flipperoneemu run --linux --net --modem --detach
+scripts/cell_air.py --wait catcher null-cipher  # (-n NAME) once a client logs
+# on the device: sudo python3 modem_diag.py capture --seconds 60 --out cap.qmdl
+scripts/cell_air.py --qmdl cap.qmdl catcher  # ... or the QMDL alone, no emulator
+rayhunter-check -p cap.qmdl          # (cargo build -p rayhunter-check, in EFF's source)
+```
+
 ## QEMU patches
 
 | Patch | What |
@@ -431,7 +460,7 @@ scripts/lora_air.py                  # the air, in a terminal of its own (-n NAM
 | `qemu/hw/arm/flipper_one/` | The machine and its devices, linked into QEMU's source tree |
 | `qemu/patches/` | Changes to QEMU itself |
 | `flipperoneemu` | The launcher: run, the window, stop, status, log, cli, console, shot, where, app, key |
-| `scripts/` | Setting up QEMU, fetching the firmware, the window (`fo_gui.py`, `fo_view.py`, `fo_link.py`), the launcher's parts (`fo_app.py`: its `app` command's side in the device), the LoRa module's air and a client of it (`lora_air.py`, `lora_mesh.py`), checks |
+| `scripts/` | Setting up QEMU, fetching the firmware, the window (`fo_gui.py`, `fo_view.py`, `fo_link.py`), the launcher's parts (`fo_app.py`: its `app` command's side in the device), the LoRa module's air and a client of it (`lora_air.py`, `lora_mesh.py`), the modem's cell's air and a DIAG client (`cell_air.py`, `modem_diag.py`), checks |
 | `examples/` | Apps for the Flipper One against its modules, to install with `app install` |
 | `docs/BRINGUP_LOG.md` | What was found on the way, in order |
 | `docs/FIRMWARE_BUGS.md` | Bugs in the MCU firmware and Flipper OS that the emulator turned up |

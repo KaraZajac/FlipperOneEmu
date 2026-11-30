@@ -573,6 +573,105 @@ def sdr_checks(check, con, qlog):
           out[-1:] == ["wlx000ce7464f02:disconnected"], str(out[-2:]))
 
 
+DIAG_SCENARIOS = ["catcher", "redirect-2g", "null-cipher", "commute"]
+
+
+def diag_frames(raw):
+    """a QMDL's log packets (DIAG's frames, unescaped, their CRCs checked):
+    each its code and body, the timestamp dropped"""
+    import modem_diag
+    out = []
+    for part in raw.split(b"\x7e"):
+        data = modem_diag.unframe(part) if part else None
+        if data and data[0] == 0x10 and len(data) >= 16:
+            out.append((int.from_bytes(data[6:8], "little"), data[16:]))
+    return out
+
+
+def diag_checks(check, con, d, qlog):
+    """the modem's DIAG (ttyUSB0), as the RM520N's firmware serves it:
+    scripts/modem_diag.py sent in (the console's: no network here) asks its
+    version, build and log ranges, then logs with Rayhunter's mask while
+    scripts/cell_air.py plays an IMSI catcher, a 2G redirect, a null cipher
+    and a commute; the packets as they were played, none lost; ModemManager
+    sends the port nothing; QMI's cell where the commute ended"""
+    import modem_diag
+    blob = base64.b64encode((ROOT / "scripts" / "modem_diag.py")
+                            .read_bytes()).decode()
+    con.run("rm -f /tmp/diag.b64", 30)
+    for k in range(0, len(blob), 2000):
+        con.run(f"echo {blob[k:k + 2000]} >> /tmp/diag.b64", 30)
+    qmark = len(text_of(qlog))
+    got = con.run("base64 -d /tmp/diag.b64 > /tmp/modem_diag.py && sudo "
+                  "python3 /tmp/modem_diag.py info", 60) or []
+    before = text_of(qlog)[:qmark].count("rm520n: DIAG: command")
+    check("the modem's DIAG (ttyUSB0, modem_diag.py info): its version "
+          "(SDX62), its build (RM520NGLAAR03A07M4G), its log items by "
+          "equipment ID (LTE's and NR's 0xB: 0x9ff); and ModemManager had "
+          "sent it nothing (its Quectel plugin lists the port as ignored)",
+          got == ["version Jan 14 2025 09:27:12 SDX62",
+                  "build RM520NGLAAR03A07M4G",
+                  "ranges 1:0x847 4:0xff7 5:0xff7 7:0xb5e a:0x392 b:0x9ff "
+                  "d:0x207"] and before == 0, f"{got} {before}")
+    con.send("sudo python3 /tmp/modem_diag.py capture --seconds 75 --out "
+             "/tmp/cap.qmdl > /tmp/cap.log 2>&1 &")
+    air = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "cell_air.py"), "-n", d.name,
+         "--wait"] + DIAG_SCENARIOS, capture_output=True, text=True,
+        timeout=300)
+    (d / "cell-air.log").write_text(air.stdout + air.stderr)
+    st.until(lambda: "captured" in "".join(
+        con.run("tail -1 /tmp/cap.log", 30) or []), 150)
+    log = con.run("grep -v '^log ' /tmp/cap.log; grep -c '^log ' "
+                  "/tmp/cap.log; grep -E 'Identity Request|TAU Reject|EEA0|"
+                  "PCI 37 ' /tmp/cap.log | sort | uniq -c", 60) or []
+    b64 = con.run("base64 -w 2000 /tmp/cap.qmdl", 60) or []
+    try:
+        raw = base64.b64decode("".join(b64))
+    except ValueError:
+        raw = b""
+    live = diag_frames(raw)
+    (d / "cap.qmdl").write_bytes(raw)
+    played = d / "played.qmdl"
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "cell_air.py"),
+                    "--qmdl", str(played)] + DIAG_SCENARIOS,
+                   stdout=subprocess.DEVNULL)
+    want = [f for f in diag_frames(played.read_bytes())
+            if f[0] in modem_diag.RAYHUNTER]
+    check("... logs with Rayhunter's mask while cell_air.py plays an IMSI "
+          "catcher (its Identity Request, TAU Reject #15), a 2G redirect, a "
+          "null cipher (EEA0) and a commute: every packet of the codes on, "
+          "as played (LTE RRC v26, NAS in the clear), and no other",
+          air.returncode == 0 and len(want) > 100 and live == want and
+          log[:1] == ["logging 17 codes"], f"{len(live)} of {len(want)}, "
+          f"{log}, air {air.returncode}")
+    # ... and Rayhunter's own verdicts on the capture, if its check tool is
+    # here (RAYHUNTER_CHECK: rayhunter-check, cargo's, from EFF's source)
+    tool = os.environ.get("RAYHUNTER_CHECK")
+    if tool and os.access(tool, os.X_OK):
+        rh = subprocess.run([tool, "-p", str(d / "cap.qmdl")],
+                            capture_output=True, text=True, timeout=120)
+        warn = re.findall(r"WARNING \(Severity: (\w+)\) - \S+ \S+ \S+ "
+                          r"([^(]+?) \(", rh.stdout + rh.stderr)
+        check("... Rayhunter's check on the capture (RAYHUNTER_CHECK): the "
+              "catcher's IMSI request Low (it knows no home PLMN), the 2G "
+              "redirect High, the null cipher High (NAS's, RRC's)",
+              [w[0] for w in warn] == ["Low", "High", "High", "High"] and
+              "Detected 2G downgrade" in warn[1][1] and
+              "null cipher" in warn[2][1] + warn[3][1], str(warn))
+    else:
+        print("      (Rayhunter's verdicts not checked: no RAYHUNTER_CHECK)")
+    cell = con.run("sudo qmicli -p -d /dev/cdc-wdm0 "
+                   "--nas-get-cell-location-info | grep -E 'Tracking Area "
+                   "Code|Physical Cell ID|EUTRA Absolute' | xargs", 60) or []
+    check("... and the modem's cell, as QMI gives it, the commute's last "
+          "(TAC 10785, PCI 305, EARFCN 3050: band 7)",
+          cell == ["Tracking Area Code: 10785 EUTRA Absolute RF Channel "
+                   "Number: 3050 (E-UTRA band 7: 2600) Physical Cell ID: 305"],
+          str(cell))
+    return live
+
+
 def lora_checks(check, d):
     """the LoRa module on the GPIO header (run --lora): its own RP2350 with
     Meshtastic's firmware for the Pico 2, an SX1262 on its SPI, and the air
@@ -1629,6 +1728,7 @@ def uboot_checks(check, d, out, port, net):
           ",5128.676400,N,00000.087600,W,1,08," in fix[0] and
           fix[1].startswith("$GPRMC,") and ",A,5128.676400,N," in fix[1],
           str(gnss))
+    diag_checks(check, con, d, qlog)
     if net:
         # ... its data (the launcher's -nic passt,model=rm520n): a call
         # (WDS's Start Network) on a gsm connection of NetworkManager's, raw

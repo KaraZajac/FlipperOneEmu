@@ -1,0 +1,1025 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026, Kara Zajac
+# SPDX-License-Identifier: BSD-3-Clause
+"""The cell's air for an emulated Flipper One's 5G modem (run --modem): the
+network around the RM520N-GL, as the modem's DIAG logs it.
+
+The modem's model (rm520n.c) serves Qualcomm's DIAG on its interface 0
+(ttyUSB0) as the module's firmware does: it answers a client's requests and
+sends it the log packets whose codes it turned on. What those carry comes
+from here, through the device's cell-air.sock (the launcher makes it with
+--modem):
+- the LTE RRC messages the modem hears and sends (0xB0C0, log version 26:
+  UPER, as TS 36.331 has them);
+- its NAS messages (TS 24.301): EMM's (0xB0EC in, 0xB0ED out) and ESM's
+  (0xB0E2, 0xB0E3) in the clear, as the firmware logs them even when they
+  went ciphered; and, once security is on, as sent (0xB0EA/0xB0EB,
+  0xB0E0/0xB0E1);
+- the cell it is on, which the model's QMI and AT answers give from then on.
+
+A scenario plays both sides, the network's and the modem's (what it would
+answer). Some are a network as it should be (an attach, a commute, an IMSI
+asked for as networks ask), some a cell-site simulator's tricks: an IMSI
+asked for before any authentication, a release to 2G or 3G, broadcast
+priorities that push to 2G, null ciphering, a flood of rejects, paging by
+IMSI. Each says what Rayhunter (0.13) makes of it (--list).
+
+--qmdl FILE writes a scenario's log packets as a QMDL file instead (DIAG's
+frames, as the modem would send them), for Rayhunter's check tool, SCAT or
+QCSuper, with no emulator at all.
+
+usage: scripts/cell_air.py [-n NAME] [--wait] [--repeat N] SCENARIO...
+       scripts/cell_air.py --qmdl FILE SCENARIO...
+       scripts/cell_air.py --list
+
+Standard library only.
+"""
+
+import argparse
+import hashlib
+import json
+import pathlib
+import random
+import select
+import socket
+import struct
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# the cells: the home network's (the model's own, as it starts: MCC 001,
+# MNC 01, the ITU's test network), its neighbours, a stranger's
+HOME = {"mcc": 1, "mnc": 1, "tac": 10783, "eci": 0x01a2b03, "pci": 101,
+        "earfcn": 1850, "nr_arfcn": 636666, "rsrp": -78, "rsrq": -9,
+        "rssi": -65, "snr": 18, "name": "FlipperOneEmu"}
+STREET = [dict(HOME, eci=0x01a2b04, pci=102, rsrp=-84, rsrq=-10, rssi=-70,
+               snr=14),
+          dict(HOME, tac=10784, eci=0x01a2c01, pci=211, earfcn=6300,
+               nr_arfcn=0, rsrp=-91, rsrq=-11, rssi=-76, snr=9),
+          dict(HOME, tac=10784, eci=0x01a2c02, pci=212, earfcn=6300,
+               nr_arfcn=0, rsrp=-88, rsrq=-10, rssi=-73, snr=11),
+          dict(HOME, tac=10785, eci=0x01a2d07, pci=305, earfcn=3050,
+               rsrp=-80, rsrq=-9, rssi=-66, snr=16)]
+# a cell-site simulator's: the home network's PLMN and name, a TAC of its
+# own, loud (near), no NR beside it
+FAKE = {"mcc": 1, "mnc": 1, "tac": 4242, "eci": 0x0000a01, "pci": 37,
+        "earfcn": 1650, "nr_arfcn": 0, "rsrp": -52, "rsrq": -6, "rssi": -40,
+        "snr": 27, "name": "FlipperOneEmu"}
+ABROAD = {"mcc": 1, "mnc": 2, "tac": 300, "eci": 0x0b00301, "pci": 150,
+          "earfcn": 3100, "nr_arfcn": 0, "rsrp": -86, "rsrq": -11,
+          "rssi": -72, "snr": 10, "name": "Roaming Partner"}
+
+# DIAG's log codes
+LOG_LTE_RRC = 0xB0C0
+EMM_IN, EMM_OUT, EMM_SEC_IN, EMM_SEC_OUT = 0xB0EC, 0xB0ED, 0xB0EA, 0xB0EB
+ESM_IN, ESM_OUT, ESM_SEC_IN, ESM_SEC_OUT = 0xB0E2, 0xB0E3, 0xB0E0, 0xB0E1
+
+# 0xB0C0's version 26: its PDU numbers (channels)
+RRC_VERSION = 26
+BCCH_BCH, BCCH_DL_SCH, PCCH, DL_CCCH, DL_DCCH, UL_CCCH, UL_DCCH = \
+    1, 3, 7, 8, 9, 10, 11
+CHANNEL = {BCCH_BCH: "BCCH-BCH", BCCH_DL_SCH: "BCCH-DL-SCH", PCCH: "PCCH",
+           DL_CCCH: "DL-CCCH", DL_DCCH: "DL-DCCH", UL_CCCH: "UL-CCCH",
+           UL_DCCH: "UL-DCCH"}
+
+
+def lte_band(earfcn):
+    """an LTE channel's band (TS 36.101's downlink EARFCNs, the common ones)"""
+    for lo, hi, band in ((0, 599, 1), (600, 1199, 2), (1200, 1949, 3),
+                         (1950, 2399, 4), (2400, 2649, 5), (2750, 3449, 7),
+                         (3450, 3799, 8), (5010, 5179, 12), (6150, 6449, 20),
+                         (9210, 9659, 28), (37750, 38249, 38),
+                         (38650, 39649, 40), (39650, 41589, 41)):
+        if lo <= earfcn <= hi:
+            return band
+    return 1
+
+
+# ------------------------------------------------------------ LTE RRC (UPER)
+
+class Bits:
+    """an unaligned PER (UPER, X.691) encoding, bit by bit"""
+
+    def __init__(self):
+        self.v = 0
+        self.n = 0
+
+    def put(self, value, width):
+        assert width == 0 and value == 0 or 0 <= value < 1 << width, \
+            (value, width)
+        self.v = self.v << width | value
+        self.n += width
+        return self
+
+    def bool(self, b):
+        return self.put(1 if b else 0, 1)
+
+    def int(self, value, lo, hi):
+        """a constrained whole number (and a SEQUENCE OF's size)"""
+        assert lo <= value <= hi, (value, lo, hi)
+        return self.put(value - lo, (hi - lo).bit_length())
+
+    def enum(self, index, count, ext=False):
+        """an ENUMERATED's (or a CHOICE's) index, its extension bit first
+        if it has an extension marker (always 0: a root's)"""
+        if ext:
+            self.put(0, 1)
+        return self.put(index, (count - 1).bit_length())
+
+    choice = enum
+
+    def octets(self, data):
+        """an OCTET STRING with no size constraint: its length, then it"""
+        if len(data) < 128:
+            self.put(len(data), 8)
+        else:
+            self.put(0b10 << 14 | len(data), 16)
+        for byte in data:
+            self.put(byte, 8)
+        return self
+
+    def bytes(self):
+        """the message, padded to an octet (an empty one: one octet)"""
+        n = max(8, (self.n + 7) // 8 * 8)
+        return (self.v << (n - self.n)).to_bytes(n // 8, "big")
+
+
+def plmn_identity(b, c):
+    b.bool(True)                                # (its MCC, present)
+    for d in f"{c['mcc']:03d}":
+        b.int(int(d), 0, 9)
+    mnc = f"{c['mnc']:0{c.get('mnc_digits', 2)}d}"
+    b.int(len(mnc), 2, 3)
+    for d in mnc:
+        b.int(int(d), 0, 9)
+
+
+def mib(sfn):
+    """BCCH-BCH's MasterInformationBlock: 20 MHz, its frame number"""
+    b = Bits()
+    b.enum(5, 6)                                # dl-Bandwidth: n100
+    b.enum(0, 2).enum(2, 4)                     # phich: normal, one
+    b.put(sfn >> 2 & 0xff, 8)                   # systemFrameNumber
+    b.int(0, 0, 31)                             # schedulingInfoSIB1-BR-r13
+    b.bool(False)                               # systemInfoUnchanged-BR-r15
+    b.choice(0, 2).put(0, 2)                    # partEARFCN-17: spare
+    b.put(0, 1)                                 # spare
+    return b.bytes()
+
+
+# SIB-Type's indices (sibType3 0 ...); an SI message's periodicity (rf8 0,
+# rf16 1, rf32 2, rf64 3 ...): SIB2 in the first, always
+SIB3, SIB5, SIB6, SIB7 = 0, 2, 3, 4
+SCHED_FULL = ((1, ()), (2, (SIB3,)), (3, (SIB5,)))
+SCHED_SIB2_ONLY = ((1, ()),)
+
+
+def sib1(c, sched=SCHED_FULL, tag=3, csg=False):
+    """BCCH-DL-SCH's SystemInformationBlockType1: the cell's PLMN, TAC and
+    identity, its SI messages' schedule"""
+    b = Bits()
+    b.choice(0, 2).choice(1, 2)                 # c1: its SIB1
+    b.put(0b000, 3)                             # (no p-Max, TDD, extension)
+    b.put(0, 1)                                 # cellAccessRelatedInfo:
+    b.int(1, 1, 6)                              # (no CSG identity) a PLMN
+    plmn_identity(b, c)
+    b.enum(1, 2)                                # notReserved
+    b.put(c["tac"], 16)
+    b.put(c["eci"], 28)
+    b.enum(1, 2)                                # cellBarred: notBarred
+    b.enum(0, 2)                                # intraFreqReselection: allowed
+    b.bool(csg)                                 # csg-Indication
+    b.put(0, 1)                                 # cellSelectionInfo:
+    b.int(-64, -70, -22)                        # q-RxLevMin, -128 dBm
+    b.int(lte_band(c["earfcn"]), 1, 64)         # freqBandIndicator
+    b.int(len(sched), 1, 32)                    # schedulingInfoList
+    for period, sibs in sched:
+        b.enum(period, 7)
+        b.int(len(sibs), 0, 31)
+        for t in sibs:
+            b.enum(t, 16, ext=True)
+    b.enum(3, 7)                                # si-WindowLength: ms10
+    b.int(tag, 0, 31)                           # systemInfoValueTag
+    return b.bytes()
+
+
+def sib3(priority=5):
+    """SIB3: the serving frequency's reselection priority among them"""
+    def enc(b):
+        b.put(0, 1)                             # (no extension)
+        b.put(0, 1).enum(4, 16)                 # q-Hyst dB4
+        b.put(1, 1)                             # servingFreqInfo:
+        b.int(10, 0, 31)                        # s-NonIntraSearch
+        b.int(6, 0, 31)                         # threshServingLow
+        b.int(priority, 0, 7)                   # cellReselectionPriority
+        b.put(0b0110, 4)                        # intraFreq: (s-IntraSearch,
+        b.int(-64, -70, -22)                    # allowedMeasBandwidth)
+        b.int(20, 0, 31)                        # s-IntraSearch
+        b.enum(3, 6)                            # mbw50
+        b.bool(True)                            # presenceAntennaPort1
+        b.put(0b01, 2)                          # neighCellConfig
+        b.int(1, 0, 7)                          # t-ReselectionEUTRA
+    return 1, enc
+
+
+def sib7(priority, arfcn=512):
+    """SIB7: GERAN's carriers (DCS 1800, from @arfcn) and their priority"""
+    def enc(b):
+        b.put(0, 1)                             # (no extension)
+        b.put(0b01, 2)                          # (no SF; its carriers)
+        b.int(2, 0, 7)                          # t-ReselectionGERAN
+        b.int(1, 1, 16)
+        b.put(0, 1)                             # CarrierFreqsInfoGERAN:
+        b.int(arfcn, 0, 1023)                   # startingARFCN
+        b.enum(0, 2)                            # dcs1800
+        b.choice(1, 3)                          # equallySpacedARFCNs:
+        b.int(1, 1, 8).int(3, 0, 31)            # 1 apart, 3 more
+        b.put(0b10, 2)                          # commonInfo: its priority
+        b.int(priority, 0, 7)
+        b.put(0xff, 8)                          # ncc-Permitted
+        b.int(10, 0, 45)                        # q-RxLevMin
+        b.int(8, 0, 31).int(4, 0, 31)           # threshX-High, threshX-Low
+    return 5, enc
+
+
+def system_information(*sibs):
+    """BCCH-DL-SCH's SystemInformation: its SIBs (an index in
+    sib-TypeAndInfo, sib2 0 ... sib7 5; its encoder)"""
+    b = Bits()
+    b.choice(0, 2).choice(0, 2)                 # c1: systemInformation
+    b.choice(0, 2)                              # systemInformation-r8
+    b.put(0, 1)                                 # (no extension)
+    b.int(len(sibs), 1, 32)
+    for index, enc in sibs:
+        b.choice(index, 10, ext=True)
+        enc(b)
+    return b.bytes()
+
+
+def paging(records):
+    """PCCH's Paging: each record ("s-tmsi", MMEC, M-TMSI) or ("imsi",
+    DIGITS), the PS domain's"""
+    b = Bits()
+    b.choice(0, 2)                              # c1 (paging, its one)
+    b.put(0b1000, 4)                            # (its pagingRecordList alone)
+    b.int(len(records), 1, 16)
+    for r in records:
+        b.put(0, 1)                             # (no extension)
+        if r[0] == "s-tmsi":
+            b.choice(0, 2, ext=True).put(r[1], 8).put(r[2], 32)
+        else:
+            b.choice(1, 2, ext=True).int(len(r[1]), 6, 21)
+            for d in r[1]:
+                b.int(int(d), 0, 9)
+        b.enum(0, 2)                            # cn-Domain: ps
+    return b.bytes()
+
+
+def connection_request(rng, s_tmsi=None, cause=3):
+    """UL-CCCH's RRCConnectionRequest (establishmentCause: 2 mt-Access,
+    3 mo-Signalling, 4 mo-Data), by S-TMSI or a random value"""
+    b = Bits()
+    b.choice(0, 2).choice(1, 2)                 # c1: rrcConnectionRequest
+    b.choice(0, 2)                              # its r8
+    if s_tmsi:
+        b.choice(0, 2).put(s_tmsi[0], 8).put(s_tmsi[1], 32)
+    else:
+        b.choice(1, 2).put(rng.getrandbits(40), 40)
+    b.enum(cause, 8)
+    b.put(0, 1)                                 # spare
+    return b.bytes()
+
+
+def connection_setup(tid=0):
+    """DL-CCCH's RRCConnectionSetup: SRB1 with its defaults, the MAC's"""
+    b = Bits()
+    b.choice(0, 2).choice(3, 4)                 # c1: rrcConnectionSetup
+    b.int(tid, 0, 3)
+    b.choice(0, 2).choice(0, 8)                 # its r8
+    b.put(0, 1)                                 # (no extension)
+    b.put(0, 1)                                 # radioResourceConfigDedicated:
+    b.put(0b100100, 6)                          # its SRBs, its MAC's
+    b.int(1, 1, 2)
+    b.put(0, 1).put(0b11, 2)                    # SRB-ToAddMod:
+    b.int(1, 1, 2)                              # SRB1
+    b.choice(1, 2).choice(1, 2)                 # RLC's, its channel's: default
+    b.choice(1, 2)                              # mac-MainConfig: default
+    return b.bytes()
+
+
+def dl_dcch(index, body):
+    b = Bits()
+    b.choice(0, 2).choice(index, 16)
+    body(b)
+    return b.bytes()
+
+
+def ul_dcch(index, body):
+    b = Bits()
+    b.choice(0, 2).choice(index, 16)
+    body(b)
+    return b.bytes()
+
+
+def setup_complete(nas, tid=0):
+    """UL-DCCH's RRCConnectionSetupComplete, its first NAS message"""
+    def body(b):
+        b.int(tid, 0, 3)
+        b.choice(0, 2).choice(0, 4)             # its r8
+        b.put(0b00, 2)                          # (no registeredMME, extension)
+        b.int(1, 1, 6)                          # selectedPLMN-Identity
+        b.octets(nas)
+    return ul_dcch(4, body)
+
+
+def dl_information(nas, tid=0):
+    """DL-DCCH's DLInformationTransfer, a NAS message"""
+    def body(b):
+        b.int(tid, 0, 3)
+        b.choice(0, 2).choice(0, 4)             # its r8
+        b.put(0, 1)                             # (no extension)
+        b.choice(0, 3).octets(nas)              # dedicatedInfoNAS
+    return dl_dcch(1, body)
+
+
+def ul_information(nas):
+    """UL-DCCH's ULInformationTransfer, a NAS message"""
+    def body(b):
+        b.choice(0, 2).choice(0, 4)             # its r8
+        b.put(0, 1)
+        b.choice(0, 3).octets(nas)
+    return ul_dcch(9, body)
+
+
+def security_mode_command(eea, eia, tid=0):
+    """DL-DCCH's SecurityModeCommand: AS security's algorithms (EEA0-3,
+    EIA0-3)"""
+    def body(b):
+        b.int(tid, 0, 3)
+        b.choice(0, 2).choice(0, 4)             # its r8
+        b.put(0, 1)                             # (no extension)
+        b.put(0, 1)                             # securityConfigSMC:
+        b.enum(eea, 8, ext=True).enum(eia, 8, ext=True)
+    return dl_dcch(6, body)
+
+
+def security_mode_complete(tid=0):
+    def body(b):
+        b.int(tid, 0, 3)
+        b.choice(0, 2)                          # its r8
+        b.put(0, 1)
+    return ul_dcch(5, body)
+
+
+def connection_release(cause=1, redirect=None, tid=0):
+    """DL-DCCH's RRCConnectionRelease (releaseCause: 0 loadBalancingTAU-
+    required, 1 other); @redirect ("eutra", EARFCN), ("geran", ARFCN, DCS
+    1800's) or ("utra-fdd", UARFCN): where to go"""
+    def body(b):
+        b.int(tid, 0, 3)
+        b.choice(0, 2).choice(0, 4)             # its r8
+        b.put(1 if redirect else 0, 1).put(0b00, 2)
+        b.enum(cause, 4)
+        if not redirect:
+            return
+        kind, ch = redirect
+        if kind == "eutra":
+            b.choice(0, 6, ext=True).int(ch, 0, 65535)
+        elif kind == "geran":
+            b.choice(1, 6, ext=True).int(ch, 0, 1023).enum(0, 2)
+            b.choice(0, 3).int(0, 0, 31)        # (no more ARFCNs)
+        else:
+            b.choice(2, 6, ext=True).int(ch, 0, 16383)
+    return dl_dcch(5, body)
+
+
+# ------------------------------------------------------------- NAS (EPS)
+
+def bcd_plmn(mcc, mnc, digits=2):
+    m, n = f"{mcc:03d}", f"{mnc:0{digits}d}"
+    n3 = int(n[2]) if digits == 3 else 0xf
+    return bytes([int(m[1]) << 4 | int(m[0]), n3 << 4 | int(m[2]),
+                  int(n[1]) << 4 | int(n[0])])
+
+
+def mobile_identity(digits, kind):
+    """a mobile identity of digits (TS 24.008 10.5.1.4; its type: 1 IMSI, 2
+    IMEI, 3 IMEISV; EPS mobile identity's IMSI the same), length first"""
+    d = [int(x) for x in digits]
+    odd = len(d) % 2
+    out = [d[0] << 4 | odd << 3 | kind]
+    rest = d[1:] + ([] if odd else [0xf])
+    out += [rest[i + 1] << 4 | rest[i] for i in range(0, len(rest), 2)]
+    return bytes([len(out)] + out)
+
+
+def imsi_identity(imsi):
+    return mobile_identity(imsi, 1)
+
+
+class UE:
+    """the modem's side: its IMSI, its GUTI (MCC/MNC, MME group and code,
+    M-TMSI), its NAS security context"""
+
+    def __init__(self, imsi, rng):
+        self.imsi = imsi
+        self.rng = rng
+        self.mmegi, self.mmec = 0x8001, 0x01
+        self.mtmsi = 0xc0ffee01
+        self.guti_known = True                  # (attached before)
+        self.ksi = 1
+        self.secure = None                      # (EEA, EIA) once NAS security
+        self.ul = self.dl = 0                   # NAS COUNTs
+        self.key = bytes(rng.getrandbits(8) for _ in range(32))
+
+    def guti(self):
+        return bytes([11, 0xf6]) + bcd_plmn(1, 1) + struct.pack(
+            ">HBI", self.mmegi, self.mmec, self.mtmsi)
+
+    def identity(self):
+        return self.guti() if self.guti_known else imsi_identity(self.imsi)
+
+    def new_guti(self):
+        self.mtmsi = self.rng.getrandbits(32) | 0xc0000000
+        self.guti_known = True
+
+
+UE_CAPABILITY = bytes([2, 0xf0, 0x70])          # EEA0-3, EIA1-3
+
+
+def attach_request(ue):
+    pdn = bytes([0x02, 0x01, 0xd0, 0x11])       # ESM: PDN CONNECTIVITY
+    ksi = ue.ksi if ue.guti_known else 7        # (IPv4, initial)
+    return (bytes([0x07, 0x41, ksi << 4 | 1]) + ue.identity() +
+            UE_CAPABILITY + struct.pack(">H", len(pdn)) + pdn), pdn
+
+
+def attach_accept(ue, c):
+    bearer = bytes([0x52, 0x01, 0xc1, 1, 9, 9, 8]) + b"internet" + \
+        bytes([5, 1, 10, 0, 0, 2])              # ESM: ACTIVATE DEFAULT EPS
+    tai = bytes([6, 0]) + bcd_plmn(c["mcc"], c["mnc"]) + \
+        struct.pack(">H", c["tac"])             # BEARER CONTEXT REQUEST
+    ue.new_guti()
+    return (bytes([0x07, 0x42, 0x01, 0x49]) + tai +
+            struct.pack(">H", len(bearer)) + bearer + b"\x50" + ue.guti()), \
+        bearer
+
+
+def attach_complete():
+    accept = bytes([0x52, 0x00, 0xc2])          # ESM: ... ACCEPT
+    return bytes([0x07, 0x43]) + struct.pack(">H", len(accept)) + accept, \
+        accept
+
+
+def attach_reject(cause):
+    return bytes([0x07, 0x44, cause])
+
+
+def identity_request(kind=1):
+    """(its type: 1 IMSI, 2 IMEI, 3 IMEISV)"""
+    return bytes([0x07, 0x55, kind])
+
+
+def identity_response(ue, kind=1):
+    """(the modem's IMEI, or IMEISV: the model's, its software version 01)"""
+    digits = {1: ue.imsi, 2: "866758040612340", 3: "8667580406123401"}[kind]
+    return bytes([0x07, 0x56]) + mobile_identity(digits, kind)
+
+
+def authentication_request(ue):
+    rand = bytes(ue.rng.getrandbits(8) for _ in range(16))
+    autn = bytes(ue.rng.getrandbits(8) for _ in range(16))
+    return bytes([0x07, 0x52, ue.ksi]) + rand + bytes([16]) + autn
+
+
+def authentication_response(ue):
+    return bytes([0x07, 0x53, 8]) + bytes(ue.rng.getrandbits(8)
+                                         for _ in range(8))
+
+
+def security_mode_command_nas(ue, eea, eia):
+    return bytes([0x07, 0x5d, eea << 4 | eia, ue.ksi]) + UE_CAPABILITY
+
+
+def security_mode_complete_nas():
+    return bytes([0x07, 0x5e])
+
+
+def tau_request(ue):
+    return bytes([0x07, 0x48, ue.ksi << 4 | 0]) + ue.guti()
+
+
+def tau_accept(ue, c):
+    ue.new_guti()
+    tai = bytes([0x54, 6, 0]) + bcd_plmn(c["mcc"], c["mnc"]) + \
+        struct.pack(">H", c["tac"])
+    return bytes([0x07, 0x49, 0x00, 0x5a, 0x49, 0x50]) + ue.guti() + tai
+
+
+def tau_reject(cause):
+    return bytes([0x07, 0x4b, cause])
+
+
+def emm_information(name):
+    full = bytes([0x80 | 0x00]) + name.encode()  # (GSM default: as 8-bit)
+    return bytes([0x07, 0x61, 0x43, len(full)]) + full
+
+
+def protect(ue, pdu, sht, up):
+    """a NAS message as sent: its security header (1 integrity, 2 and
+    ciphered, 3 a new context's: SMC, 4 ciphered, a new context's), a MAC,
+    the COUNT's low byte, the message (ciphered unless EEA0)"""
+    count = ue.ul if up else ue.dl
+    body = pdu
+    if sht in (2, 4) and ue.secure and ue.secure[0]:
+        stream = hashlib.sha256(ue.key + struct.pack(">I?", count, up))
+        body = bytes(a ^ b for a, b in zip(pdu, stream.digest() * 8))
+    mac = hashlib.sha256(ue.key + bytes([count & 0xff]) + body).digest()[:4]
+    if up:
+        ue.ul += 1
+    else:
+        ue.dl += 1
+    return bytes([sht << 4 | 7]) + mac + bytes([count & 0xff]) + body
+
+
+EMM_NAMES = {0x41: "Attach Request", 0x42: "Attach Accept",
+             0x43: "Attach Complete", 0x44: "Attach Reject",
+             0x45: "Detach Request", 0x48: "TAU Request",
+             0x49: "TAU Accept", 0x4b: "TAU Reject",
+             0x52: "Authentication Request",
+             0x53: "Authentication Response", 0x55: "Identity Request",
+             0x56: "Identity Response", 0x5d: "Security Mode Command",
+             0x5e: "Security Mode Complete", 0x61: "EMM Information"}
+
+
+# ---------------------------------------------------------------- the air
+
+class Air:
+    """the device's cell-air.sock; or, with @qmdl, a QMDL file of the log
+    packets (DIAG's frames, as the model would send them)"""
+
+    def __init__(self, path=None, qmdl=None):
+        self.qmdl = open(qmdl, "wb") if qmdl else None
+        self.modem = {"imsi": "001010123456789"}
+        self.logging = bool(qmdl)
+        self.buf = b""
+        self.s = None
+        if path:
+            self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.s.connect(str(path))
+            self.poll(3)
+
+    def poll(self, timeout=0.0):
+        """the model's lines: its identities, whether DIAG logs"""
+        end = time.monotonic() + timeout
+        while self.s:
+            r, _, _ = select.select([self.s], [], [],
+                                    max(0, end - time.monotonic()))
+            if not r:
+                return
+            data = self.s.recv(4096)
+            if not data:
+                sys.exit("cell_air: the modem's side has gone")
+            self.buf += data
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if "modem" in msg:
+                    self.modem.update(msg["modem"])
+                    self.logging = bool(msg["modem"].get("logging"))
+                if "diag" in msg:
+                    self.logging = bool(msg["diag"].get("logging"))
+            if "modem" in self.modem and time.monotonic() >= end:
+                return
+
+    def wait_logging(self):
+        while not self.logging:
+            self.poll(1)
+
+    def send(self, msg):
+        if self.s:
+            self.s.sendall((json.dumps(msg) + "\n").encode())
+            self.poll()
+
+    def log(self, code, body):
+        if self.qmdl:
+            self.qmdl.write(diag_frame(log_packet(code, body)))
+        self.send({"log": {"code": code, "body": body.hex()}})
+
+    def cell(self, c):
+        self.send({"cell": c})
+
+    def close(self):
+        if self.qmdl:
+            self.qmdl.close()
+        if self.s:
+            self.s.close()
+
+
+def crc_x25(data):
+    c = 0xffff
+    for byte in data:
+        c ^= byte
+        for _ in range(8):
+            c = (c >> 1) ^ 0x8408 if c & 1 else c >> 1
+    return c ^ 0xffff
+
+
+def diag_frame(payload):
+    """a DIAG frame: the payload, its CRC-16/X-25, escaped, 0x7E"""
+    raw = payload + struct.pack("<H", crc_x25(payload))
+    return raw.replace(b"\x7d", b"\x7d\x5d").replace(b"\x7e", b"\x7d\x5e") + \
+        b"\x7e"
+
+
+def diag_time():
+    us = int(time.time() * 1e6) - (315964800 - 18) * 1000000
+    return (us // 1250) << 16 | (us % 1250) * 40960 // 1000
+
+
+def log_packet(code, body):
+    return struct.pack("<BBHHHQ", 0x10, 0, 12 + len(body), 12 + len(body),
+                       code, diag_time()) + body
+
+
+class Play:
+    """a scenario's state: the air, the cell, the modem's side, the time"""
+
+    def __init__(self, air, quiet=False, fast=False):
+        self.air = air
+        self.rng = random.Random(1)
+        self.ue = UE(air.modem.get("imsi", "001010123456789"), self.rng)
+        self.c = dict(HOME)
+        self.quiet = quiet
+        self.fast = fast
+        self.clock = 0.0                        # (the scenario's own: what
+        self.connected = False                  # its steps took, played or
+                                                # not, so its bytes the same)
+
+    def say(self, line):
+        if not self.quiet:
+            print(f"{self.clock:7.2f}  {line}", flush=True)
+
+    def wait(self, s):
+        self.clock += s
+        if not self.fast:
+            end = time.monotonic() + s
+            while time.monotonic() < end:
+                self.air.poll(min(0.2, max(0, end - time.monotonic())))
+
+    def sfn(self):
+        """the radio's frame and subframe, by the scenario's clock"""
+        ms = int(self.clock * 1000)
+        return ms // 10 % 1024, ms % 10
+
+    # RRC: a message on a channel, as 0xB0C0 logs it (version 26)
+    def rrc(self, channel, pdu, what):
+        sfn, sub = self.sfn()
+        bearer = 1 if channel in (DL_DCCH, UL_DCCH) else 0
+        body = struct.pack("<BBBBBBHIHBIH", RRC_VERSION, 15, 0x70, 15, 0x70,
+                           bearer, self.c["pci"], self.c["earfcn"],
+                           sfn << 4 | sub, channel, 0, len(pdu)) + pdu
+        self.air.log(LOG_LTE_RRC, body)
+        self.say(f"RRC {CHANNEL[channel]:11} {what}")
+        self.wait(0.03)
+
+    def nas_log(self, code, pdu):
+        self.air.log(code, bytes([1, 9, 5, 0]) + pdu)
+
+    # NAS: an EMM message, plain in its log, as sent (protected once NAS
+    # security is on) in its RRC message and its own log; an ESM message
+    # inside, logged too
+    def nas(self, up, pdu, esm=None, sht=None, rrc=None,
+            label="RRCConnectionSetupComplete"):
+        if sht is None:
+            sht = 2 if self.ue.secure else 0
+        sent = protect(self.ue, pdu, sht, up) if sht else pdu
+        what = EMM_NAMES.get(pdu[1], hex(pdu[1]))
+        if pdu[1] in (0x44, 0x4b):
+            what += f" (cause #{pdu[2]})"
+        elif pdu[1] == 0x55:
+            what += {1: " (IMSI)", 2: " (IMEI)", 3: " (IMEISV)"}.get(
+                pdu[2] & 7, "")
+        elif pdu[1] == 0x5d:
+            what += f" (EEA{pdu[2] >> 4 & 7}, EIA{pdu[2] & 7})"
+        if rrc is None:
+            rrc = ul_information(sent) if up else dl_information(sent)
+            label = "ulInformationTransfer" if up else \
+                "dlInformationTransfer"
+        self.rrc(UL_DCCH if up else DL_DCCH, rrc, label)
+        self.nas_log(EMM_OUT if up else EMM_IN, pdu)
+        if sht:
+            self.nas_log(EMM_SEC_OUT if up else EMM_SEC_IN, sent)
+        if esm:
+            self.nas_log(ESM_OUT if up else ESM_IN, esm)
+        self.say(f"NAS {'UL' if up else 'DL'}  {what}"
+                 f"{' [protected]' if sht else ''}")
+        self.wait(0.05)
+
+    # the modem on a cell: its QMI and AT answers moved there; its MIB,
+    # SIB1 and SI messages heard as it camps
+    def camp(self, c, sched=SCHED_FULL, sibs=None, note=""):
+        self.c = dict(c)
+        self.air.cell(self.c)
+        self.say(f"cell  PLMN {c['mcc']:03d}-{c['mnc']:02d} TAC {c['tac']} "
+                 f"ECI {c['eci']:07x} PCI {c['pci']} EARFCN {c['earfcn']} "
+                 f"(band {lte_band(c['earfcn'])}) RSRP {c['rsrp']}{note}")
+        self.rrc(BCCH_BCH, mib(self.sfn()[0]), "MasterInformationBlock")
+        self.rrc(BCCH_DL_SCH, sib1(self.c, sched),
+                 f"SystemInformationBlockType1 ({len(sched)} SI messages)")
+        for s in [system_information(sib3())] if sibs is None else sibs:
+            self.rrc(BCCH_DL_SCH, s, "SystemInformation")
+        self.wait(0.5)
+
+    def connect(self, cause=3, by_tmsi=True):
+        s_tmsi = (self.ue.mmec, self.ue.mtmsi) if by_tmsi and \
+            self.ue.guti_known else None
+        self.rrc(UL_CCCH, connection_request(self.rng, s_tmsi, cause),
+                 "RRCConnectionRequest")
+        self.rrc(DL_CCCH, connection_setup(), "RRCConnectionSetup")
+        self.connected = True
+
+    def first(self, pdu, esm=None, sht=0):
+        """the connection's first NAS message, in RRCConnectionSetupComplete"""
+        sent = protect(self.ue, pdu, sht, True) if sht else pdu
+        if sht:
+            self.ue.ul -= 1                     # (protect()'s COUNT again)
+        self.nas(True, pdu, esm, sht, rrc=setup_complete(sent))
+
+    def authenticate(self):
+        self.nas(False, authentication_request(self.ue))
+        self.nas(True, authentication_response(self.ue))
+
+    def secure(self, eea=2, eia=2):
+        """NAS security (its SMC), then AS security (RRC's)"""
+        self.nas(False, security_mode_command_nas(self.ue, eea, eia), sht=3)
+        self.ue.secure = (eea, eia)
+        self.nas(True, security_mode_complete_nas(), sht=4)
+        self.rrc(DL_DCCH, security_mode_command(eea, eia),
+                 f"SecurityModeCommand (eea{eea}, eia{eia})")
+        self.rrc(UL_DCCH, security_mode_complete(), "SecurityModeComplete")
+
+    def release(self, redirect=None, cause=1):
+        where = f" (to {redirect[0]} {redirect[1]})" if redirect else ""
+        self.rrc(DL_DCCH, connection_release(cause, redirect),
+                 f"RRCConnectionRelease{where}")
+        self.connected = False
+        self.ue.secure = None                   # (its AS context gone; NAS's
+        self.wait(0.3)                          # kept, but logged plain here)
+
+    def attach(self, eea=2, eia=2):
+        """an attach as a network does it: authenticated, secured, a new
+        GUTI"""
+        self.connect(by_tmsi=False)
+        pdu, pdn = attach_request(self.ue)
+        self.first(pdu, pdn)
+        self.authenticate()
+        self.secure(eea, eia)
+        accept, bearer = attach_accept(self.ue, self.c)
+        self.nas(False, accept, bearer)
+        complete, ok = attach_complete()
+        self.nas(True, complete, ok)
+        self.nas(False, emm_information(self.c["name"]))
+        self.wait(1)
+        self.release()
+
+    def tau(self):
+        """a tracking area update as a network does it: the old GUTI's
+        context (integrity), accepted with a new GUTI"""
+        self.connect(by_tmsi=True)
+        self.first(tau_request(self.ue), sht=1)
+        self.ue.secure = (2, 2)
+        self.rrc(DL_DCCH, security_mode_command(2, 2),
+                 "SecurityModeCommand (eea2, eia2)")
+        self.rrc(UL_DCCH, security_mode_complete(), "SecurityModeComplete")
+        self.nas(False, tau_accept(self.ue, self.c))
+        self.wait(0.5)
+        self.release()
+
+
+# -------------------------------------------------------------- scenarios
+
+def sc_attach(p):
+    """the modem attaches on its home network's cell: authenticated, NAS and
+    AS security EEA2/EIA2, a new GUTI; released"""
+    p.camp(HOME)
+    p.attach()
+
+
+def sc_commute(p):
+    """along a street: five cells, three tracking areas, a TAU in each new
+    one (the old GUTI's context, accepted); paging for others meanwhile"""
+    p.camp(HOME)
+    for c in STREET:
+        p.wait(2)
+        new_ta = c["tac"] != p.c["tac"]
+        p.camp(c)
+        p.rrc(PCCH, paging([("s-tmsi", 0x02, 0xd00d0000 | c["pci"])]),
+              "Paging (someone else's S-TMSI)")
+        if new_ta:
+            p.tau()
+
+
+def sc_identity(p):
+    """an IMSI asked for as networks ask: an attach by an old GUTI the
+    network cannot resolve, its Identity Request, then authentication and
+    security as usual"""
+    p.camp(HOME)
+    p.connect(by_tmsi=False)
+    pdu, pdn = attach_request(p.ue)
+    p.first(pdu, pdn)
+    p.nas(False, identity_request(1))
+    p.nas(True, identity_response(p.ue))
+    p.authenticate()
+    p.secure()
+    accept, bearer = attach_accept(p.ue, p.c)
+    p.nas(False, accept, bearer)
+    complete, ok = attach_complete()
+    p.nas(True, complete, ok)
+    p.wait(1)
+    p.release()
+
+
+def sc_catcher(p):
+    """an LTE IMSI catcher (as srsRAN-based ones are): a loud cell with the
+    home network's PLMN and a TAC of its own, its SIB1 scheduling SIB2
+    alone; the modem's TAU there, an Identity Request for its IMSI before
+    any authentication, its answer, a TAU Reject (#15), the release; back
+    on the home network, a TAU"""
+    p.camp(HOME)
+    p.wait(2)
+    p.camp(FAKE, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
+    p.connect(by_tmsi=True)
+    p.first(tau_request(p.ue), sht=1)
+    p.nas(False, identity_request(1))
+    p.nas(True, identity_response(p.ue))
+    p.nas(False, tau_reject(15))
+    p.release()
+    p.wait(3)
+    p.camp(HOME)
+    p.tau()
+
+
+def sc_reject_flood(p):
+    """a catcher that takes IMSIs by rejecting (as Marlin saw one do): the
+    modem's TAU rejected unprotected with #9 (its identity "cannot be
+    derived"), so it drops its GUTI and attaches by IMSI, unasked; each
+    attach rejected (#15, then #12), five times"""
+    p.camp(HOME)
+    p.wait(2)
+    p.camp(FAKE, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
+    p.connect(by_tmsi=True)
+    p.first(tau_request(p.ue), sht=1)
+    p.nas(False, tau_reject(9))
+    p.ue.guti_known = False
+    p.release()
+    for i in range(5):
+        p.wait(1.5)
+        p.connect(by_tmsi=False)
+        pdu, pdn = attach_request(p.ue)
+        p.first(pdu, pdn)
+        p.nas(False, attach_reject(15 if i < 3 else 12))
+        p.release()
+    p.wait(3)
+    p.camp(HOME)
+    p.attach()
+
+
+def sc_redirect_2g(p):
+    """a downgrade: the catcher's cell releases the modem's connection with
+    a redirect to GERAN (DCS 1800, ARFCN 871); this modem has no GSM, so it
+    finds its home network's LTE again"""
+    p.camp(HOME)
+    p.wait(2)
+    p.camp(FAKE, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
+    p.connect(by_tmsi=True)
+    p.first(tau_request(p.ue), sht=1)
+    p.release(redirect=("geran", 871))
+    p.wait(3)
+    p.camp(HOME)
+    p.tau()
+
+
+def sc_redirect_3g(p):
+    """the same, the redirect to UTRA FDD (UARFCN 10700, band 1)"""
+    p.camp(HOME)
+    p.wait(2)
+    p.camp(FAKE, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
+    p.connect(by_tmsi=True)
+    p.first(tau_request(p.ue), sht=1)
+    p.release(redirect=("utra-fdd", 10700))
+    p.wait(3)
+    p.camp(HOME)
+    p.tau()
+
+
+def sc_sib_priority(p):
+    """a downgrade by broadcast: a cell whose SIB3 gives its own frequency
+    priority 2 and whose SIB7 gives GERAN's priority 7"""
+    p.camp(HOME)
+    p.wait(2)
+    p.camp(FAKE, sched=((1, ()), (2, (SIB3,)), (3, (SIB7,))),
+           sibs=[system_information(sib3(priority=2)),
+                 system_information(sib7(priority=7))],
+           note=" (a stranger, loud)")
+    p.wait(2)
+    p.camp(HOME)
+
+
+def sc_null_cipher(p):
+    """an attach on a network that turns ciphering off: NAS and AS security
+    with EEA0 (integrity EIA2)"""
+    p.camp(HOME)
+    p.attach(eea=0, eia=2)
+
+
+def sc_imsi_paging(p):
+    """paging by IMSI (the modem's own): it answers as TS 24.301 says, its
+    bearers dropped and an attach by IMSI; then authenticated as usual"""
+    p.camp(HOME)
+    p.wait(2)
+    p.rrc(PCCH, paging([("imsi", p.ue.imsi)]), "Paging (by the modem's "
+          "IMSI)")
+    p.ue.guti_known = False
+    p.attach()
+
+
+def sc_roaming(p):
+    """abroad: a partner network (001-02) asks for the IMSI of an attach by a
+    GUTI not its own, and after a while rejects it (#11, PLMN not allowed)"""
+    p.camp(ABROAD, note=" (abroad)")
+    p.connect(by_tmsi=False)
+    pdu, pdn = attach_request(p.ue)
+    p.first(pdu, pdn)
+    p.nas(False, identity_request(1))
+    p.nas(True, identity_response(p.ue))
+    p.wait(4)
+    p.nas(False, attach_reject(11))
+    p.release()
+
+
+SCENARIOS = {
+    "attach": (sc_attach, "nothing"),
+    "commute": (sc_commute, "nothing"),
+    "identity": (sc_identity, "nothing (an informational event)"),
+    "catcher": (sc_catcher, "IMSI requested before authentication: High "
+                "if it knows the home PLMN (else Low); incomplete SIB "
+                "(informational)"),
+    "reject-flood": (sc_reject_flood, "nothing: no Identity Request (its "
+                     "IMSIs exposed by rejects, informational events)"),
+    "redirect-2g": (sc_redirect_2g, "2G redirect: High"),
+    "redirect-3g": (sc_redirect_3g, "an informational event"),
+    "sib-priority": (sc_sib_priority, "2G priority above LTE's: High"),
+    "null-cipher": (sc_null_cipher, "null cipher (EEA0), RRC and NAS: High"),
+    "imsi-paging": (sc_imsi_paging, "nothing"),
+    "roaming": (sc_roaming, "IMSI requested, abroad: Low"),
+}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("scenario", nargs="*")
+    ap.add_argument("-n", "--name", default="one",
+                    help="the device (devices/NAME)")
+    ap.add_argument("--wait", action="store_true",
+                    help="until a DIAG client has logs on")
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--qmdl", metavar="FILE",
+                    help="the log packets into a QMDL file, no emulator")
+    ap.add_argument("--list", action="store_true")
+    args = ap.parse_args()
+    if args.list or not args.scenario:
+        for name, (fn, verdict) in SCENARIOS.items():
+            doc = " ".join(fn.__doc__.split())
+            print(f"{name}: {doc}\n    Rayhunter 0.13: {verdict}")
+        return
+    for name in args.scenario:
+        if name not in SCENARIOS:
+            sys.exit(f"cell_air: no scenario {name} (--list)")
+    if args.qmdl:
+        air = Air(qmdl=args.qmdl)
+    else:
+        sock = ROOT / "devices" / args.name / "cell-air.sock"
+        if not sock.exists():
+            sys.exit(f"cell_air: no {sock} (run --modem)")
+        air = Air(sock)
+        print(f"cell_air: the modem's IMSI {air.modem.get('imsi')}, DIAG "
+              f"{'logging' if air.logging else 'not logging'}", flush=True)
+        if args.wait:
+            air.wait_logging()
+    try:
+        for _ in range(args.repeat):
+            for name in args.scenario:
+                p = Play(air, fast=bool(args.qmdl))
+                print(f"cell_air: {name}", flush=True)
+                SCENARIOS[name][0](p)
+    finally:
+        air.close()
+
+
+if __name__ == "__main__":
+    main()
