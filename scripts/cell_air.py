@@ -15,6 +15,8 @@ from here, through the device's cell-air.sock (the launcher makes it with
   (0xB0E2, 0xB0E3) in the clear, as the firmware logs them even when they
   went ciphered; and, once security is on, as sent (0xB0EA/0xB0EB,
   0xB0E0/0xB0E1);
+- its measurement of the cell it is on (LTE ML1's serving cell measurement,
+  0xB17F, version 5: RSRP, RSRQ, RSSI);
 - the cell it is on, which the model's QMI and AT answers give from then on;
 - and on 5G standalone, NR's RRC messages (0xB821, log version 0x1a: UPER,
   as TS 38.331 has them) and its 5GS NAS messages (TS 24.501): 5GMM's
@@ -88,6 +90,7 @@ ABROAD = {"mcc": 1, "mnc": 2, "tac": 300, "eci": 0x0b00301, "pci": 150,
 
 # DIAG's log codes
 LOG_LTE_RRC = 0xB0C0
+LOG_LTE_ML1_SERVING = 0xB17F
 EMM_IN, EMM_OUT, EMM_SEC_IN, EMM_SEC_OUT = 0xB0EC, 0xB0ED, 0xB0EA, 0xB0EB
 ESM_IN, ESM_OUT, ESM_SEC_IN, ESM_SEC_OUT = 0xB0E2, 0xB0E3, 0xB0E0, 0xB0E1
 
@@ -159,6 +162,17 @@ class Bits:
         """the message, padded to an octet (an empty one: one octet)"""
         n = max(8, (self.n + 7) // 8 * 8)
         return (self.v << (n - self.n)).to_bytes(n // 8, "big")
+
+
+def ml1_serving(c):
+    """LTE ML1's serving cell measurement and evaluation (0xB17F), its version
+    5 (as SCAT and Rayhunter read it): the cell's EARFCN, PCI, RSRP (measured
+    and averaged), RSRQ and RSSI, in sixteenths of a dB above their floors"""
+    def q(value, floor):
+        return int(round((value - floor) * 16))
+    return struct.pack("<BBHIHH7I", 5, 1, 0, c["earfcn"], c["pci"] | 7 << 9, 0,
+                       q(c["rsrp"], -180), q(c["rsrp"], -180),
+                       q(c["rsrq"], -30), q(c["rssi"], -110) << 10, 0, 0, 0)
 
 
 def plmn_identity(b, c):
@@ -1028,6 +1042,8 @@ class Play:
                  f"SystemInformationBlockType1 ({len(sched)} SI messages)")
         for s in [system_information(sib3())] if sibs is None else sibs:
             self.rrc(BCCH_DL_SCH, s, "SystemInformation")
+        self.air.log(LOG_LTE_ML1_SERVING, ml1_serving(self.c))
+        self.say(f"ML1 serving cell: RSRP {self.c['rsrp']} dBm")
         self.wait(0.5)
 
     def connect(self, cause=3, by_tmsi=True):

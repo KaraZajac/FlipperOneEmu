@@ -4600,3 +4600,22 @@ register headers.
        places afterwards: Paris (16 sightings) and Lyon (1).
      - **Checked.** The regression passes: the smoke test (42 s), MaskROM (16 s),
        linux_check (425 s), its U-Boot run (350 s) and its LoRa run (205 s).
+
+140. **The modem measures its cell.** Each time a scenario's modem camps on an LTE cell,
+     `cell_air.py` now logs its serving cell measurement as the firmware does: LTE ML1's
+     serving cell measurement and evaluation (0xB17F) in version 5, as SCAT and Rayhunter
+     read it (the EARFCN, PCI, RSRP measured and averaged, RSRQ, RSSI, each in
+     sixteenths of a dB above its floor), at the cell's RSRP: the home cell's -78 dBm,
+     the street's -84 to -91, the catcher's -52. The encoding was checked against
+     Rayhunter's own parser (its test vectors read field by field, the emulator's
+     decoded back to EARFCN 1650, PCI 37, -52 dBm).
+     - **What it's for.** A cell-site simulator works near its target, louder than the
+       network's cells there. The Rayhunter port's cell map keeps the loudest cell ever
+       measured in each place, and a cell not yet known that is 15 dB or more above it
+       is Medium: on the emulated device (its map seeded with five days at home, the
+       loudest -78 dBm), the catcher's cell, "26 dB louder than any cell ever measured
+       around this place", beside its "never heard before" and Rayhunter's own High.
+     - **Checked.** `linux_check --uboot`: its DIAG capture's packets as played, the
+       measurements among them (0xB17F is among Rayhunter's codes); Rayhunter 0.13's
+       verdicts unchanged (it parses the log, and no heuristic of its reads it). PASS
+       (345 s).
