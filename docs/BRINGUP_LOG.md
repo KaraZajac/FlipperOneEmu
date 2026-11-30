@@ -4732,3 +4732,14 @@ register headers.
        catcher's tail, as before). The Rayhunter port's *Release Priority Downgrade*, on
        the emulated Flipper One: High for LTE's 2G, Medium for 5G's.
      - **Checked.** The 25 scenarios from before give the same bytes as before.
+
+147. **A reject that ranks all of LTE lowest.** LTE's RRCConnectionReject can carry a
+     deprioritisation (its v1130 IEs' `deprioritisationReq-r11`, through the v8a0 and
+     v1020 IEs): its frequency, or all of E-UTRA, ranked lowest for up to 30 minutes,
+     which sends a phone to 3G or 2G where there are any. `cell_air.py` encodes it
+     (`connection_reject()`), and the scenario `reject-deprioritise` has the LTE
+     catcher reject the modem's connection so, all of E-UTRA for 30 minutes; the modem
+     goes home. pycrate decodes it as written and encodes it back the same.
+     - Rayhunter 0.13: nothing. The Rayhunter port's *Release Priority Downgrade*, on
+       the emulated Flipper One: Medium ("ranked all of LTE lowest for 30 min").
+     - **Checked.** The 27 scenarios from before give the same bytes as before.

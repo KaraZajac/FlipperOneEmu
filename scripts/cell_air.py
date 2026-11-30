@@ -344,6 +344,25 @@ def connection_setup(tid=0):
     return b.bytes()
 
 
+def connection_reject(wait=16, deprioritise=None):
+    """DL-CCCH's RRCConnectionReject: its waitTime (s); @deprioritise:
+    ("frequency" or "e-utra", minutes), its frequency or all of E-UTRA
+    ranked lowest for so long (deprioritisationReq-r11, in its v1130 IEs)"""
+    b = Bits()
+    b.choice(0, 2).choice(2, 4)                 # c1: rrcConnectionReject
+    b.choice(0, 2).choice(0, 4)                 # its r8
+    b.bool(deprioritise is not None)
+    b.int(wait, 1, 16)
+    if deprioritise:
+        b.put(0b01, 2)                          # v8a0's: its next
+        b.put(0b01, 2)                          # v1020's: its next
+        b.put(0b10, 2)                          # v1130's: deprioritisationReq
+        kind, minutes = deprioritise
+        b.enum(("frequency", "e-utra").index(kind), 2)
+        b.enum((5, 10, 15, 30).index(minutes), 4)
+    return b.bytes()
+
+
 def dl_dcch(index, body):
     b = Bits()
     b.choice(0, 2).choice(index, 16)
@@ -1933,6 +1952,23 @@ def sc_release_priority(p):
     p.tau()
 
 
+def sc_reject_deprioritise(p):
+    """a downgrade by a reject: the catcher's cell rejects the modem's
+    connection and ranks all of E-UTRA lowest for 30 minutes
+    (deprioritisationReq): the modem would go to 3G or 2G, where there are
+    any; this one finds its home network's LTE again"""
+    p.camp(HOME)
+    p.wait(2)
+    p.camp(FAKE, sched=SCHED_SIB2_ONLY, sibs=[], note=" (a stranger, loud)")
+    p.rrc(UL_CCCH, connection_request(p.rng, (p.ue.mmec, p.ue.mtmsi)),
+          "RRCConnectionRequest")
+    p.rrc(DL_CCCH, connection_reject(16, ("e-utra", 30)),
+          "RRCConnectionReject (all of E-UTRA deprioritised, 30 min)")
+    p.wait(3)
+    p.camp(HOME)
+    p.tau()
+
+
 def sc_null_cipher(p):
     """an attach on a network that turns ciphering off: NAS and AS security
     with EEA0 (integrity EIA2)"""
@@ -2161,6 +2197,9 @@ SCENARIOS = {
     "null-cipher": (sc_null_cipher, "null cipher (EEA0), RRC and NAS: High"),
     "release-priority": (sc_release_priority, "an incomplete SIB "
                          "(informational); not the release's priorities"),
+    "reject-deprioritise": (sc_reject_deprioritise, "an incomplete SIB "
+                            "(informational); not the reject's "
+                            "deprioritisation"),
     "imsi-paging": (sc_imsi_paging, "nothing"),
     "roaming": (sc_roaming, "IMSI requested, abroad: Low"),
     "clone": (sc_clone, "IMSI requested: High if it knows the home PLMN "
