@@ -407,7 +407,8 @@ side of it: an attach, a commute, an IMSI asked for as networks ask, and a cell-
 simulator's tricks (an IMSI catcher, a flood of rejects, a release to 2G or 3G, 2G given
 priority in the broadcasts, null ciphering, paging by IMSI); and on 5G standalone (NR's
 RRC, 5GMM) a registration, and a 5G catcher's identity request and reject, a release to
-LTE, null ciphering, a SUCI that hides nothing. The air moves the modem's GNSS receiver
+LTE, null ciphering, a SUCI that hides nothing; and SMS the phone never shows, over LTE's
+NAS and 5G's: a "silent" one (Type 0), commands for the SIM card. The air moves the modem's GNSS receiver
 too (`{"gnss": {"lat", "lon"}}`), so a scenario can take the device on a journey: `far`
 hears the home cell's identity 390 km from home, and `clone` a catcher that copies it on
 its own radio, for a detector that keeps a map of the cells it hears. `scripts/modem_diag.py` is a

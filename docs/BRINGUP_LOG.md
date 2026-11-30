@@ -4633,3 +4633,31 @@ register headers.
        `nr-attach`, with the home gNB's SIB2 and SIB5, nothing.
      - **Checked.** `linux_check --uboot` (its capture plays `nr-catcher`, whose home gNB
        now sends these): PASS (344 s).
+
+142. **SMS on the air: a silent one, and commands for the SIM card.** `cell_air.py`
+     delivers SMS to the modem as networks do in NAS: LTE's SMS over SGs (EMM's DOWNLINK
+     and UPLINK NAS TRANSPORT) and 5G's SMS over NAS (5GMM's DL and UL NAS TRANSPORT,
+     payload type SMS), TS 24.011's CP and RP layers around TS 23.040's SMS-DELIVER. The
+     idle modem is paged by its S-TMSI (on NR its 5G-S-TMSI, in NR's PCCH Paging), sends
+     its Service Request (LTE's with its own security header; 5G's for mobile terminated
+     services, integrity protected), AS security; then the SMS, the modem's CP-ACK and
+     RP-ACK, the network's CP-ACK, the release.
+     - Scenarios: `silent-sms` (an ordinary SMS from a friend, then an empty one of Type
+       0, TP-PID 0x40), `nr-silent-sms` (the same on 5G), `sim-ota` ((U)SIM data
+       download, 8-bit, class 2, a TS 31.115 command packet: a carrier's, secured; then a
+       stranger's with no security at all, as the Simjacker attacks sent theirs).
+     - pycrate decodes them as written: the transports, CP-DATA, RP-DATA, the
+       SMS-DELIVER's sender, SMSC, TP-PID, TP-DCS and timestamp, the OTA packet's CPL,
+       CHL, SPI, KIc, KID and TAR, the Service Requests. (5G's had its ngKSI and service
+       type the wrong way round until pycrate said so: TS 24.501 puts the half octet
+       listed first in bits 4-1.)
+     - Rayhunter 0.13 reads no SMS: nothing. The Rayhunter port's *Silent SMS* and *SIM
+       OTA SMS*, on the emulated Flipper One: the friend's SMS, nothing; a silent one over
+       LTE and over 5G, Medium each; the secured OTA command, Low; the unsecured one,
+       Medium. The port's daemon there also showed two messages upstream's logs at every
+       start and stop (a set-mask answer's echo left unread; an entry closed before its
+       last size was written), fixed in the port.
+     - The model doesn't take these SMS itself: ModemManager sees none (no QMI WMS, no
+       +CMTI yet).
+     - **Checked.** The 19 scenarios from before give the same bytes as before (DIAG's
+       timestamps held at 0), so `linux_check`'s captures play as they did.

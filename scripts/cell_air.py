@@ -21,6 +21,8 @@ from here, through the device's cell-air.sock (the launcher makes it with
 - and on 5G standalone, NR's RRC messages (0xB821, log version 0x1a: UPER,
   as TS 38.331 has them) and its 5GS NAS messages (TS 24.501): 5GMM's
   (0xB80A in, 0xB80B out) in the clear, as SCAT reads them;
+- SMS for the modem, in those NAS messages' transport (SMS over SGs on LTE,
+  SMS over NAS on 5G: TS 24.011's CP and RP layers, TS 23.040's TPDUs);
 - where its GNSS receiver is, for a scenario that takes the device on a
   journey (ModemManager has the fix 30 s on).
 
@@ -31,8 +33,9 @@ asked for before any authentication, a release to 2G or 3G, broadcast
 priorities that push to 2G, null ciphering, a flood of rejects, paging by
 IMSI; on 5G, an identity asked for before authentication, a reject that
 turns the modem's 5G off, a release to LTE, null ciphering, a SUCI that
-hides nothing. Each says what Rayhunter (0.13) makes of it (--list): of 5G,
-nothing, as it reads no NR.
+hides nothing; a "silent" SMS, commands for the SIM card. Each says what
+Rayhunter (0.13) makes of it (--list): of 5G and SMS, nothing, as it reads
+neither.
 
 --qmdl FILE writes a scenario's log packets as a QMDL file instead (DIAG's
 frames, as the modem would send them), for Rayhunter's check tool, SCAT or
@@ -586,7 +589,8 @@ EMM_NAMES = {0x41: "Attach Request", 0x42: "Attach Accept",
              0x52: "Authentication Request",
              0x53: "Authentication Response", 0x55: "Identity Request",
              0x56: "Identity Response", 0x5d: "Security Mode Command",
-             0x5e: "Security Mode Complete", 0x61: "EMM Information"}
+             0x5e: "Security Mode Complete", 0x61: "EMM Information",
+             0x62: "Downlink NAS Transport", 0x63: "Uplink NAS Transport"}
 
 
 # ------------------------------------------------------ NR (5G SA): RRC (UPER)
@@ -891,7 +895,171 @@ MM5G_NAMES = {0x41: "Registration Request", 0x42: "Registration Accept",
               0x56: "Authentication Request",
               0x57: "Authentication Response", 0x5b: "Identity Request",
               0x5c: "Identity Response", 0x5d: "Security Mode Command",
-              0x5e: "Security Mode Complete"}
+              0x5e: "Security Mode Complete", 0x4c: "Service Request",
+              0x67: "UL NAS Transport", 0x68: "DL NAS Transport"}
+
+
+def service_request_5g(ue, kind=2):
+    """SERVICE REQUEST (TS 24.501 8.2.16): its ngKSI (bits 4-1, the first
+    of its half octets), its service type (0 signalling, 1 data, 2 mobile
+    terminated services), its 5G-S-TMSI"""
+    region, aset, pointer = ue.amf
+    return bytes([0x7e, 0x00, 0x4c, kind << 4 | ue.ksi]) + lv_e(
+        bytes([0xf4]) + struct.pack(">HI", aset << 6 | pointer, ue.tmsi5g))
+
+
+def dl_nas_transport_5g(payload, kind=2):
+    """DL NAS TRANSPORT (TS 24.501 8.2.11): its payload container's type (1
+    N1 SM, 2 SMS, 3 LPP...), the container"""
+    return bytes([0x7e, 0x00, 0x68, kind]) + lv_e(payload)
+
+
+def ul_nas_transport_5g(payload, kind=2):
+    return bytes([0x7e, 0x00, 0x67, kind]) + lv_e(payload)
+
+
+def nr_paging(s_tmsis):
+    """PCCH's Paging, each record an ng-5G-S-TMSI (48 bits: AMF set,
+    pointer, 5G-TMSI)"""
+    b = Bits()
+    b.choice(0, 2).choice(0, 2)                 # c1: paging
+    b.put(0b100, 3)                             # (its pagingRecordList alone)
+    b.int(len(s_tmsis), 1, 32)
+    for s in s_tmsis:
+        b.put(0, 1).put(0, 1)                   # (no extension, accessType)
+        b.choice(0, 2, ext=True).put(s, 48)
+    return b.bytes()
+
+
+# ---------------------------------------------------------------- SMS
+
+# the home network's SMS centre; whoever sends the silent SMS (an ordinary
+# number, as the systems that send them use); a stranger with an SMS for
+# someone; the carrier's SIM OTA server (fictional numbers, +999's)
+SMSC = "+99900000100"
+PINGER = "+99955501234"
+FRIEND = "+99955507788"
+OTA_SERVER = "+99900000200"
+
+
+def sms_digits(number):
+    """a number's type ("+": international, else unknown; ISDN's plan) and
+    its digits in BCD, two an octet, the first low (TS 24.008 10.5.4.7)"""
+    d = [int(x) for x in number.lstrip("+")]
+    if len(d) % 2:
+        d.append(0xf)
+    return bytes([0x91 if number.startswith("+") else 0x81]) + \
+        bytes(d[i + 1] << 4 | d[i] for i in range(0, len(d), 2))
+
+
+def gsm7(text):
+    """text in GSM's 7-bit default alphabet (its letters, digits, space and
+    most punctuation are ASCII's), packed (TS 23.038 6.1.2.1)"""
+    acc = n = 0
+    out = bytearray()
+    for ch in text:
+        acc |= (ord(ch) & 0x7f) << n
+        n += 7
+        while n >= 8:
+            out.append(acc & 0xff)
+            acc >>= 8
+            n -= 8
+    if n:
+        out.append(acc)
+    return bytes(out)
+
+
+def sms_deliver(sender, text="", pid=0x00, dcs=0x00, header=b""):
+    """SMS-DELIVER (TS 23.040 9.2.2.1) from @sender: its protocol identifier
+    (0x00 ordinary, 0x40 Type 0, 0x7F (U)SIM data download), its data coding
+    scheme (0x00 7-bit; 0xF6 8-bit data, class 2: the SIM's), its user data:
+    @header (a UDH's information elements) if any, then @text (7-bit) or
+    bytes (8-bit); sent 2026-11-30 18:00:00 UTC"""
+    eight = dcs >> 6 == 0 and dcs & 0x0c == 0x04 or \
+        dcs >> 4 == 0xf and dcs & 0x04
+    first = 0x04 | (0x40 if header else 0)      # (no more messages; UDHI)
+    scts = bytes([0x62, 0x11, 0x03, 0x81, 0x00, 0x00, 0x00])
+    if eight:
+        ud = (bytes([len(header)]) + header if header else b"") + text
+        udl = len(ud)
+    else:
+        assert not header
+        ud, udl = gsm7(text), len(text)
+    return bytes([first, len(sender.lstrip("+"))]) + sms_digits(sender) + \
+        bytes([pid, dcs]) + scts + bytes([udl]) + ud
+
+
+def ota_sms(sender, tar, secured=True, data=b"\xa0\xa4\x00\x00\x02"):
+    """an SMS for the SIM card ((U)SIM data download, 8-bit, class 2), its
+    user data a command packet (TS 31.115 4.2: its UDH's command packet
+    identifier, IEI 0x70), for the SIM's application @tar (3 octets).
+    Secured as carriers' are: SPI a cryptographic checksum (8 octets) and
+    ciphering, a counter, keys KIc and KID; the data ciphered. Else no
+    security at all: SPI 0, no keys, no checksum, @data in the clear"""
+    if secured:
+        spi, kic, kid, cc = bytes([0x16, 0x21]), 0x15, 0x15, bytes(8)
+        data = bytes((b * 37 + 11) & 0xff for b in range(16))
+    else:
+        spi, kic, kid, cc = bytes([0x00, 0x00]), 0x00, 0x00, b""
+    header = spi + bytes([kic, kid]) + tar + bytes(5) + bytes([0]) + cc
+    packet = bytes([len(header)]) + header + data
+    return sms_deliver(sender, struct.pack(">H", len(packet)) + packet,
+                       pid=0x7f, dcs=0xf6, header=bytes([0x70, 0x00]))
+
+
+def rp_data_mt(ref, smsc, tpdu):
+    """RP-DATA, network to MS (TS 24.011 7.3.1.1): its reference, the SMSC
+    (the originator), no destination, the TPDU"""
+    oa = sms_digits(smsc)
+    return bytes([0x01, ref, len(oa)]) + oa + bytes([0, len(tpdu)]) + tpdu
+
+
+def rp_ack(ref):
+    """RP-ACK, MS to network"""
+    return bytes([0x02, ref])
+
+
+def cp_data(rpdu, up=False, ti=0):
+    """CP-DATA (TS 24.011 7.2.1): an RP message; its transaction (the
+    network's, for an SMS to the modem: flagged as the other side's when
+    the modem sends)"""
+    return bytes([(0x80 if up else 0) | ti << 4 | 0x09, 0x01,
+                  len(rpdu)]) + rpdu
+
+
+def cp_ack(up=False, ti=0):
+    return bytes([(0x80 if up else 0) | ti << 4 | 0x09, 0x04])
+
+
+def cp_what(cp):
+    """what a CP message carries, as the log says it"""
+    if cp[1] == 0x04:
+        return "CP-ACK"
+    rp = cp[3:]
+    if cp[1] != 0x01 or rp[0] & 7 != 1:
+        return "CP-DATA: RP-ACK" if rp[0] & 7 == 2 else f"CP {cp[1]:#x}"
+    tpdu = rp[5 + rp[2]:]
+    pid = tpdu[3 + (tpdu[1] + 1) // 2]
+    kind = {0x40: ", Type 0", 0x7f: ", SIM data download"}.get(pid, "")
+    return f"CP-DATA: RP-DATA: SMS-DELIVER{kind}"
+
+
+def dl_nas_transport(cp):
+    """DOWNLINK NAS TRANSPORT (TS 24.301 8.2.12): a CP message"""
+    return bytes([0x07, 0x62, len(cp)]) + cp
+
+
+def ul_nas_transport(cp):
+    return bytes([0x07, 0x63, len(cp)]) + cp
+
+
+def service_request(ue):
+    """SERVICE REQUEST (TS 24.301 8.2.25): its own security header (12),
+    the KSI and the COUNT's 5 LSBs, a short MAC"""
+    seq = ue.ul & 0x1f
+    mac = hashlib.sha256(ue.key + bytes([seq])).digest()[:2]
+    ue.ul += 1
+    return bytes([0xc7, (ue.ksi & 7) << 5 | seq]) + mac
 
 
 # ---------------------------------------------------------------- the air
@@ -1043,13 +1211,17 @@ class Play:
             sht = 2 if self.ue.secure else 0
         sent = protect(self.ue, pdu, sht, up) if sht else pdu
         what = EMM_NAMES.get(pdu[1], hex(pdu[1]))
-        if pdu[1] in (0x44, 0x4b):
+        if pdu[0] >> 4 == 12:                   # (its own header: no type)
+            what = "Service Request"
+        elif pdu[1] in (0x44, 0x4b):
             what += f" (cause #{pdu[2]})"
         elif pdu[1] == 0x55:
             what += {1: " (IMSI)", 2: " (IMEI)", 3: " (IMEISV)"}.get(
                 pdu[2] & 7, "")
         elif pdu[1] == 0x5d:
             what += f" (EEA{pdu[2] >> 4 & 7}, EIA{pdu[2] & 7})"
+        elif pdu[1] in (0x62, 0x63):
+            what += f" ({cp_what(pdu[3:])})"
         if rrc is None:
             rrc = ul_information(sent) if up else dl_information(sent)
             label = "ulInformationTransfer" if up else \
@@ -1184,6 +1356,8 @@ class Play:
                 pdu[3] & 7, "")
         elif pdu[2] == 0x5d:
             what += f" (NEA{pdu[3] >> 4 & 7}, NIA{pdu[3] & 7})"
+        elif pdu[2] in (0x67, 0x68) and pdu[3] & 0x0f == 2:
+            what += f" (SMS: {cp_what(pdu[6:])})"
         elif pdu[2] in (0x41, 0x5c):
             kind = pdu[6 if pdu[2] == 0x41 else 5] & 7
             what += " (5G-GUTI)" if kind == 2 else \
@@ -1218,16 +1392,19 @@ class Play:
             self.nr_rrc(NR_BCCH_DL_SCH, s, "SystemInformation")
         self.wait(0.5)
 
-    def nr_connect(self):
+    def nr_connect(self, cause=3):
         region, aset, pointer = self.ue.amf
         s_tmsi = (aset << 38 | pointer << 32 | self.ue.tmsi5g) if \
             self.ue.guti5g_known else None
-        self.nr_rrc(NR_UL_CCCH, nr_setup_request(self.rng, s_tmsi),
+        self.nr_rrc(NR_UL_CCCH, nr_setup_request(self.rng, s_tmsi, cause),
                     "RRCSetupRequest")
         self.nr_rrc(NR_DL_CCCH, nr_setup(), "RRCSetup")
 
-    def nr_first(self, pdu):
-        self.nas5g(True, pdu, sht=0, rrc=nr_setup_complete(pdu),
+    def nr_first(self, pdu, sht=0):
+        sent = protect_5g(self.ue, pdu, sht, True) if sht else pdu
+        if sht:
+            self.ue.ul -= 1                     # (protect()'s COUNT again)
+        self.nas5g(True, pdu, sht=sht, rrc=nr_setup_complete(sent),
                    label="RRCSetupComplete")
 
     def nr_secure(self, nea=2, nia=2):
@@ -1245,6 +1422,52 @@ class Play:
         self.nr_rrc(NR_DL_DCCH, nr_release(redirect), f"RRCRelease{where}")
         self.ue.secure = None
         self.wait(0.3)
+
+    def sms(self, tpdu):
+        """an SMS for the modem over LTE (SMS over SGs: TS 24.011's CP and RP
+        layers in EMM's NAS transport): the idle modem paged by its S-TMSI,
+        its Service Request, AS security; the SMS, its acknowledgements (CP's,
+        then RP's); released"""
+        self.rrc(PCCH, paging([("s-tmsi", self.ue.mmec, self.ue.mtmsi)]),
+                 "Paging (the modem's S-TMSI)")
+        self.connect(cause=2, by_tmsi=True)
+        self.first(service_request(self.ue))
+        self.ue.secure = (2, 2)
+        self.rrc(DL_DCCH, security_mode_command(2, 2),
+                 "SecurityModeCommand (eea2, eia2)")
+        self.rrc(UL_DCCH, security_mode_complete(), "SecurityModeComplete")
+        ref = self.rng.getrandbits(8)
+        self.nas(False, dl_nas_transport(cp_data(rp_data_mt(ref, SMSC,
+                                                           tpdu))))
+        self.nas(True, ul_nas_transport(cp_ack(up=True)))
+        self.nas(True, ul_nas_transport(cp_data(rp_ack(ref), up=True)))
+        self.nas(False, dl_nas_transport(cp_ack()))
+        self.wait(0.5)
+        self.release()
+
+    def nr_sms(self, tpdu):
+        """the same over 5G (SMS over NAS: 5GMM's NAS transport, its payload
+        an SMS): paged by its 5G-S-TMSI, its Service Request (mobile
+        terminated), AS security; the SMS, its acknowledgements; released"""
+        region, aset, pointer = self.ue.amf
+        self.nr_rrc(NR_PCCH, nr_paging([aset << 38 | pointer << 32 |
+                                        self.ue.tmsi5g]),
+                    "Paging (the modem's 5G-S-TMSI)")
+        self.nr_connect(cause=2)
+        self.nr_first(service_request_5g(self.ue), sht=1)
+        self.ue.secure = (2, 2)
+        self.nr_rrc(NR_DL_DCCH, nr_security_mode_command(2, 2),
+                    "SecurityModeCommand (nea2, nia2)")
+        self.nr_rrc(NR_UL_DCCH, nr_security_mode_complete(),
+                    "SecurityModeComplete")
+        ref = self.rng.getrandbits(8)
+        self.nas5g(False, dl_nas_transport_5g(cp_data(rp_data_mt(ref, SMSC,
+                                                                tpdu))))
+        self.nas5g(True, ul_nas_transport_5g(cp_ack(up=True)))
+        self.nas5g(True, ul_nas_transport_5g(cp_data(rp_ack(ref), up=True)))
+        self.nas5g(False, dl_nas_transport_5g(cp_ack()))
+        self.wait(0.5)
+        self.nr_release()
 
     def nr_register(self, nea=2, nia=2):
         """a registration as a 5G core does it: authenticated, secured, a
@@ -1501,6 +1724,42 @@ def sc_nr_suci_null(p):
     p.nr_register()
 
 
+def sc_silent_sms(p):
+    """a "silent" SMS: Type 0 (TS 23.040 9.2.3.9), which a phone acknowledges
+    and throws away, its user none the wiser; police send them by the
+    thousand, to have a phone answer its network, and so be located. First
+    an ordinary SMS from a friend; then the silent one, empty, from an
+    ordinary number. Each to the idle modem on its home network's cell
+    (paged, its Service Request, SMS over SGs, acknowledged)"""
+    p.camp(HOME)
+    p.wait(2)
+    p.sms(sms_deliver(FRIEND, "See you at 8"))
+    p.wait(5)
+    p.sms(sms_deliver(PINGER, pid=0x40))
+
+
+def sc_nr_silent_sms(p):
+    """the same on 5G standalone (SMS over NAS)"""
+    p.nr_camp(NR_HOME)
+    p.wait(2)
+    p.nr_sms(sms_deliver(FRIEND, "See you at 8"))
+    p.wait(5)
+    p.nr_sms(sms_deliver(PINGER, pid=0x40))
+
+
+def sc_sim_ota(p):
+    """SMS for the SIM card ((U)SIM data download, TS 23.040's protocol
+    identifier 0x7F), which the modem hands the SIM unseen: a carrier's
+    over-the-air update, its command packet secured (TS 31.115: a
+    cryptographic checksum, ciphered); then a stranger's command with no
+    security at all, as the Simjacker attacks sent theirs"""
+    p.camp(HOME)
+    p.wait(2)
+    p.sms(ota_sms(OTA_SERVER, bytes([0xb0, 0x00, 0x10])))
+    p.wait(5)
+    p.sms(ota_sms(PINGER, bytes([0x50, 0x00, 0x01]), secured=False))
+
+
 def sc_clone(p):
     """a catcher that copies the home cell's identity: its PLMN and ECI, on a
     PCI and EARFCN of its own and in a TAC of its own; the IMSI asked for
@@ -1552,6 +1811,9 @@ SCENARIOS = {
                         "IMSI requested, High if it knows the home PLMN"),
     "nr-null-cipher": (sc_nr_null_cipher, "nothing (it reads no NR)"),
     "nr-suci-null": (sc_nr_suci_null, "nothing (it reads no NR)"),
+    "silent-sms": (sc_silent_sms, "nothing (it reads no SMS)"),
+    "nr-silent-sms": (sc_nr_silent_sms, "nothing (it reads no NR)"),
+    "sim-ota": (sc_sim_ota, "nothing (it reads no SMS)"),
 }
 
 
