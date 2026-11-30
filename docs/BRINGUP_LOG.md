@@ -4661,3 +4661,24 @@ register headers.
        +CMTI yet).
      - **Checked.** The 19 scenarios from before give the same bytes as before (DIAG's
        timestamps held at 0), so `linux_check`'s captures play as they did.
+
+143. **The network asking where the modem is.** `cell_air.py` plays a location server's
+     requests in LPP (TS 37.355, UPER) as networks carry them: on LTE in EMM's DOWNLINK
+     and UPLINK GENERIC NAS TRANSPORT (its container type LPP, the server's routing
+     identifier in the additional information), on 5G in 5GMM's DL and UL NAS TRANSPORT
+     (payload type LPP, the LMF's routing information). The idle modem is woken (paged,
+     its Service Request: now `Play.wake()`, which the SMS use too); the server asks its
+     capabilities (A-GNSS), the modem gives them (its shapes of location); the server
+     asks its location, an estimate required, by A-GNSS (GPS, Galileo, GLONASS, BeiDou);
+     the modem answers with its GNSS fix, a point and its circle of uncertainty (TS
+     23.032: 9.5 m).
+     - Scenarios: `location-request` (on LTE, once), `nr-location-request` (on 5G, every
+       8 s without end: the first two answers).
+     - pycrate decodes each LPP message as written and encodes it back the same (Paris,
+       and a point south and west for the signs), and the NAS messages around them.
+     - Rayhunter 0.13 reads no LPP: nothing. The Rayhunter port's *Location Request*,
+       on the emulated Flipper One: the request (Medium: "its position, by A-GNSS, every
+       8 s without end") and the modem's answer (Medium: "48.85825, 2.29449, within 9
+       m"), over LTE and over 5G.
+     - **Checked.** The 22 scenarios from before give the same bytes as before (DIAG's
+       timestamps held at 0), the SMS ones through `Play.wake()` included.

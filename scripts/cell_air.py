@@ -22,7 +22,8 @@ from here, through the device's cell-air.sock (the launcher makes it with
   as TS 38.331 has them) and its 5GS NAS messages (TS 24.501): 5GMM's
   (0xB80A in, 0xB80B out) in the clear, as SCAT reads them;
 - SMS for the modem, in those NAS messages' transport (SMS over SGs on LTE,
-  SMS over NAS on 5G: TS 24.011's CP and RP layers, TS 23.040's TPDUs);
+  SMS over NAS on 5G: TS 24.011's CP and RP layers, TS 23.040's TPDUs); and a
+  location server's requests, in theirs (TS 37.355's LPP, UPER);
 - where its GNSS receiver is, for a scenario that takes the device on a
   journey (ModemManager has the fix 30 s on).
 
@@ -33,9 +34,9 @@ asked for before any authentication, a release to 2G or 3G, broadcast
 priorities that push to 2G, null ciphering, a flood of rejects, paging by
 IMSI; on 5G, an identity asked for before authentication, a reject that
 turns the modem's 5G off, a release to LTE, null ciphering, a SUCI that
-hides nothing; a "silent" SMS, commands for the SIM card. Each says what
-Rayhunter (0.13) makes of it (--list): of 5G and SMS, nothing, as it reads
-neither.
+hides nothing; a "silent" SMS, commands for the SIM card, the network asking
+where the modem is. Each says what Rayhunter (0.13) makes of it (--list): of
+5G, SMS and LPP, nothing, as it reads none of them.
 
 --qmdl FILE writes a scenario's log packets as a QMDL file instead (DIAG's
 frames, as the modem would send them), for Rayhunter's check tool, SCAT or
@@ -590,7 +591,9 @@ EMM_NAMES = {0x41: "Attach Request", 0x42: "Attach Accept",
              0x53: "Authentication Response", 0x55: "Identity Request",
              0x56: "Identity Response", 0x5d: "Security Mode Command",
              0x5e: "Security Mode Complete", 0x61: "EMM Information",
-             0x62: "Downlink NAS Transport", 0x63: "Uplink NAS Transport"}
+             0x62: "Downlink NAS Transport", 0x63: "Uplink NAS Transport",
+             0x68: "Downlink Generic NAS Transport",
+             0x69: "Uplink Generic NAS Transport"}
 
 
 # ------------------------------------------------------ NR (5G SA): RRC (UPER)
@@ -908,14 +911,17 @@ def service_request_5g(ue, kind=2):
         bytes([0xf4]) + struct.pack(">HI", aset << 6 | pointer, ue.tmsi5g))
 
 
-def dl_nas_transport_5g(payload, kind=2):
+def dl_nas_transport_5g(payload, kind=2, info=None):
     """DL NAS TRANSPORT (TS 24.501 8.2.11): its payload container's type (1
-    N1 SM, 2 SMS, 3 LPP...), the container"""
-    return bytes([0x7e, 0x00, 0x68, kind]) + lv_e(payload)
+    N1 SM, 2 SMS, 3 LPP...), the container; its additional information
+    (IEI 0x24: for LPP, the LMF's routing information) if any"""
+    return bytes([0x7e, 0x00, 0x68, kind]) + lv_e(payload) + \
+        (bytes([0x24, len(info)]) + info if info else b"")
 
 
-def ul_nas_transport_5g(payload, kind=2):
-    return bytes([0x7e, 0x00, 0x67, kind]) + lv_e(payload)
+def ul_nas_transport_5g(payload, kind=2, info=None):
+    return bytes([0x7e, 0x00, 0x67, kind]) + lv_e(payload) + \
+        (bytes([0x24, len(info)]) + info if info else b"")
 
 
 def nr_paging(s_tmsis):
@@ -1060,6 +1066,107 @@ def service_request(ue):
     mac = hashlib.sha256(ue.key + bytes([seq])).digest()[:2]
     ue.ul += 1
     return bytes([0xc7, (ue.ksi & 7) << 5 | seq]) + mac
+
+
+# ---------------------------------------------------------------- LPP
+
+LPP_SERVER, LPP_DEVICE = 0, 1                   # its transactions' initiators
+LPP_BODIES = ("RequestCapabilities", "ProvideCapabilities",
+              "RequestAssistanceData", "ProvideAssistanceData",
+              "RequestLocationInformation", "ProvideLocationInformation",
+              "Abort", "Error")
+# the location server's routing identifier, which the NAS transport carries
+# with its messages and the modem's answers carry back
+LPP_ROUTING = bytes([0x00, 0x00, 0x00, 0x2a])
+# reportingInterval's (s): none, then 0.25 to 64
+LPP_INTERVALS = (None, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64)
+
+
+def lpp(body, transaction, end=False, initiator=LPP_SERVER):
+    """an LPP-Message (TS 37.355 6.2): its transaction (its initiator, its
+    number), whether this one ends it, its body (@body writes
+    LPP-MessageBody's c1 choice and the message); no sequence number or
+    acknowledgement (as over NAS, which is reliable)"""
+    b = Bits()
+    b.put(0b1001, 4)                            # transactionID, body
+    b.put(0, 1).enum(initiator, 2, ext=True).int(transaction, 0, 255)
+    b.bool(end)
+    b.choice(0, 2)                              # c1
+    body(b)
+    return b.bytes()
+
+
+def lpp_what(container):
+    """an LPP-Message's body, as the log says it (as lpp() writes them)"""
+    v = int.from_bytes(container[:3], "big")
+    return LPP_BODIES[v >> 3 & 0xf] if v >> 20 == 0b1001 else "LPP"
+
+
+def lpp_request_capabilities(b):
+    """RequestCapabilities: A-GNSS's (the GNSS and assistance data it
+    supports)"""
+    b.choice(0, 16).choice(0, 2).choice(0, 4)   # its r9
+    b.put(0, 1).put(0b01000, 5)                 # a-gnss-RequestCapabilities:
+    b.put(0, 1).bool(True).bool(True).bool(False)
+
+
+def lpp_provide_capabilities(b):
+    """ProvideCapabilities: A-GNSS's, the shapes of location it gives (a
+    point with a circle of uncertainty, or with its altitude)"""
+    b.choice(1, 16).choice(0, 2).choice(0, 4)
+    b.put(0, 1).put(0b01000, 5)                 # a-gnss-ProvideCapabilities:
+    b.put(0, 1).put(0b0010, 4)                  # its locationCoordinateTypes
+    b.put(0, 1)
+    for shape in (False, True, False, False, True, False, False):
+        b.bool(shape)
+
+
+def lpp_request_location(every=None):
+    """RequestLocationInformation: a location estimate required, by A-GNSS
+    (GPS, Galileo, GLONASS, BeiDou); every @every seconds without end if
+    given (periodicalReporting), else once"""
+    def body(b):
+        b.choice(4, 16).choice(0, 2).choice(0, 4)
+        b.put(0, 1).put(0b11000, 5)             # common IEs, a-gnss's
+        b.put(0, 1).put(0b0100000 if every else 0, 7)
+        b.enum(0, 4, ext=True)                  # locationEstimateRequired
+        if every:
+            b.put(0, 1)                         # (reportingAmount: infinity)
+            b.enum(LPP_INTERVALS.index(every), 10)
+        b.put(0, 1).put(0, 1).put(0, 1)         # (A-GNSS's, its instructions'
+        b.int(6, 1, 16).put(0b100111, 6)        # and gnss-Methods' extensions)
+        b.put(0b0000, 4)                        # (no fine time, ADR...)
+    return body
+
+
+def lpp_provide_location(lat, lon, k=7):
+    """ProvideLocationInformation: a location estimate, a point with a
+    circle of uncertainty (TS 23.032: its radius 10 (1.1^k - 1) m, 9.5 m
+    for k 7)"""
+    def body(b):
+        b.choice(5, 16).choice(0, 2).choice(0, 4)
+        b.put(0, 1).put(0b10000, 5)             # common IEs alone:
+        b.put(0, 1).put(0b100, 3)               # its locationEstimate,
+        b.choice(1, 7, ext=True)                # ellipsoidPointWithUncertaintyCircle
+        b.enum(0 if lat >= 0 else 1, 2)
+        b.int(min(int(abs(lat) * (1 << 23) // 90), (1 << 23) - 1), 0,
+              (1 << 23) - 1)
+        b.int(int(lon * (1 << 24) // 360), -(1 << 23), (1 << 23) - 1)
+        b.int(k, 0, 127)
+    return body
+
+
+def dl_generic_transport(container, kind=1, info=LPP_ROUTING):
+    """DOWNLINK GENERIC NAS TRANSPORT (TS 24.301 8.2.31): its container's
+    type (1 LPP, 2 location services), the container, its additional
+    information (the location server's routing identifier)"""
+    return bytes([0x07, 0x68, kind]) + lv_e(container) + \
+        bytes([0x65, len(info)]) + info
+
+
+def ul_generic_transport(container, kind=1, info=LPP_ROUTING):
+    return bytes([0x07, 0x69, kind]) + lv_e(container) + \
+        bytes([0x65, len(info)]) + info
 
 
 # ---------------------------------------------------------------- the air
@@ -1222,6 +1329,8 @@ class Play:
             what += f" (EEA{pdu[2] >> 4 & 7}, EIA{pdu[2] & 7})"
         elif pdu[1] in (0x62, 0x63):
             what += f" ({cp_what(pdu[3:])})"
+        elif pdu[1] in (0x68, 0x69) and pdu[2] == 1:
+            what += f" (LPP: {lpp_what(pdu[5:])})"
         if rrc is None:
             rrc = ul_information(sent) if up else dl_information(sent)
             label = "ulInformationTransfer" if up else \
@@ -1358,6 +1467,8 @@ class Play:
             what += f" (NEA{pdu[3] >> 4 & 7}, NIA{pdu[3] & 7})"
         elif pdu[2] in (0x67, 0x68) and pdu[3] & 0x0f == 2:
             what += f" (SMS: {cp_what(pdu[6:])})"
+        elif pdu[2] in (0x67, 0x68) and pdu[3] & 0x0f == 3:
+            what += f" (LPP: {lpp_what(pdu[6:])})"
         elif pdu[2] in (0x41, 0x5c):
             kind = pdu[6 if pdu[2] == 0x41 else 5] & 7
             what += " (5G-GUTI)" if kind == 2 else \
@@ -1423,11 +1534,9 @@ class Play:
         self.ue.secure = None
         self.wait(0.3)
 
-    def sms(self, tpdu):
-        """an SMS for the modem over LTE (SMS over SGs: TS 24.011's CP and RP
-        layers in EMM's NAS transport): the idle modem paged by its S-TMSI,
-        its Service Request, AS security; the SMS, its acknowledgements (CP's,
-        then RP's); released"""
+    def wake(self):
+        """the idle modem paged by its S-TMSI: its Service Request (mobile
+        terminated), AS security"""
         self.rrc(PCCH, paging([("s-tmsi", self.ue.mmec, self.ue.mtmsi)]),
                  "Paging (the modem's S-TMSI)")
         self.connect(cause=2, by_tmsi=True)
@@ -1436,19 +1545,10 @@ class Play:
         self.rrc(DL_DCCH, security_mode_command(2, 2),
                  "SecurityModeCommand (eea2, eia2)")
         self.rrc(UL_DCCH, security_mode_complete(), "SecurityModeComplete")
-        ref = self.rng.getrandbits(8)
-        self.nas(False, dl_nas_transport(cp_data(rp_data_mt(ref, SMSC,
-                                                           tpdu))))
-        self.nas(True, ul_nas_transport(cp_ack(up=True)))
-        self.nas(True, ul_nas_transport(cp_data(rp_ack(ref), up=True)))
-        self.nas(False, dl_nas_transport(cp_ack()))
-        self.wait(0.5)
-        self.release()
 
-    def nr_sms(self, tpdu):
-        """the same over 5G (SMS over NAS: 5GMM's NAS transport, its payload
-        an SMS): paged by its 5G-S-TMSI, its Service Request (mobile
-        terminated), AS security; the SMS, its acknowledgements; released"""
+    def nr_wake(self):
+        """the same on NR: paged by its 5G-S-TMSI, its Service Request
+        (mobile terminated services, integrity protected), AS security"""
         region, aset, pointer = self.ue.amf
         self.nr_rrc(NR_PCCH, nr_paging([aset << 38 | pointer << 32 |
                                         self.ue.tmsi5g]),
@@ -1460,12 +1560,74 @@ class Play:
                     "SecurityModeCommand (nea2, nia2)")
         self.nr_rrc(NR_UL_DCCH, nr_security_mode_complete(),
                     "SecurityModeComplete")
+
+    def sms(self, tpdu):
+        """an SMS for the modem over LTE (SMS over SGs: TS 24.011's CP and RP
+        layers in EMM's NAS transport): the idle modem woken; the SMS, its
+        acknowledgements (CP's, then RP's); released"""
+        self.wake()
+        ref = self.rng.getrandbits(8)
+        self.nas(False, dl_nas_transport(cp_data(rp_data_mt(ref, SMSC,
+                                                           tpdu))))
+        self.nas(True, ul_nas_transport(cp_ack(up=True)))
+        self.nas(True, ul_nas_transport(cp_data(rp_ack(ref), up=True)))
+        self.nas(False, dl_nas_transport(cp_ack()))
+        self.wait(0.5)
+        self.release()
+
+    def nr_sms(self, tpdu):
+        """the same over 5G (SMS over NAS: 5GMM's NAS transport, its payload
+        an SMS): the idle modem woken; the SMS, its acknowledgements;
+        released"""
+        self.nr_wake()
         ref = self.rng.getrandbits(8)
         self.nas5g(False, dl_nas_transport_5g(cp_data(rp_data_mt(ref, SMSC,
                                                                 tpdu))))
         self.nas5g(True, ul_nas_transport_5g(cp_ack(up=True)))
         self.nas5g(True, ul_nas_transport_5g(cp_data(rp_ack(ref), up=True)))
         self.nas5g(False, dl_nas_transport_5g(cp_ack()))
+        self.wait(0.5)
+        self.nr_release()
+
+    def locate(self, where, every=None, answers=1):
+        """a location server's request (LPP in EMM's generic NAS transport,
+        through the MME): the idle modem woken, its capabilities asked
+        (A-GNSS), then its location, an estimate required, once or every
+        @every seconds; its answers (its GNSS fix, @where); released"""
+        self.wake()
+        t = self.rng.getrandbits(8)
+        self.nas(False, dl_generic_transport(lpp(lpp_request_capabilities,
+                                                 t)))
+        self.nas(True, ul_generic_transport(lpp(lpp_provide_capabilities,
+                                                t, end=True)))
+        t = (t + 1) & 0xff
+        self.nas(False, dl_generic_transport(lpp(lpp_request_location(every),
+                                                 t)))
+        for i in range(answers):
+            if i:
+                self.wait(every)
+            self.nas(True, ul_generic_transport(lpp(
+                lpp_provide_location(*where), t, end=not every)))
+        self.wait(0.5)
+        self.release()
+
+    def nr_locate(self, where, every=None, answers=1):
+        """the same over 5G (LPP in 5GMM's NAS transport, payload type LPP,
+        from an LMF through the AMF)"""
+        self.nr_wake()
+        t = self.rng.getrandbits(8)
+
+        def nas(up, message):
+            send = ul_nas_transport_5g if up else dl_nas_transport_5g
+            self.nas5g(up, send(message, kind=3, info=LPP_ROUTING))
+        nas(False, lpp(lpp_request_capabilities, t))
+        nas(True, lpp(lpp_provide_capabilities, t, end=True))
+        t = (t + 1) & 0xff
+        nas(False, lpp(lpp_request_location(every), t))
+        for i in range(answers):
+            if i:
+                self.wait(every)
+            nas(True, lpp(lpp_provide_location(*where), t, end=not every))
         self.wait(0.5)
         self.nr_release()
 
@@ -1760,6 +1922,26 @@ def sc_sim_ota(p):
     p.sms(ota_sms(PINGER, bytes([0x50, 0x00, 0x01]), secured=False))
 
 
+def sc_location_request(p):
+    """the network asks where the modem is: a location server's request (TS
+    37.355's LPP, through the MME), as for an emergency call, or for police
+    with no call at all (a mobile terminated location request). Its
+    capabilities asked (A-GNSS), then its location, an estimate required;
+    the modem answers with its GNSS fix (where `run --gnss` puts it in these
+    tests)"""
+    p.camp(HOME)
+    p.wait(2)
+    p.locate(PARIS)
+
+
+def sc_nr_location_request(p):
+    """the same on 5G standalone (from an LMF, through the AMF), its
+    location asked every 8 s without end: the modem's first two answers"""
+    p.nr_camp(NR_HOME)
+    p.wait(2)
+    p.nr_locate(PARIS, every=8, answers=2)
+
+
 def sc_clone(p):
     """a catcher that copies the home cell's identity: its PLMN and ECI, on a
     PCI and EARFCN of its own and in a TAC of its own; the IMSI asked for
@@ -1814,6 +1996,9 @@ SCENARIOS = {
     "silent-sms": (sc_silent_sms, "nothing (it reads no SMS)"),
     "nr-silent-sms": (sc_nr_silent_sms, "nothing (it reads no NR)"),
     "sim-ota": (sc_sim_ota, "nothing (it reads no SMS)"),
+    "location-request": (sc_location_request, "nothing (it reads no LPP)"),
+    "nr-location-request": (sc_nr_location_request, "nothing (it reads no "
+                            "NR)"),
 }
 
 
