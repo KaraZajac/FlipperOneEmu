@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, Kara Zajac
 # SPDX-License-Identifier: BSD-3-Clause
-"""Checks the shared Wi-Fi air (`run --wifi-air`, scripts/wifi_air.py): a
-frame put on the medium is heard by the chip, and a frame the chip transmits
-reaches the medium. Both directions, on a running Flipper One.
+"""Checks the shared Wi-Fi air (`run --wifi-air`, scripts/wifi_air.py): the
+chip hears what is put on the medium (the test network and its clients) and
+the medium hears what the chip transmits. On a running Flipper One.
 
     scripts/wifi_air_check.py [--keep] [--out DIR]
 
-It starts a device with the air, runs wifi_air.py as the medium (beaconing a
-test network on channel 6), puts the chip in monitor mode on channel 6, and:
+It starts a device with the air, runs wifi_air.py as the medium (a test
+network and a few reactive clients on channel 6), puts the chip in monitor
+mode on channel 6, and:
  - reads the air off the monitor (scripts/wifi_sniff.py, as the Wi-Fi Scanner
    app does): the medium's beacon is heard, its SSID POMEGRANATE-TEST;
  - injects a probe request out of the monitor interface: the medium sees it,
-   the frame the chip transmitted, on channel 6.
+   the frame the chip transmitted, on channel 6;
+ - clears the scan's DROP_OTHER_UC (as FlipCTL's monitor claim does) and
+   hears the clients populate the air: several probing, joined, carrying
+   data to the AP, each naming what it is in its WPS element;
+ - injects a deauthentication at one client: it drops and handshakes back in
+   (its re-authentication and re-association show on the medium).
 
 Needs a Flipper OS build (scripts/fetch_os.py). Standard library only.
 """
@@ -119,6 +125,54 @@ def main():
               log.count("probe-req <POM-TX>") >= 3 and "ch6" in log,
               "; ".join(l.strip() for l in log.splitlines()
                         if "POM-TX" in l)[:200])
+
+        # the test network's clients at work. Clear the scan's DROP_OTHER_UC
+        # (bit 18 of the RX filter at 0x820e5000) as FlipCTL's wifi-monitor
+        # claim does, so the chip hears unicast between other stations
+        dbg = "/sys/kernel/debug/ieee80211/phy0/mt76"
+        SIM = [f"06:4f:4d:00:00:0{i + 1}" for i in range(3)]   # their MACs
+        air = sniffed(con.run(
+            f"echo $((0x820e5000)) | sudo tee {dbg}/regidx >/dev/null; "
+            f"v=$(sudo cat {dbg}/regval); echo $((v & ~0x40000)) | sudo tee "
+            f"{dbg}/regval >/dev/null; sudo python3 {sniff} mon0 8", 60) or [])
+        senders = {a for a, _k in air["from"] if a in SIM}
+        probes = sum(n for (a, k), n in air["from"].items() if k == "probe")
+        check("the test network's clients populate the air: several devices "
+              "probing, joined and carrying data to the AP, each naming what "
+              "it is (RX, the air -> the chip, unicast let in)",
+              air["bss"].get(TEST_BSSID) == TEST_SSID and
+              len(senders) >= 2 and air["to"].get(TEST_BSSID, 0) >= 3 and
+              probes >= 2 and
+              bool(set(air["name"].values()) & {"Phone", "Laptop", "Tablet"}),
+              f"clients={sorted(senders)} to-ap={air['to'].get(TEST_BSSID, 0)}"
+              f" probes={probes} names={air['name']}")
+
+        # a deauthentication at one client (sim-0, 06:4f:4d:00:00:01): it
+        # drops and handshakes back in, which the medium records
+        before = (d / "wifi-air.log").read_text()
+        dea = ("import socket,struct\n"
+               "rt=b'\\x00\\x00\\x08\\x00\\x00\\x00\\x00\\x00'\n"
+               "f=struct.pack('<H',0x00c0)+b'\\x00\\x00'+"
+               "b'\\x06\\x4f\\x4d\\x00\\x00\\x01'+"
+               "b'\\x02\\x00\\x00\\x50\\x4f\\x4d'*2+b'\\x00\\x00'+"
+               "struct.pack('<H',7)\n"
+               "s=socket.socket(socket.AF_PACKET,socket.SOCK_RAW)\n"
+               "s.bind(('mon0',0))\n"
+               "[s.send(rt+f) for _ in range(5)]\n"
+               "print('SENT')\n")
+        b = base64.b64encode(dea.encode()).decode()
+        con.run(f"echo {b} | base64 -d | sudo timeout 10 python3 -", 30)
+        time.sleep(5)
+        mlog.flush()
+        lines = (d / "wifi-air.log").read_text()[len(before):].splitlines()
+        check("a deauthentication at one client drops it and it handshakes "
+              "back in: its re-authentication and re-association on the air "
+              "(the chip's deauth -> the client -> the chip)",
+              any("deauth" in l for l in lines) and
+              any("sim-0" in l and l.rstrip().endswith("auth")
+                  for l in lines) and
+              any("sim-0" in l and "assoc-req" in l for l in lines),
+              "; ".join(l.strip() for l in lines if "sim-0" in l)[-200:])
     finally:
         if medium:
             medium.terminate()

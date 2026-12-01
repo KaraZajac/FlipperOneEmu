@@ -273,8 +273,10 @@ screen and its CLI.
       clears; the channel's survey busy (2026-11-28, log 132); a shared Wi-Fi air
       over a socket (`run --wifi-air`, `scripts/wifi_air.py`), alongside the station
       model and opt-in: frames the chip transmits go onto it, frames on it the chip
-      hears on its channel, so emulated Flipper Ones hear each other — for POMEGRANATE
-      (2026-11-30, log 150)
+      hears on its channel, so emulated Flipper Ones hear each other; the medium also
+      hosts a test network and reactive client devices on it (probe with randomised
+      MACs, join, carry data, drop and re-handshake when deauthenticated, named by
+      their WPS element) — for POMEGRANATE (2026-11-30, logs 150–151)
 - ☑ The M.2 slot (Key B: its USB on the hub's port 4) and a 5G modem in it (`run
       --modem`): a Quectel RM520N-GL's QMI interface (rm520n.c), qmi_wwan's, on while
       Linux's tree has the slot's supply up and its power-off and reset lines released;

@@ -4841,3 +4841,35 @@ register headers.
        out of the monitor interface reaches the medium. PASS, 105 s. `linux_check` unchanged
        (the air is off without `--wifi-air`): PASS. `scripts/setup_qemu.sh` rebuilds the one
        object; no QEMU patch (the model is the Flipper One machine's own).
+
+151. **Reactive client devices in the shared air (POMEGRANATE M1, increment 2).** The air
+     from 150 was a bare relay with a lone beacon; a monitor on the channel heard one network
+     and no one on it. This gives the medium its own participants, the shared-air equivalent
+     of the in-C `air_stas[]`: a test access point that answers, and a few client devices that
+     behave. Only `scripts/wifi_air.py` and its check change — no C, so no QEMU rebuild, and
+     `linux_check` (which exercises the in-C air, not this medium) is untouched.
+     - **The test network answers.** `wifi_air.py`'s beacon becomes an `AP` participant: it
+       beacons POMEGRANATE-TEST, answers probe requests (wildcard or its own SSID) with a
+       probe response, and takes a client through open-system authentication and association,
+       handing out an AID and tracking who is joined. A deauthentication on the air drops that
+       client from its table.
+     - **The clients react.** Each `Client` is a small state machine (scan → auth → assoc →
+       up). It probes with a **fresh random, locally-administered MAC and no network name**
+       (as phones and laptops do now; classic Karma is dead), joins any open network it hears
+       under a **stable** identity MAC, carries a little QoS data to and from the AP, does a
+       background scan now and then, and — when a deauthentication is put on the air at it —
+       drops and, after a short backoff, handshakes back in. Each carries a WPS element naming
+       what it is (a Phone, a Laptop, a Tablet; the same category/subcategory taxonomy the
+       in-C air uses), so a monitor reads one device kind from another. The medium delivers
+       every frame to the real device(s) **and** to its own participants, so a handshake
+       resolves in one pass and a real chip on the channel sees the whole populated network.
+     - **Unicast on the chip.** A client's probes and the beacon are broadcast and heard
+       anyway; its authentication, association and data are unicast to another station, which
+       the scan's `DROP_OTHER_UC` filters out (see the in-C air entry). The check clears that
+       bit through mt76's debugfs exactly as FlipCTL's wifi-monitor claim does, and then the
+       chip hears the clients at work.
+     - **Checked.** `scripts/wifi_air_check.py` grows two checks on the one booted device:
+       the clients populate the air (several transmitters, data to the AP, probes, WPS names
+       — end to end on the chip, unicast let in), and a deauthentication injected at one
+       client makes it re-authenticate and re-associate on the air (the medium records it;
+       the others keep their link). Full run PASS, 113 s.
