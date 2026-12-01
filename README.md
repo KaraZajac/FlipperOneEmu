@@ -174,6 +174,11 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
                                      # passphrase); its Wi-Fi (the MT7921) finds and
                                      # joins them: FlipCTL's Network > Wi-Fi, or nmcli
                                      # dev wifi connect
+./flipperoneemu run --linux --wifi-air ... # ... a shared Wi-Fi air at
+                                     # devices/NAME/wifi-air.sock: scripts/wifi_air.py is
+                                     # the medium, and other emulated Flipper Ones can join
+                                     # it, so a frame one puts on a channel the others on it
+                                     # hear (for the device as an AP, injection, two Flippers)
 ./flipperoneemu run --linux --lan ... # ... and a cable in its second port, to a LAN at
                                      # devices/NAME/lan.sock (QEMU's stream netdev): a VM
                                      # joins it with -netdev stream,addr.type=unix,

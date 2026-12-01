@@ -4814,3 +4814,30 @@ register headers.
        `--uboot --memory 16`: PASS (348 s); `--maskrom --memory 16`: PASS (15 s). On
        the 4 GB model as before: `linux_check` PASS (402 s), `--uboot` PASS (344 s),
        `--maskrom` PASS (16 s). The check takes `--memory` for its device's model.
+
+150. **A shared Wi-Fi air over a socket (for POMEGRANATE's M1).** The MT7921 is modelled
+     as a station, and the air it hears — nearby access points and, in monitor mode, client
+     devices — is simulated in C inside one QEMU instance. That is right for a station but
+     cannot carry a device that is itself an access point, frame injection, or two emulated
+     Flipper Ones hearing each other. This adds a shared air over a socket, on the LoRa and
+     cell pattern (an `air` chardev, `scripts/wifi_air.py` the medium), **alongside** the
+     station model and off unless asked (`run --wifi-air`), so nothing that passes today
+     changes. It is the first step of POMEGRANATE (github.com/KaraZajac/POMEGRANATE), a
+     Flipper One–native Wi-Fi security platform built against this emulator.
+     - **The chardev.** `mt7921.c` gains an `air` `CharFrontend` (property `air`, the global
+       `mt7921.air`), opt-in. Newline-delimited JSON, as the LoRa air has it: a frame the chip
+       transmits is written `{"tx": {ch, band, dbm, payload}}`; a frame the medium relays
+       arrives `{"rx": {...}}` and, when the chip is sniffing that channel and the host is
+       taking frames, is heard through the existing `air_rx` (its RXD, RCPI, the monitor's
+       queue). The transmit tee sits in `wifi_tx`'s 802.11 branch.
+     - **The medium.** `scripts/wifi_air.py` connects to each device's `wifi-air.sock`
+       (`-n NAME`, repeatable, like `lora_air.py`) and relays every frame to the other devices
+       on its channel, so with two or more Flippers one radio hears another's. It also beacons
+       a test network of its own (POMEGRANATE-TEST on channel 6 by default) so a single device
+       has something to hear, and logs each frame by what it is (beacon, probe, deauth, data).
+     - **Checked.** `scripts/wifi_air_check.py` (new) boots a device with the air, runs the
+       medium, puts the chip in monitor mode on channel 6, and verifies both directions: the
+       medium's beacon is heard (`bss`, its SSID, channel 6), and a probe the chip transmits
+       out of the monitor interface reaches the medium. PASS, 105 s. `linux_check` unchanged
+       (the air is off without `--wifi-air`): PASS. `scripts/setup_qemu.sh` rebuilds the one
+       object; no QEMU patch (the model is the Flipper One machine's own).

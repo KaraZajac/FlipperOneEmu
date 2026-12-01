@@ -129,9 +129,14 @@
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/usb/usb.h"
 #include "hw/usb/desc.h"
 #include "net/net.h"
+#include "chardev/char-fe.h"
+#include "qobject/qdict.h"
+#include "qobject/qjson.h"
+#include "qobject/qobject.h"
 #include "flipper_one.h"
 #include "mt7921_sdr.h"
 #include "sae.h"
@@ -141,6 +146,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(MT7921State, MT7921)
 #define EVQ_MAX         8192            /* HCI events waiting, in bytes */
 #define AP_NETS         4               /* the access point's networks */
 #define AIR_STAS        5               /* the clients a monitor hears */
+#define AIR_LINE_MAX    8192            /* a line of the shared air's JSON */
 #define INTR_MPS        16              /* the event endpoint's packets */
 #define WMT_MAX         64              /* a WMT event at most */
 #define HCI_EV_WMT      0xe4
@@ -276,6 +282,14 @@ struct MT7921State {
                                            decrypted it) */
     /* the air, as a monitor hears it (the firmware's sniffer) */
     QEMUTimer *air;
+    /* the shared Wi-Fi air: a socket other emulated Flipper Ones and
+     * scripts/wifi_air.py join (the "air" chardev, opt-in). A frame the
+     * chip transmits goes onto it; a frame on it, on a channel the chip is
+     * sniffing, is heard. Alongside the synthetic air above, not instead:
+     * the medium carries whatever is actually put on it. */
+    CharFrontend air_chr;
+    char air_line[AIR_LINE_MAX];        /* the JSON line being gathered */
+    int air_line_len;
     uint32_t devs;                      /* the devices active, by OMAC */
     bool sniffing;                      /* the sniffer on */
     uint8_t sniff_ch;                   /* ... on this channel */
@@ -3369,6 +3383,88 @@ static void air_rx(MT7921State *s, const uint8_t *f, int n, uint32_t rxv,
     wifi_in(s, 0, h, 32, f, n);
 }
 
+/* ----------------------------------------- the shared Wi-Fi air (socket)
+ *
+ * When the "air" chardev is set (scripts/wifi_air.py, and other emulated
+ * Flipper Ones through it), the chip is on a shared medium. Each frame it
+ * transmits is written as one JSON line {"tx": {ch, band, dbm, payload}};
+ * the medium relays it to the others as {"rx": ...}, which a chip sniffing
+ * that channel hears (air_rx). JSON lines, as the LoRa air has it. */
+static void wifi_air_send(MT7921State *s, uint8_t ch, const uint8_t *f,
+                          int n, int dbm)
+{
+    g_autoptr(GString) j = NULL;
+
+    if (!qemu_chr_fe_backend_connected(&s->air_chr) || n <= 0) {
+        return;
+    }
+    j = g_string_new(NULL);
+    g_string_append_printf(j, "{\"tx\": {\"ch\": %u, \"band\": %u, "
+                           "\"dbm\": %d, \"payload\": \"",
+                           ch, ch > 14 ? 2 : 1, dbm);
+    for (int i = 0; i < n; i++) {
+        g_string_append_printf(j, "%02x", f[i]);
+    }
+    g_string_append(j, "\"}}\n");
+    qemu_chr_fe_write_all(&s->air_chr, (uint8_t *)j->str, j->len);
+}
+
+/* a frame the air brings (one of the medium's {"rx": ...} lines): heard if
+ * the chip is sniffing that channel and the host is taking frames */
+static void wifi_air_heard(MT7921State *s, QDict *rx)
+{
+    const char *hex = qdict_get_try_str(rx, "payload");
+    int ch = qdict_get_try_int(rx, "ch", 0);
+    int dbm = qdict_get_try_int(rx, "dbm", -42);
+    uint8_t f[2048];
+    int n = hex ? strlen(hex) / 2 : 0;
+
+    if (n < 10 || n > (int)sizeof(f) || !s->sniffing || s->sniff_ch != ch ||
+        s->air_deaf) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        unsigned v;
+
+        if (sscanf(hex + 2 * i, "%2x", &v) != 1) {
+            return;
+        }
+        f[i] = v;
+    }
+    air_rx(s, f, n, RXV_OFDM6, MAX(MIN(dbm, 0), -110));
+}
+
+static int wifi_air_can_receive(void *opaque)
+{
+    return AIR_LINE_MAX;
+}
+
+static void wifi_air_receive(void *opaque, const uint8_t *buf, int size)
+{
+    MT7921State *s = opaque;
+
+    for (int i = 0; i < size; i++) {
+        if (buf[i] != '\n') {
+            if (s->air_line_len < AIR_LINE_MAX - 1) {
+                s->air_line[s->air_line_len++] = buf[i];
+            }
+            continue;
+        }
+        s->air_line[s->air_line_len] = 0;
+        s->air_line_len = 0;
+        {
+            QObject *o = qobject_from_json(s->air_line, NULL);
+            QDict *d = qobject_to(QDict, o);
+            QDict *rx = d ? qdict_get_qdict(d, "rx") : NULL;
+
+            if (rx) {
+                wifi_air_heard(s, rx);
+            }
+            qobject_unref(o);
+        }
+    }
+}
+
 /* an MSDU on an open network, @len bytes: IPv4 in LLC/SNAP, TCP between
  * client @c (192.168.46.10 on) and a server (203.0.113.80, of the
  * documentation's range), or (@group) the client's mDNS to its group */
@@ -4249,6 +4345,10 @@ static void wifi_tx(MT7921State *s, const uint8_t *b, int len)
     if (((txd1 >> 16) & 3) == 0) {             /* 802.3: as it is */
         ap_uplink(s, b + 68, n);
     } else {
+        /* onto the shared air too (the channel it is on): other Flippers
+         * and the medium hear what this one transmits */
+        wifi_air_send(s, s->sniffing ? s->sniff_ch : s->ap_chan,
+                      b + 68, n, -40);
         ap_frame(s, b + 68, n);
     }
 }
@@ -4821,6 +4921,9 @@ static void mt7921_realize(USBDevice *dev, Error **errp)
     s->ap_reply = timer_new_ns(QEMU_CLOCK_VIRTUAL, ap_reply_now, s);
     s->air = timer_new_ns(QEMU_CLOCK_VIRTUAL, air_tick, s);
     s->air_rand = 1;
+    /* the shared Wi-Fi air, if a chardev is on "air" (scripts/wifi_air.py) */
+    qemu_chr_fe_set_handlers(&s->air_chr, wifi_air_can_receive,
+                             wifi_air_receive, NULL, NULL, s, NULL, true);
     s->ap_pending = g_byte_array_new();
     s->regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->sdr = mt7921_sdr_new(dev, s->regs);
@@ -4895,6 +4998,8 @@ static const Property mt7921_props[] = {
     DEFINE_PROP_STRING("speaker", MT7921State, speaker_path),
     /* BirriaSDR's sample clock, real time's share (1 unless told) */
     DEFINE_PROP_STRING("sdr-speed", MT7921State, sdr_speed_prop),
+    /* the shared Wi-Fi air (scripts/wifi_air.py; off unless set) */
+    DEFINE_PROP_CHR("air", MT7921State, air_chr),
     DEFINE_NIC_PROPERTIES(MT7921State, conf),
 };
 

@@ -10,6 +10,8 @@
     ./flipperoneemu run --memory 8|16 ...  a device of the model with 8 GB of
                                          DRAM, or 16 GB and a 128 GB UFS
                                          (4 GB and 64 GB unless told)
+    ./flipperoneemu run --wifi-air ...   a shared Wi-Fi air (scripts/wifi_air.py
+                                         is the medium); other Flipper Ones can join
     ./flipperoneemu gui [-n NAME] [--linux]  the window; it starts the device too
     ./flipperoneemu stop [-n NAME]
     ./flipperoneemu status [-n NAME]
@@ -172,7 +174,7 @@ def cmd_run(args):
         make_lora_flash(d, lora)
     for sock in ("panel.sock", "monitor.sock", "cli.sock", "host.sock",
                  "usb.sock", "linux.sock", "linux4.sock", "lan.sock",
-                 "lora-air.sock", "cell-air.sock"):
+                 "lora-air.sock", "cell-air.sock", "wifi-air.sock"):
         (d / sock).unlink(missing_ok=True)
     # the MCU's OTP: blank the first time, which the machine makes as the
     # chip leaves the factory (its IDs), the device's own from then on
@@ -273,6 +275,12 @@ def cmd_run(args):
             die("--wifi-psk: 8 to 63 characters, no comma")
         cmd += ["-nic", "passt,model=mt7921",
                 "-global", f"mt7921.ap-psk={args.wifi_psk}"]
+    if getattr(args, "wifi_air", False):
+        # the shared Wi-Fi air: a socket other emulated Flipper Ones and
+        # scripts/wifi_air.py join, so frames one puts on a channel the
+        # others on it hear (the MT7921's "air" chardev)
+        cmd += ["-chardev", f"socket,id=wifi-air,path={d / 'wifi-air.sock'},"
+                "server=on,wait=off", "-global", "mt7921.air=wifi-air"]
     if getattr(args, "modem", False):
         # a 5G modem in the M.2 slot (a Quectel RM520N-GL, on the board's
         # hub): ModemManager's; its data through passt, if there; its GNSS
@@ -1036,6 +1044,13 @@ def main():
                                 "open one, FlipperOneEmu-5G, and a WPA3 one, "
                                 "FlipperOneEmu-WPA3; its Wi-Fi finds and joins "
                                 "them")
+            p.add_argument("--wifi-air", action="store_true",
+                           help="a shared Wi-Fi air at devices/NAME/"
+                                "wifi-air.sock: scripts/wifi_air.py is the "
+                                "medium (and other emulated Flipper Ones can "
+                                "join it), so a frame one puts on a channel "
+                                "the others on it hear; needed for the "
+                                "device as an access point and for injection")
             p.add_argument("--modem", action="store_true",
                            help="a 5G modem in the M.2 slot: a Quectel "
                                 "RM520N-GL (QMI) on the board's USB hub, "
