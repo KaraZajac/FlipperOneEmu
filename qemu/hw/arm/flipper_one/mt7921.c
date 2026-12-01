@@ -304,6 +304,18 @@ struct MT7921State {
     uint64_t air_busy, air_obss;        /* airtime, us, since MIB's last
                                            read of each */
     int64_t air_busy_at, air_obss_at;   /* (those reads, ns) */
+    /* the device itself an access point (hostapd / wpa_supplicant AP mode):
+     * the beacon the firmware offloads (BSS_INFO_UPDATE's BCN_CONTENT),
+     * which the chip puts on the shared air on its channel; clients join
+     * through the host, which answers their frames. Beside the synthetic
+     * AP above (ap_*, the networks a station joins), not instead. */
+    bool oap_on;                        /* an AP BSS up */
+    uint8_t oap_bssid[6];
+    uint8_t oap_ch;
+    uint8_t oap_bcn[512];               /* the beacon it transmits */
+    int oap_bcn_len;
+    uint16_t oap_seq;
+    QEMUTimer *oap_beacon;
 };
 
 enum { AP_NONE, AP_AUTH, AP_ASSOC };
@@ -2757,10 +2769,12 @@ static void wifi_reset(MT7921State *s)
     timer_del(s->ap_reply);
     timer_del(s->eapol);
     timer_del(s->air);
+    timer_del(s->oap_beacon);
     s->sta_state = AP_NONE;
     s->sta_secure = false;
     s->sae_state = SAE_NONE;
     s->sniffing = false;
+    s->oap_on = false;
     s->devs = 0;
     s->rfcr = 0;
 }
@@ -3367,8 +3381,11 @@ static void air_rx(MT7921State *s, const uint8_t *f, int n, uint32_t rxv,
                    int dbm)
 {
     uint8_t h[32] = { 0 };
-    int type = !(f[4] & 1) ? !memcmp(f + 4, s->wifi_mac, 6) :
+    int type = !(f[4] & 1) ?
+               (!memcmp(f + 4, s->wifi_mac, 6) ||
+                (s->oap_on && !memcmp(f + 4, s->oap_bssid, 6))) :
                memcmp(f + 4, bcast, 6) ? 2 : 3;
+    uint8_t rxch = s->sniffing ? s->sniff_ch : s->oap_ch;
     int rcpi = 2 * (dbm + air_byte(s) % 5 - 2 - 3) + 220;
 
     air_count(s, rxv, n);
@@ -3377,7 +3394,7 @@ static void air_rx(MT7921State *s, const uint8_t *f, int n, uint32_t rxv,
     }
     stl_le_p(h, 0x10000000 | (32 + n));
     stl_le_p(h + 4, BIT(13));
-    stl_le_p(h + 12, s->sniff_ch << 8 | type << 16);
+    stl_le_p(h + 12, rxch << 8 | type << 16);
     stl_le_p(h + 24, rxv);
     stl_le_p(h + 28, rcpi << 8 | rcpi);
     wifi_in(s, 0, h, 32, f, n);
@@ -3418,9 +3435,10 @@ static void wifi_air_heard(MT7921State *s, QDict *rx)
     int dbm = qdict_get_try_int(rx, "dbm", -42);
     uint8_t f[2048];
     int n = hex ? strlen(hex) / 2 : 0;
+    bool sniff = s->sniffing && s->sniff_ch == ch && !s->air_deaf;
+    bool ap = s->oap_on && s->oap_ch == ch;
 
-    if (n < 10 || n > (int)sizeof(f) || !s->sniffing || s->sniff_ch != ch ||
-        s->air_deaf) {
+    if (n < 10 || n > (int)sizeof(f) || !(sniff || ap)) {
         return;
     }
     for (int i = 0; i < n; i++) {
@@ -3463,6 +3481,77 @@ static void wifi_air_receive(void *opaque, const uint8_t *buf, int size)
             qobject_unref(o);
         }
     }
+}
+
+/* ------------------------------------------- the device as an access point
+ *
+ * When the host runs an AP on the chip (hostapd, or wpa_supplicant's AP
+ * mode), mt76 offloads the beacon to the firmware: a BSS_INFO_UPDATE with a
+ * BCN_CONTENT element, the beacon frame behind a TX descriptor. The firmware
+ * then beacons on its own. We do the same: keep the beacon, and put it on
+ * the shared air on the BSS's channel every 100 TU, its TSF and sequence
+ * number moving. The clients that answer it (another Flipper's radio, or
+ * scripts/wifi_air.py's) reach the chip through the air (wifi_air_heard,
+ * on the AP's channel), go up to the host, and the host's answers
+ * (authentication, association, data) go back out through wifi_tx. The
+ * association itself is the host's (hostapd's); the chip only carries the
+ * frames. */
+static void oap_beacon_tick(void *opaque)
+{
+    MT7921State *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->oap_on || s->oap_bcn_len < 36) {
+        return;
+    }
+    s->oap_seq = (s->oap_seq + 1) & 0xfff;
+    stw_le_p(s->oap_bcn + 22, s->oap_seq << 4);
+    stq_le_p(s->oap_bcn + 24, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
+    wifi_air_send(s, s->oap_ch, s->oap_bcn, s->oap_bcn_len, -40);
+    timer_mod(s->oap_beacon, now + BEACON_NS);
+}
+
+static void oap_stop(MT7921State *s)
+{
+    if (s->oap_on) {
+        qemu_log("mt7921: the access point off\n");
+    }
+    s->oap_on = false;
+    timer_del(s->oap_beacon);
+}
+
+/* the beacon the firmware was handed (its frame, @n bytes): keep it, and
+ * from it the BSSID (its address 3) and the channel (its DS parameter), and
+ * start beaconing */
+static void oap_start(MT7921State *s, const uint8_t *bcn, int n)
+{
+    int ch = 0;
+
+    if (n < 36 || n > (int)sizeof(s->oap_bcn) || bcn[0] != 0x80) {
+        return;
+    }
+    memcpy(s->oap_bcn, bcn, n);
+    s->oap_bcn_len = n;
+    memcpy(s->oap_bssid, bcn + 16, 6);
+    for (int i = 36; i + 2 <= n;) {             /* the DS parameter set */
+        if (bcn[i] == 3 && i + 3 <= n) {
+            ch = bcn[i + 2];
+            break;
+        }
+        i += 2 + bcn[i + 1];
+    }
+    if (ch) {
+        s->oap_ch = ch;
+    }
+    if (!s->oap_on) {
+        qemu_log("mt7921: an access point up on channel %d, BSSID "
+                 "%02x:%02x:%02x:%02x:%02x:%02x\n", s->oap_ch,
+                 s->oap_bssid[0], s->oap_bssid[1], s->oap_bssid[2],
+                 s->oap_bssid[3], s->oap_bssid[4], s->oap_bssid[5]);
+    }
+    s->oap_on = true;
+    timer_mod(s->oap_beacon, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              BEACON_NS);
 }
 
 /* an MSDU on an open network, @len bytes: IPv4 in LLC/SNAP, TCP between
@@ -4347,8 +4436,8 @@ static void wifi_tx(MT7921State *s, const uint8_t *b, int len)
     } else {
         /* onto the shared air too (the channel it is on): other Flippers
          * and the medium hear what this one transmits */
-        wifi_air_send(s, s->sniffing ? s->sniff_ch : s->ap_chan,
-                      b + 68, n, -40);
+        wifi_air_send(s, s->sniffing ? s->sniff_ch :
+                      s->oap_on ? s->oap_ch : s->ap_chan, b + 68, n, -40);
         ap_frame(s, b + 68, n);
     }
 }
@@ -4579,11 +4668,43 @@ static void wifi_uni(MT7921State *s, uint16_t cid, uint8_t seq,
                 qemu_log("mt7921: the sniffer off\n");
                 air_update(s);
             }
+            if (!s->devs && s->oap_on) {
+                oap_stop(s);
+            }
         }
         wifi_event(s, 0x01, seq, 0, r, 8);
         break;
-    case 0x02:                                  /* BSS_INFO_UPDATE */
-    case 0x03:                                  /* STA_REC_UPDATE */
+    case 0x02:                                  /* BSS_INFO_UPDATE: its TLVs
+                                                   (a tag and length each).
+                                                   The beacon the firmware is
+                                                   handed to offload
+                                                   (BCN_CONTENT) makes the
+                                                   chip an access point */
+        for (int o = 4; o + 4 <= n;) {
+            int tag = lduw_le_p(pl + o), ln = lduw_le_p(pl + o + 2);
+
+            if (ln < 4 || o + ln > n) {
+                break;
+            }
+            if (tag == 2 && ln >= 5) {          /* RLM: its channel */
+                s->oap_ch = pl[o + 4];
+            } else if (tag == 7 && ln >= 14) {  /* BCN_CONTENT: the beacon,
+                                                   behind a 32-byte TXD */
+                int pkt_len = lduw_le_p(pl + o + 12);
+
+                if (!pl[o + 10]) {              /* its enable off */
+                    oap_stop(s);
+                } else if (pkt_len > 32 && o + 14 + pkt_len <= n) {
+                    oap_start(s, pl + o + 14 + 32, pkt_len - 32);
+                }
+            }
+            o += ln;
+        }
+        wifi_event(s, 0x01, seq, 0, r, 8);
+        break;
+    case 0x03:                                  /* STA_REC_UPDATE (a client's
+                                                   association is the host's;
+                                                   only acknowledged) */
     case 0x05:                                  /* SUSPEND */
     case 0x06:                                  /* OFFLOAD */
     case 0x07:                                  /* HIF_CTRL */
@@ -4920,6 +5041,7 @@ static void mt7921_realize(USBDevice *dev, Error **errp)
     s->beacon = timer_new_ns(QEMU_CLOCK_VIRTUAL, ap_beacon, s);
     s->ap_reply = timer_new_ns(QEMU_CLOCK_VIRTUAL, ap_reply_now, s);
     s->air = timer_new_ns(QEMU_CLOCK_VIRTUAL, air_tick, s);
+    s->oap_beacon = timer_new_ns(QEMU_CLOCK_VIRTUAL, oap_beacon_tick, s);
     s->air_rand = 1;
     /* the shared Wi-Fi air, if a chardev is on "air" (scripts/wifi_air.py) */
     qemu_chr_fe_set_handlers(&s->air_chr, wifi_air_can_receive,

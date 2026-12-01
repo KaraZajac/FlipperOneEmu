@@ -4873,3 +4873,35 @@ register headers.
        — end to end on the chip, unicast let in), and a deauthentication injected at one
        client makes it re-authenticate and re-associate on the air (the medium records it;
        the others keep their link). Full run PASS, 113 s.
+
+152. **The device as an access point (POMEGRANATE M1, increment 3).** The MT7921 was modelled
+     only as a station. Now it can be an access point: a host AP on the chip (hostapd, or here
+     wpa_supplicant's AP mode — hostapd is not in the image, the mt76 path is the same) beacons
+     a network of the host's onto the shared air and takes clients. Found the way the rest was:
+     ran an AP on the chip and read what the driver sends, by logging the two UNI commands the
+     model had only acknowledged (`BSS_INFO_UPDATE`, `STA_REC_UPDATE`). mt76 offloads the
+     beacon to the firmware; the association is the host's.
+     - **The beacon offload.** `BSS_INFO_UPDATE` (UNI 0x02) carries TLVs; its `BCN_CONTENT`
+       (tag 7) hands over the beacon frame behind a 32-byte TX descriptor, with an enable, and
+       `RLM` (tag 2) the channel. The model keeps the beacon (`oap_*`), takes its BSSID from
+       the frame (address 3) and its channel from the DS parameter, and from then on puts it on
+       the shared air on that channel every 100 TU, its TSF and sequence number moving — the
+       firmware's offloaded beaconing. Enable off, or the last device gone (`DEV_INFO_UPDATE`),
+       stops it.
+     - **Receiving as an AP.** A frame on the air on the AP's channel is now heard whether or
+       not the chip is sniffing (`wifi_air_heard`), and a frame to the AP's BSSID counts as
+       "to us", so the RX filter lets it in (`air_rx`; the AP's BSSID is the chip's MAC). A
+       client's authentication, association and data go up to the host; the host answers, and
+       its frames go out on the AP's channel (`wifi_tx` now transmits on the AP channel when
+       it is an AP). `STA_REC_UPDATE` is still only acknowledged — the station table is the
+       host's; the chip only carries the frames. Beside the synthetic AP (`ap_*`, the networks
+       a station joins), not instead: that is guarded by its own BSSID match and runs only
+       while sniffing, so the two never cross.
+     - **Checked.** `scripts/wifi_ap_check.py` (new): a device with the air runs an open AP
+       (POMEGRANATE-AP, channel 6); the medium (`wifi_air.py --no-beacon --clients 1`) hears
+       the beacon on the air, and its client joins — associated at the host (`iw station dump`,
+       `wpa_cli` all_sta `[ASSOC]`), its association request and the host's response both on
+       the medium. PASS, 89 s. No regression: `wifi_air_check` (the monitor side) PASS, 114 s;
+       `linux_check` (station, monitor, the synthetic air) PASS, 402 s. `wifi_air.py`'s clients
+       are now independent of its own test network, so one can join a device's AP.
+       `setup_qemu.sh` rebuilds the one object; no QEMU patch.

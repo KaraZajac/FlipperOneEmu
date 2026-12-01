@@ -27,8 +27,10 @@ participants of its own on the test channel (--beacon-channel, 6 by default):
     shared-air equivalent of the in-C air (mt7921.c's air_stas[]): a monitor
     on the channel hears a populated network, not a lone beacon.
 
---no-clients is the bare test network; --no-beacon is the bare relay (no
-network, no clients), for two real devices that only want to hear each other.
+--no-clients drops the simulated clients; --no-beacon drops the medium's own
+test network (any clients then join a device's own AP instead, e.g. a Flipper
+running one). Both together is the bare relay, for two real devices that only
+want to hear each other.
 
 Each frame is logged by its source and what it is (a beacon, a probe, an
 authentication, data), with its SSID where it has one. --quiet logs nothing.
@@ -408,11 +410,13 @@ def main():
     ap.add_argument("--beacon-ssid", default="POMEGRANATE-TEST", metavar="S",
                     help="the test network's SSID")
     ap.add_argument("--clients", type=int, default=3, metavar="N",
-                    help="simulated client devices on it (3 unless told)")
+                    help="simulated client devices (3 unless told); each "
+                    "joins an open network on the channel, the medium's or "
+                    "a device's own AP")
     ap.add_argument("--no-clients", action="store_true",
-                    help="the bare test network, no clients")
+                    help="no simulated clients")
     ap.add_argument("--no-beacon", action="store_true",
-                    help="be the bare relay, no test network")
+                    help="no test network of the medium's own")
     ap.add_argument("--quiet", action="store_true", help="log nothing")
     args = ap.parse_args()
     names = args.names or ["one"]
@@ -420,9 +424,9 @@ def main():
     parts = []
     if not args.no_beacon:
         parts.append(AP(TEST_BSSID, args.beacon_ssid, args.beacon_channel))
-        if not args.no_clients:
-            parts += [Client(i, args.beacon_channel)
-                      for i in range(max(0, args.clients))]
+    if not args.no_clients:
+        parts += [Client(i, args.beacon_channel)
+                  for i in range(max(0, args.clients))]
 
     sel = selectors.DefaultSelector()
     socks = {}                                  # name -> socket
@@ -433,14 +437,15 @@ def main():
         bufs[name] = b""
         sel.register(s, selectors.EVENT_READ, name)
     if not args.quiet:
-        if args.no_beacon:
-            what = "the bare relay"
-        else:
-            what = (f"beaconing <{args.beacon_ssid}> on channel "
-                    f"{args.beacon_channel}")
-            clients = [p for p in parts if isinstance(p, Client)]
-            if clients:
-                what += f", {len(clients)} clients"
+        bits = []
+        if not args.no_beacon:
+            bits.append(f"beaconing <{args.beacon_ssid}> on channel "
+                        f"{args.beacon_channel}")
+        nclients = sum(isinstance(p, Client) for p in parts)
+        if nclients:
+            bits.append(f"{nclients} client{'s' if nclients != 1 else ''} "
+                        f"on channel {args.beacon_channel}")
+        what = ", ".join(bits) or "the bare relay"
         print(f"wifi_air: the medium for {', '.join(names)}; {what}",
               flush=True)
 
