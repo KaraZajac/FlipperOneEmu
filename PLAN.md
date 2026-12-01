@@ -276,10 +276,11 @@ screen and its CLI.
       hears on its channel, so emulated Flipper Ones hear each other; the medium also
       hosts a test network and reactive client devices on it (probe with randomised
       MACs, join, carry data, drop and re-handshake when deauthenticated, named by
-      their WPS element); and the device itself as an access point (hostapd or
+      their WPS element); the device itself as an access point (hostapd or
       wpa_supplicant AP mode: the firmware's offloaded beacon put on the air on its
-      channel, clients joining through the host) — for POMEGRANATE (2026-11-30,
-      logs 150–152)
+      channel, clients joining through the host); and two emulated Flipper Ones on one
+      shared air, red against blue (one injects a rogue AP and a deauth flood, the
+      other in monitor mode flags both) — for POMEGRANATE (2026-11-30, logs 150–153)
 - ☑ The M.2 slot (Key B: its USB on the hub's port 4) and a 5G modem in it (`run
       --modem`): a Quectel RM520N-GL's QMI interface (rm520n.c), qmi_wwan's, on while
       Linux's tree has the slot's supply up and its power-off and reset lines released;

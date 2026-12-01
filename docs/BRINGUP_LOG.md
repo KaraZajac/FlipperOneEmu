@@ -4905,3 +4905,27 @@ register headers.
        `linux_check` (station, monitor, the synthetic air) PASS, 402 s. `wifi_air.py`'s clients
        are now independent of its own test network, so one can join a device's AP.
        `setup_qemu.sh` rebuilds the one object; no QEMU patch.
+
+153. **Two Flipper Ones, red against blue (POMEGRANATE M1, increment 5 — M1 done).** The
+     headline: two emulated Flipper Ones on one shared air, one attacking, one detecting, with
+     nothing between them but `scripts/wifi_air.py`. It needed no new model code — it is what
+     the shared air (log 150), transmit onto it (teed in `wifi_tx`), and receiving as something
+     other than a station (logs 151–152) already add up to. A check only.
+     - **The setup.** Both devices boot with `--wifi-air` and nothing else, so neither has a
+       synthetic air of its own (that wants the `--wifi` netdev); the only thing on the air is
+       what one of them transmits. One medium (`wifi_air.py -n red -n blue --no-beacon
+       --no-clients`, a bare relay) joins them.
+     - **Red.** From a monitor interface it injects, for 16 s, a rogue access point's beacons
+       (POMEGRANATE-EVIL, a spoofed BSSID, channel 6) and a flood of broadcast
+       deauthentications spoofing a target BSSID — a beacon flood and a deauth flood, as mdk4
+       or aireplay would. Both go out through `wifi_tx` onto the shared air.
+     - **Blue.** In monitor mode on channel 6 (`wifi_sniff.py`), it hears both through the
+       medium: the rogue network's beacon (a BSSID and SSID it has no business seeing), and the
+       deauthentication flood (dozens of deauth frames from the spoofed BSSID). Broadcast
+       frames, so its scan filter lets them in without the debugfs clear.
+     - **Checked.** `scripts/wifi_redblue_check.py` (new): red's rogue AP beacon is flagged by
+       blue (`bss` has POMEGRANATE-EVIL on channel 6), and red's deauth flood is flagged
+       (≥ 20 deauth frames spoofing the target). PASS, 140 s (two devices booting). No model
+       change, no QEMU rebuild. **M1 is done**: the emulator carries POMEGRANATE — a populated,
+       reactive shared air, the device as an access point, injection, and two Flippers meeting
+       on it, red against blue.
