@@ -5,7 +5,8 @@
 each puts on a channel, the others on it hear.
 
     scripts/wifi_air.py [-n NAME]... [--beacon-channel CH] [--beacon-ssid S]
-                        [--clients N] [--no-clients] [--no-beacon] [--quiet]
+                        [--beacon-security open|wpa2] [--clients N]
+                        [--no-clients] [--no-beacon] [--quiet]
 
 Connects to each device's Wi-Fi air (devices/NAME/wifi-air.sock, from
 `run --wifi-air`; "one" unless told) and is the medium between them: a frame
@@ -17,9 +18,12 @@ Flipper's radio hears another's.
 So that a single device has an air to hear, the medium also hosts simulated
 participants of its own on the test channel (--beacon-channel, 6 by default):
 
-  - a test access point, an open network (--beacon-ssid, POMEGRANATE-TEST)
-    that beacons, answers probes, and takes clients through open-system
-    authentication and association;
+  - a test access point (--beacon-ssid, POMEGRANATE-TEST) that beacons,
+    answers probes, and takes clients through open-system authentication and
+    association. It is open by default; --beacon-security wpa2 makes it
+    advertise WPA2 (the privacy bit and an RSN element), so a monitor and a
+    blue detector see a secured network — it does not run the 4-way handshake,
+    so clients still associate only to an open network;
   - a few reactive client devices (--clients, 3 by default) that probe with
     randomised MACs and no network name (as phones and laptops do now), join
     the test network, carry a little traffic, and — when a deauthentication
@@ -55,6 +59,13 @@ BROADCAST = b"\xff\xff\xff\xff\xff\xff"
 TEST_BSSID = b"\x02\x00\x00\x50\x4f\x4d"        # locally administered, "POM"
 # supported rates, as a beacon/probe/association carries them
 RATES = bytes([1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x48])
+# a WPA2-PSK RSN element body (version 1; CCMP group and pairwise ciphers; the
+# PSK AKM; no RSN capabilities) — the same element the MT7921 model's WPA2 AP
+# emits, so a monitor classifies a secured beacon as WPA2. The medium advertises
+# it (--beacon-security wpa2) for the air picture; it does not implement the
+# 4-way handshake, so clients associate only to the open form.
+RSN_WPA2 = bytes([1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4,
+                  1, 0, 0, 0x0f, 0xac, 2, 0, 0])
 
 
 # ------------------------------------------------------------ 802.11 frames
@@ -64,27 +75,33 @@ def hdr(fc, a1, a2, a3, seq):
             struct.pack("<H", (seq & 0xfff) << 4))
 
 
-def _net_body(ssid, channel):
-    """the fixed body and elements a beacon and a probe response share: an
-    open ESS @ssid on @channel"""
+def _net_body(ssid, channel, security="open"):
+    """the fixed body and elements a beacon and a probe response share: an ESS
+    @ssid on @channel, open or (security="wpa2") advertising WPA2 — the privacy
+    bit set in the capability field and an RSN element appended"""
     ssid_b = ssid.encode()[:32] if isinstance(ssid, str) else ssid[:32]
+    secured = security not in (None, "open")
     body = struct.pack("<Q", int(time.time() * 1_000_000))  # timestamp
     body += struct.pack("<H", 100)              # beacon interval (TU)
-    body += struct.pack("<H", 0x0001)           # capability: ESS, open
+    body += struct.pack("<H", 0x0011 if secured else 0x0001)  # cap: ESS(+Privacy)
     body += bytes([0, len(ssid_b)]) + ssid_b    # SSID element
     body += RATES
     body += bytes([3, 1, channel])              # DS parameter set
+    if secured:
+        body += bytes([48, len(RSN_WPA2)]) + RSN_WPA2       # RSN element (WPA2)
     return body
 
 
-def beacon(bssid, ssid, channel, seq):
-    """an 802.11 beacon frame: an open network @ssid on @channel"""
-    return hdr(0x0080, BROADCAST, bssid, bssid, seq) + _net_body(ssid, channel)
+def beacon(bssid, ssid, channel, seq, security="open"):
+    """an 802.11 beacon frame: @ssid on @channel, open or WPA2 (security=)"""
+    return (hdr(0x0080, BROADCAST, bssid, bssid, seq) +
+            _net_body(ssid, channel, security))
 
 
-def probe_resp(bssid, dst, ssid, channel, seq):
-    """a probe response to @dst: the open network @ssid on @channel"""
-    return hdr(0x0050, dst, bssid, bssid, seq) + _net_body(ssid, channel)
+def probe_resp(bssid, dst, ssid, channel, seq, security="open"):
+    """a probe response to @dst: @ssid on @channel, open or WPA2 (security=)"""
+    return (hdr(0x0050, dst, bssid, bssid, seq) +
+            _net_body(ssid, channel, security))
 
 
 def probe_req(sta, seq, channel, ssid=b"", wps=b""):
@@ -181,12 +198,16 @@ def rand_mac():
 
 # --------------------------------------------------------- the test network
 class AP:
-    """the medium's own open access point: beacons, answers probes, and runs
-    open-system authentication and association for the clients"""
+    """the medium's own access point: beacons, answers probes, and runs
+    open-system authentication and association for the clients. Open by
+    default; security="wpa2" advertises WPA2 in the beacon and probe response
+    (for the air picture — it still does open-system auth, so with a secured
+    network run --no-clients and leave associating to a device's own AP)"""
     name = "AP"
 
-    def __init__(self, bssid, ssid, channel, dbm=-48):
+    def __init__(self, bssid, ssid, channel, dbm=-48, security="open"):
         self.bssid, self.ssid, self.channel = bssid, ssid, channel
+        self.security = security
         self.band = 2 if channel > 14 else 1
         self.dbm, self.seq = dbm, 0
         self.clients = {}                       # MAC -> AID
@@ -208,7 +229,7 @@ class AP:
     def tick(self, now):
         if now >= self.next_beacon:
             self._emit(beacon(self.bssid, self.ssid, self.channel,
-                              self._seq()))
+                              self._seq(), self.security))
             self.next_beacon = now + 0.1
 
     def hear(self, f, ch, dbm, now):
@@ -220,7 +241,8 @@ class AP:
             ssid = ie_ssid(f[24:])
             if ssid in (b"", None, self.ssid.encode()):
                 self._emit(probe_resp(self.bssid, a2, self.ssid,
-                                      self.channel, self._seq()))
+                                      self.channel, self._seq(),
+                                      self.security))
         elif t == 0 and sub == 11 and a1 == self.bssid and len(f) >= 30:
             if struct.unpack_from("<HHH", f, 24)[1] == 1:   # auth request
                 self._emit(auth(a2, self.bssid, self.bssid, self._seq(), 2, 0))
@@ -409,6 +431,10 @@ def main():
                     help="the test network's channel (6 unless told)")
     ap.add_argument("--beacon-ssid", default="POMEGRANATE-TEST", metavar="S",
                     help="the test network's SSID")
+    ap.add_argument("--beacon-security", choices=("open", "wpa2"),
+                    default="open", metavar="S",
+                    help="the test network's security (open unless told; wpa2 "
+                    "advertises WPA2 for the air picture, no 4-way handshake)")
     ap.add_argument("--clients", type=int, default=3, metavar="N",
                     help="simulated client devices (3 unless told); each "
                     "joins an open network on the channel, the medium's or "
@@ -423,7 +449,8 @@ def main():
 
     parts = []
     if not args.no_beacon:
-        parts.append(AP(TEST_BSSID, args.beacon_ssid, args.beacon_channel))
+        parts.append(AP(TEST_BSSID, args.beacon_ssid, args.beacon_channel,
+                        security=args.beacon_security))
     if not args.no_clients:
         parts += [Client(i, args.beacon_channel)
                   for i in range(max(0, args.clients))]
@@ -439,7 +466,9 @@ def main():
     if not args.quiet:
         bits = []
         if not args.no_beacon:
-            bits.append(f"beaconing <{args.beacon_ssid}> on channel "
+            sec = ("" if args.beacon_security == "open"
+                   else f" ({args.beacon_security})")
+            bits.append(f"beaconing <{args.beacon_ssid}>{sec} on channel "
                         f"{args.beacon_channel}")
         nclients = sum(isinstance(p, Client) for p in parts)
         if nclients:
