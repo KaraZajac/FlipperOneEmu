@@ -342,6 +342,31 @@ GPIO41). By hand: `-M flipper-one,flash=FILE -bios bootrom-combined.bin`;
 (80 % unless told); `-d unimp,guest_errors` logs every access to what is not modelled
 yet.
 
+### Your own MCU firmware
+
+`--uf2` takes a recovery `.uf2`: the partition table and the firmware at their
+addresses, the firmware without try-before-you-buy. A build's own
+`flipperone-mcu-firmware.uf2` will not do: its blocks are partition-relative, for the
+boot ROM to place in a partition, and with a release preset it is also a TBYB image,
+which a normal boot skips. Build
+[flipperone-mcu-firmware](https://github.com/flipperdevices/flipperone-mcu-firmware)
+with `FW_RECOVERY` on and give its `recovery.uf2`. The ELF beside it gives `log`,
+`where` and `gdb` their symbols, and the build's `FW_TARGET` (its `CMakeCache.txt`)
+picks the board, and with it Linux's device tree; `--target f1|f2` says it for a
+`recovery.uf2` moved out of its build directory. From a checkout of the firmware next
+to this one:
+
+```sh
+cd flipperone-mcu-firmware && source scripts/toolchain/fbtenv.sh
+cmake --preset f2-recovery && cmake --build --preset f2-recovery
+cmake -S . -B build/f1-recovery -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DFW_TARGET=f1 -DFW_RECOVERY=ON  # f1 has no recovery preset
+cmake --build build/f1-recovery
+cd ../FlipperOneEmu
+./flipperoneemu run -n mine --uf2 ../flipperone-mcu-firmware/build/f2-recovery/recovery.uf2 --linux
+./flipperoneemu run -n mine --uf2 ~/Downloads/recovery.uf2 --target f2  # moved out
+```
+
 ## Making apps
 
 A Flipper One app is FlipCTL's: one Python file with its manifest in its head
