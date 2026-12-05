@@ -5682,3 +5682,47 @@ register headers.
        the echo alone): PASS (30, 444 s), first time. By hand, the device it kept,
        started again: ModemManager lists the echo, from `modem-sms.json`.
        `linux_check` PASS (86, 459 s).
+
+170. **SMS over AT, as the RM520N's AT manual has it.** Log 169's memories and routes
+     are the module's, whichever side asks: now its AT ports take TS 27.005's commands
+     too, as an app that talks to the modem itself uses them (`rm520n.c`'s
+     `at_sms()`).
+     - **The commands:** the message service (+CSMS, 0 or 1); PDU or text mode
+       (+CMGF); text mode's character set (+CSCS: "GSM", "IRA", "UCS2"), its
+       parameters (+CSMP: 17,167,0,0 as it starts) and how much its answers show
+       (+CSDH); the SMSC (+CSCA); the memories (+CPMS: "SM", "ME", "MT" the same as
+       "ME", their counts; mem3 is where WMS's routes store, so setting it sets them);
+       listing (+CMGL, by status, "REC UNREAD" when none given), reading (+CMGR: an
+       unread message read from then on), deleting (+CMGD, by index or its delete
+       flags) and writing messages (+CMGW); sending one (+CMGS), or one stored (+CMSS,
+       to its own recipient or another): after the "> " prompt, the PDU or the text,
+       Ctrl-Z to send, ESC to cancel; cell broadcast taken (+CSCB) but none sent;
+       +CMMS kept.
+     - **New messages** (+CNMI: 2,1,0,0,0 as it starts, assumed: the manual gives
+       none): stored, `+CMTI: "ME",<index>` on the first AT port (Quectel's URC port);
+       with <mt> 2 (any class but 2's) or 3 (class 3's) given to the TE instead as
+       `+CMT`, not stored (under +CSMS=1, +CNMA acknowledges it); status reports
+       `+CDS` (<ds> 1) or `+CDSI` (2).
+     - **Text mode's text** as the manual's 12.8 converts it (its tables 14 to 21):
+       with GSM 7-bit, "GSM" the alphabet's own codes (LF out as CR LF); "IRA" ISO
+       8859-1's characters as the alphabet has them, what it has not a space (its
+       Greek letters, for one); "UCS2" a hex string of 16-bit characters. 8-bit and
+       UCS2 messages, and any with a header, as hex whatever +CSCS says.
+     - **Kept:** what +CPMS, +CSCA and +CNMI set, in `modem-sms.json` with the rest
+       ("saved automatically", as the manual says of them); the others start again
+       with the module. Errors are `+CMS ERROR` with the manual's codes (302 to 305,
+       321, 322, 330, 331, 340).
+     - **`scripts/modem_at.py`** (new): AT commands from Flipper OS's shell, each
+       answer to its final result code, the "> " prompt and what follows it (a command
+       starting with ">"), and URCs waited for (`wait:REGEX:SECONDS`). ModemManager
+       reads the AT ports while it runs, and stopped it does not stay stopped: a
+       request for it on D-Bus starts it again, and it reads the port again, taking
+       half the answers (the first try of the check below). An app that wants the port
+       masks it while it has it (`systemctl mask --runtime --now ModemManager`; then
+       unmask and start it).
+     - **Checked.** `linux_check --uboot` has a new check after log 169's:
+       ModemManager masked, text mode lists log 169's echo; one sent (+CMGS, TP-MR 2),
+       the air's echo told (`+CMTI: "ME",0`) and read (+CMGR, with +CSDH's fields);
+       one written as a PDU (+CMGW) and sent from the memory (+CMSS, TP-MR 3), its
+       echo told too; all deleted (+CMGD=0,4); ModemManager started again, no SMS.
+       PASS (31, 483 s).

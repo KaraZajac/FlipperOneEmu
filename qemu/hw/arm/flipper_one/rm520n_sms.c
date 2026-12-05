@@ -130,6 +130,163 @@ int sms_gsm7_unpack(const uint8_t *ud, int octets, int skip, int septets,
     return k;
 }
 
+/* ------------------------------------------ text mode's character sets */
+
+/* septets packed (TS 23.038 6.1.2.1) after @fill bits (a header's); the
+ * octets */
+int sms_gsm7_pack(const uint8_t *sept, int n, int fill, uint8_t *out)
+{
+    int bits = fill + 7 * n, octets = (bits + 7) / 8;
+
+    memset(out, 0, octets);
+    for (int i = 0; i < n; i++) {
+        int b = fill + 7 * i;
+
+        out[b / 8] |= sept[i] << (b % 8);
+        if (b % 8 > 1) {
+            out[b / 8 + 1] |= sept[i] >> (8 - b % 8);
+        }
+    }
+    return octets;
+}
+
+static int hex_val(char c)
+{
+    return g_ascii_isxdigit(c) ? g_ascii_xdigit_value(c) : -1;
+}
+
+/*
+ * Text mode's text from the TE (@in, @n bytes, in its character set
+ * @cscs), as the alphabet's septets: Quectel's input conversions (its AT
+ * manual's 12.8, tables 15 to 19): "GSM" the septets themselves; "IRA" ISO
+ * 8859-1's characters as the alphabet has them (what it has not, and a
+ * control character but CR and LF, a space); "UCS2" a hex string of 16-bit
+ * characters, each as the alphabet has it (or a space). How many, or -1
+ */
+int sms_te_septets(const char *in, int n, int cscs, uint8_t *out, int max)
+{
+    int k = 0;
+
+    for (int i = 0; i < n; ) {
+        uint32_t u;
+        uint8_t s[2];
+        int m;
+
+        if (cscs == SMS_CSCS_GSM) {
+            u = 0;
+            s[0] = in[i++] & 0x7f;
+            m = 1;
+        } else {
+            if (cscs == SMS_CSCS_UCS2) {
+                int v[4];
+
+                if (i + 4 > n) {
+                    return -1;
+                }
+                for (int j = 0; j < 4; j++) {
+                    v[j] = hex_val(in[i + j]);
+                    if (v[j] < 0) {
+                        return -1;
+                    }
+                }
+                u = v[0] << 12 | v[1] << 8 | v[2] << 4 | v[3];
+                i += 4;
+            } else {
+                u = (uint8_t)in[i++];
+            }
+            m = u == '\r' || u == '\n' || u >= 0x20 ? sms_gsm7_of(u, s) : 0;
+            if (!m) {
+                s[0] = 0x20;
+                m = 1;
+            }
+        }
+        if (k + m > max) {
+            return -1;
+        }
+        memcpy(out + k, s, m);
+        k += m;
+    }
+    return k;
+}
+
+/*
+ * Septets for the TE, in its character set (Quectel's output conversions):
+ * "GSM" the septets themselves, LF as CR LF; "IRA" ISO 8859-1's (what it
+ * has not, a space; LF as CR LF); "UCS2" a hex string, each character 16
+ * bits
+ */
+void sms_te_text(GString *out, const uint8_t *sept, int n, int cscs)
+{
+    for (int i = 0; i < n; i++) {
+        bool ext = sept[i] == 0x1b && i + 1 < n &&
+                   sms_gsm7_ucs(sept[i + 1], true);
+        uint32_t u;
+
+        if (cscs == SMS_CSCS_GSM) {
+            if (sept[i] == '\n') {
+                g_string_append(out, "\r\n");
+            } else {
+                g_string_append_c(out, sept[i]);
+            }
+            continue;
+        }
+        u = ext ? sms_gsm7_ucs(sept[++i], true) : sms_gsm7_ucs(sept[i], false);
+        if (cscs == SMS_CSCS_UCS2) {
+            g_string_append_printf(out, "%04X", u);
+        } else if (u == '\n') {
+            g_string_append(out, "\r\n");
+        } else {
+            g_string_append_c(out, u <= 0xff ? u : 0x20);
+        }
+    }
+}
+
+/* a string for the TE (a number: ASCII's), in its character set */
+void sms_te_str(GString *out, const char *s, int cscs)
+{
+    for (; *s; s++) {
+        if (cscs == SMS_CSCS_UCS2) {
+            g_string_append_printf(out, "%04X", (uint8_t)*s);
+        } else {
+            g_string_append_c(out, *s);
+        }
+    }
+}
+
+/* ... and one from the TE: its ASCII (a hex string's, from UCS2), or
+ * false */
+bool sms_te_ascii(const char *in, int cscs, char *out, int max)
+{
+    int n = strlen(in), k = 0;
+
+    for (int i = 0; i < n; ) {
+        int c = (uint8_t)in[i++];
+
+        if (cscs == SMS_CSCS_UCS2) {
+            int v[4];
+
+            if (i + 3 > n) {
+                return false;
+            }
+            v[0] = hex_val(c);
+            for (int j = 1; j < 4; j++) {
+                v[j] = hex_val(in[i++]);
+            }
+            if (v[0] < 0 || v[1] < 0 || v[2] < 0 || v[3] < 0 ||
+                v[0] || v[1]) {
+                return false;
+            }
+            c = v[2] << 4 | v[3];
+        }
+        if (k >= max - 1) {
+            return false;
+        }
+        out[k++] = c;
+    }
+    out[k] = 0;
+    return true;
+}
+
 /* ------------------------------------------------------------ addresses */
 
 /*
@@ -454,6 +611,8 @@ static void sms_defaults(RmSmsStore *st, const char *smsc)
     st->report_to_client = false;
     g_strlcpy(st->smsc, smsc, sizeof(st->smsc));
     st->mr = 0;
+    st->cpms[0] = st->cpms[1] = SMS_ME;
+    memcpy(st->cnmi, (uint8_t[]){ 2, 1, 0, 0, 0 }, 5);
 }
 
 static bool hex_bytes(const char *hex, uint8_t *out, int max, int *n)
@@ -573,6 +732,18 @@ void sms_load(RmSmsStore *st, const char *file, const char *smsc)
         g_strlcpy(st->smsc, qdict_get_try_str(d, "smsc"), sizeof(st->smsc));
     }
     st->mr = qdict_get_try_int(d, "mr", 0);
+    l = qdict_get_qlist(d, "cpms");
+    for (int i = 0; l && i < 2; i++) {
+        if (list_int(l, i) == SMS_SM || list_int(l, i) == SMS_ME) {
+            st->cpms[i] = list_int(l, i);
+        }
+    }
+    l = qdict_get_qlist(d, "cnmi");
+    for (int i = 0; l && i < 5; i++) {
+        if (list_int(l, i) >= 0 && list_int(l, i) <= 3) {
+            st->cnmi[i] = list_int(l, i);
+        }
+    }
     qobject_unref(o);
 }
 
@@ -597,6 +768,16 @@ void sms_save(RmSmsStore *st)
     }
     qdict_put(d, "routes", routes);
     qdict_put_bool(d, "status-reports", st->report_to_client);
+    routes = qlist_new();
+    for (int i = 0; i < 2; i++) {
+        qlist_append_int(routes, st->cpms[i]);
+    }
+    qdict_put(d, "cpms", routes);
+    routes = qlist_new();
+    for (int i = 0; i < 5; i++) {
+        qlist_append_int(routes, st->cnmi[i]);
+    }
+    qdict_put(d, "cnmi", routes);
     for (int m = 0; m < SMS_MEMS; m++) {
         QList *l = qlist_new();
 

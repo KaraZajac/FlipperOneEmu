@@ -24,8 +24,8 @@
  * a netdev, or before passt has answered, a call fails. IPv4 only: an IPv6
  * call is refused, as on a network without IPv6.
  *
- * SMS: QMI's WMS (below), its messages kept in a file of the device's
- * ("sms-file": rm520n_sms.c).
+ * SMS: QMI's WMS (below) and AT's (TS 27.005), its messages kept in a
+ * file of the device's ("sms-file": rm520n_sms.c).
  *
  * The M.2 slot's power and reset are the board's (FULL_CARD_POWER_OFF#
  * and RESET#, which Linux's tree holds released): the modem is on USB
@@ -189,6 +189,17 @@ struct RM520NState {
     char *sms_file;
     bool wms_ind[256];
     uint32_t wms_tid, wms_unacked;
+    /* ... AT's: its modes, the command's +CMS error, a +CMT to
+     * acknowledge; each AT port's prompt, and what it is for */
+    uint8_t cmgf, csdh, csms, cscs, cmms;
+    uint8_t csmp[4];                    /* fo, vp, pid, dcs */
+    int at_cms;
+    bool cnma;
+    uint8_t at_prompt[2];
+    int at_pdu_len[2], at_stat[2], at_toda[2];
+    char at_da[2][48];
+    char at_text[2][1024];
+    int at_text_len[2];
 
     /* its data */
     NICConf conf;
@@ -1537,6 +1548,9 @@ static void qmi_wda(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
 #define WMS_MODE_GW             0x01
 
 static void air_write(RM520NState *s, const char *line);
+static bool at_to_te(RM520NState *s, const uint8_t *pdu, int len,
+                     const SmsTpdu *p);
+static void at_stored(RM520NState *s, int mem, int index, const SmsTpdu *p);
 
 static const char *const sms_mem_name[SMS_MEMS] = { "SM", "ME" };
 static const char *const sms_class_name[SMS_CLASSES] = {
@@ -1623,6 +1637,11 @@ static void wms_receive(RM520NState *s, const char *smsc,
         return;
     }
     memcpy(pdu + k, tpdu, n);
+    if (at_to_te(s, pdu, k + n, &p)) {          /* (AT+CNMI's: not stored) */
+        qemu_log("rm520n: SMS: from %s: given to the TE (+%s)\n", p.addr,
+                 p.mti == 0 ? "CMT" : "CDS");
+        return;
+    }
     cls = p.mti == 0 ? p.cls : SMS_CLASS_NONE;  /* (a status report's) */
     act = st->route_action[cls];
     mem = st->route_storage[cls];
@@ -1649,6 +1668,7 @@ static void wms_receive(RM520NState *s, const char *smsc,
              p.mti == 2 ? "a status report" : sms_class_name[cls],
              sms_mem_name[mem], index);
     wms_told(s, mem, index);
+    at_stored(s, mem, index, &p);
 }
 
 /* @raw (an SMSC's address, an SMS-SUBMIT or SMS-COMMAND) sent: to the
@@ -2054,10 +2074,10 @@ static void qmi_rx(RM520NState *s, const uint8_t *b, int n)
  * +QENG="servingcell", +QRSRP, +QRSRQ, +QSINR), the radio (+CFUN, as DMS's
  * operating mode; +QCFG="airplanecontrol", W_DISABLE1#'s, its URC
  * +QIND: airplanestatus), the PDP context (+CGDCONT, +CGACT, +CGPADDR), the
- * clock (+CCLK, +CTZU), the module's temperatures (+QTEMP), and GNSS
- * (+QGPS, +QGPSEND, +QGPSLOC, +QGPSCFG, +QGPSXTRA); echo as typed until
- * ATE0, ERROR or +CME ERROR (+CMEE) for the rest, each logged (no SMS over
- * AT: +CPMS, +CMGS ...).
+ * clock (+CCLK, +CTZU), the module's temperatures (+QTEMP), GNSS (+QGPS,
+ * +QGPSEND, +QGPSLOC, +QGPSCFG, +QGPSXTRA), and SMS (27.005's: below);
+ * echo as typed until ATE0, ERROR or +CME ERROR (+CMEE) for the rest, each
+ * logged.
  *
  * GNSS, started (+QGPS=1, as ModemManager's gps-unmanaged does), sends
  * $GPGGA, $GPRMC, $GPVTG and $GPGSA once a second, as the RM520N does
@@ -2106,6 +2126,895 @@ static void G_GNUC_PRINTF(3, 4) at_info(RM520NState *s, int port,
     va_end(ap);
     framed = g_strdup_printf("\r\n%s\r\n", line);
     tty_out(s, port, framed);
+}
+
+/*
+ * SMS over AT (TS 27.005, as the RM520N's AT manual has it), the same
+ * memories and settings as WMS's (one module): the message service
+ * (+CSMS); PDU or text mode (+CMGF), text mode's character set (+CSCS:
+ * "GSM", "IRA", "UCS2", converted as the manual's tables have it), its
+ * parameters (+CSMP) and how much its answers show (+CSDH); the SMSC
+ * (+CSCA); the memories (+CPMS: "SM", "ME", "MT" the same as "ME"; mem3 is
+ * where WMS's routes store); listing, reading (an unread message read
+ * from then on), deleting and writing messages (+CMGL, +CMGR, +CMGD,
+ * +CMGW); sending (+CMGS, +CMSS: after the "> " prompt the PDU or the text
+ * to Ctrl-Z, ESC to cancel); how new messages are told (+CNMI: +CMTI for
+ * one stored, +CMT for one given to the TE instead, which +CNMA
+ * acknowledges under +CSMS=1; +CDS, +CDSI for status reports). What
+ * +CPMS, +CSCA and +CNMI set is kept, as the manual says ("saved
+ * automatically"); the rest starts again with the module. Not modelled:
+ * cell broadcast (+CSCB taken, nothing sent), "SR" (status reports kept
+ * as other messages), +CNMI's buffering (<mode>, <bfr>: the URCs go out at
+ * once). Its +CNMI starts at 2,1,0,0,0 (assumed: the manual gives none).
+ */
+enum { AT_SMS_NONE, AT_SMS_SEND, AT_SMS_WRITE };
+
+static int at_hex(char c)
+{
+    return g_ascii_isxdigit(c) ? g_ascii_xdigit_value(c) : -1;
+}
+
+static const char *const at_stat_name[5] = {
+    "REC UNREAD", "REC READ", "STO UNSENT", "STO SENT", "ALL",
+};
+static const char *const at_cscs_name[] = { "GSM", "IRA", "UCS2" };
+
+/* a quoted <stat> of text mode's: its number (ALL 4), or -1 */
+static int at_stat_of(const char *arg)
+{
+    for (int i = 0; i < ARRAY_SIZE(at_stat_name); i++) {
+        g_autofree char *q = g_strdup_printf("\"%s\"", at_stat_name[i]);
+
+        if (!g_ascii_strcasecmp(arg, q)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 27.005's <stat> of a message's tag, and the tag of a <stat> */
+static int at_stat(uint8_t tag)
+{
+    static const uint8_t stat[4] = { 1, 0, 3, 2 };
+
+    return stat[tag & 3];
+}
+
+static uint8_t at_tag(int stat)
+{
+    static const uint8_t tag[4] = {
+        SMS_MT_UNREAD, SMS_MT_READ, SMS_MO_UNSENT, SMS_MO_SENT,
+    };
+
+    return tag[stat & 3];
+}
+
+static int at_mem(const char *name)
+{
+    return !g_ascii_strcasecmp(name, "\"SM\"") ? SMS_SM :
+           !g_ascii_strcasecmp(name, "\"ME\"") ||
+           !g_ascii_strcasecmp(name, "\"MT\"") ? SMS_ME : -1;
+}
+
+/* where received messages are stored: mem3 (class 1's route's) */
+static int at_mem3(RM520NState *s)
+{
+    return s->sms.route_storage[1] < SMS_MEMS ? s->sms.route_storage[1] :
+           SMS_ME;
+}
+
+/* TP-SCTS (TS 23.040 9.2.3.11) as 27.005's time string */
+static void at_scts(GString *g, const uint8_t *t)
+{
+    int d[7];
+    int tz;
+
+    for (int i = 0; i < 7; i++) {
+        d[i] = (t[i] & 0xf) * 10 + (t[i] >> 4);
+    }
+    tz = (t[6] & 0x7) * 10 + (t[6] >> 4);
+    g_string_append_printf(g, "\"%02d/%02d/%02d,%02d:%02d:%02d%c%02d\"",
+                           d[0], d[1], d[2], d[3], d[4], d[5],
+                           t[6] & 0x8 ? '-' : '+', tz);
+}
+
+/* a quoted string of the TE's character set */
+static void at_quoted(RM520NState *s, GString *g, const char *str)
+{
+    g_string_append_c(g, '"');
+    sms_te_str(g, str, s->cscs);
+    g_string_append_c(g, '"');
+}
+
+/* a message's user data in text mode: its text (GSM 7-bit, no header) in
+ * the TE's character set, else its octets in hex; its length (characters,
+ * or octets) */
+static int at_text_data(RM520NState *s, GString *g, const uint8_t *t,
+                        int n, const SmsTpdu *p)
+{
+    if (p->alphabet == SMS_GSM7 && !p->udhi) {
+        uint8_t sept[160];
+        int k = sms_gsm7_unpack(t + p->ud, n - p->ud, 0, p->udl, sept);
+
+        sms_te_text(g, sept, k, s->cscs);
+        return k;
+    }
+    for (int i = 0; i < (p->alphabet == SMS_GSM7 ? (p->udl * 7 + 7) / 8 :
+                         p->udl); i++) {
+        g_string_append_printf(g, "%02X", t[p->ud + i]);
+    }
+    return p->alphabet == SMS_GSM7 ? (p->udl * 7 + 7) / 8 : p->udl;
+}
+
+/*
+ * A stored message as +CMGL (@index >= 0) or +CMGR (@index < 0) gives it,
+ * by +CMGF and +CSDH: its line, then its PDU or text
+ */
+static void at_show(RM520NState *s, GString *g, int index, const RmSms *m)
+{
+    const char *head = index >= 0 ? "+CMGL: " : "+CMGR: ";
+    int off = sms_tpdu_off(m->pdu, m->len), stat = at_stat(m->tag);
+    const uint8_t *t = m->pdu + off;
+    int n = m->len - off;
+    char smsc[48];
+    GString *data;
+    SmsTpdu p;
+    int len;
+
+    g_string_append(g, head);
+    if (index >= 0) {
+        g_string_append_printf(g, "%d,", index);
+    }
+    if (!s->cmgf) {                             /* PDU mode */
+        g_string_append_printf(g, "%d,,%d\r\n", stat, n);
+        for (int i = 0; i < m->len; i++) {
+            g_string_append_printf(g, "%02X", m->pdu[i]);
+        }
+        g_string_append(g, "\r\n");
+        return;
+    }
+    g_string_append_printf(g, "\"%s\",", at_stat_name[stat]);
+    if (!sms_parse(t, n, m->tag >= SMS_MO_SENT, &p)) {
+        g_string_append(g, "\"\",\r\n\r\n");     /* (none we can read) */
+        return;
+    }
+    sms_addr_text(m->pdu, m->len, true, smsc, sizeof(smsc));
+    if (p.mti == 2 && m->tag < SMS_MO_SENT) {   /* a status report */
+        g_string_append_printf(g, "%d,%d,", t[0], p.mr);
+        at_quoted(s, g, p.addr);
+        g_string_append_printf(g, ",%d,", p.addr_type);
+        len = 2 + sms_addr_text(t + 2, n - 2, false, smsc, sizeof(smsc));
+        at_scts(g, t + len);
+        g_string_append_c(g, ',');
+        at_scts(g, t + len + 7);
+        g_string_append_printf(g, ",%d\r\n", t[len + 14]);
+        return;
+    }
+    data = g_string_new(NULL);
+    len = at_text_data(s, data, t, n, &p);
+    at_quoted(s, g, p.addr);
+    g_string_append_c(g, ',');                  /* (no <alpha>) */
+    if (p.mti == 0) {                           /* SMS-DELIVER: its time */
+        g_string_append_c(g, ',');
+        at_scts(g, t + p.ud - 8);
+    } else if (index >= 0) {
+        g_string_append_c(g, ',');              /* (no <scts>) */
+    }
+    if (s->csdh) {
+        if (index >= 0) {
+            g_string_append_printf(g, ",%d,%d", p.addr_type, len);
+        } else {
+            g_string_append_printf(g, ",%d,%d,%d,%d,", p.addr_type, t[0],
+                                   p.pid, p.dcs);
+            if (p.mti == 1 && p.vp) {
+                g_string_append_printf(g, "%d,", t[p.vp]);
+            } else if (p.mti == 1) {
+                g_string_append_c(g, ',');
+            }
+            at_quoted(s, g, smsc);
+            g_string_append_printf(g, ",%d,%d", smsc[0] == '+' ? 145 : 129,
+                                   len);
+        }
+    }
+    g_string_append_printf(g, "\r\n%s\r\n", data->str);
+    g_string_free(data, true);
+}
+
+/* an unsolicited result code (its text: framed) */
+static void at_urc_g(RM520NState *s, GString *g)
+{
+    at_urc(s, g->str);
+    g_string_free(g, true);
+}
+
+/*
+ * A message for the modem, before WMS stores it: given to the TE instead
+ * (+CNMI's <mt> 2, for any class but 2's; 3, for class 3's; <ds> 1, a
+ * status report), as +CMT or +CDS. True if so
+ */
+static bool at_to_te(RM520NState *s, const uint8_t *pdu, int len,
+                     const SmsTpdu *p)
+{
+    const uint8_t *cnmi = s->sms.cnmi;
+    int off = sms_tpdu_off(pdu, len);
+    GString *g;
+
+    if (p->mti == 0 ? !((cnmi[1] == 2 && p->cls != 2) ||
+                        (cnmi[1] == 3 && p->cls == 3)) : cnmi[3] != 1) {
+        return false;
+    }
+    g = g_string_new(p->mti == 0 ? "+CMT: " : "+CDS: ");
+    if (!s->cmgf) {
+        g_string_append_printf(g, "%s%d\r\n", p->mti == 0 ? "," : "",
+                               len - off);
+        for (int i = 0; i < len; i++) {
+            g_string_append_printf(g, "%02X", pdu[i]);
+        }
+    } else if (p->mti == 0) {
+        const uint8_t *t = pdu + off;
+        GString *data = g_string_new(NULL);
+        int n = at_text_data(s, data, t, len - off, p);
+        char smsc[48];
+
+        sms_addr_text(pdu, len, true, smsc, sizeof(smsc));
+        at_quoted(s, g, p->addr);
+        g_string_append(g, ",,");
+        at_scts(g, t + p->ud - 8);
+        if (s->csdh) {
+            g_string_append_printf(g, ",%d,%d,%d,%d,", p->addr_type, t[0],
+                                   p->pid, p->dcs);
+            at_quoted(s, g, smsc);
+            g_string_append_printf(g, ",%d,%d", smsc[0] == '+' ? 145 : 129,
+                                   n);
+        }
+        g_string_append_printf(g, "\r\n%s", data->str);
+        g_string_free(data, true);
+    } else {
+        const uint8_t *t = pdu + off;
+        char ra[48];
+        int k = 2 + sms_addr_text(t + 2, len - off - 2, false, ra,
+                                  sizeof(ra));
+
+        g_string_append_printf(g, "%d,%d,", t[0], p->mr);
+        at_quoted(s, g, ra);
+        g_string_append_printf(g, ",%d,", p->addr_type);
+        at_scts(g, t + k);
+        g_string_append_c(g, ',');
+        at_scts(g, t + k + 7);
+        g_string_append_printf(g, ",%d", t[k + 14]);
+    }
+    s->cnma = p->mti == 0 && s->csms == 1;      /* (to acknowledge) */
+    at_urc_g(s, g);
+    return true;
+}
+
+/* ... and one stored: +CMTI (+CNMI's <mt> 1-3: those not given to the
+ * TE), +CDSI (a status report, <ds> 2) */
+static void at_stored(RM520NState *s, int mem, int index, const SmsTpdu *p)
+{
+    const uint8_t *cnmi = s->sms.cnmi;
+
+    if (p->mti == 0 ? cnmi[1] >= 1 : cnmi[3] == 2) {
+        g_autofree char *urc = g_strdup_printf(
+            "%s: \"%s\",%d", p->mti == 0 ? "+CMTI" : "+CDSI",
+            sms_mem_name[mem], index);
+
+        at_urc(s, urc);
+    }
+}
+
+/* a +CMS error for the command (at_line gives it) */
+static bool at_cms(RM520NState *s, int err)
+{
+    s->at_cms = err;
+    return false;
+}
+
+/* the PDU or text after the prompt, Ctrl-Z ending it: sent (+CMGS) or
+ * written (+CMGW) */
+static void at_sms_go(RM520NState *s, int port)
+{
+    int k = port - TTY_AT1;
+    const char *in = s->at_text[k];
+    int n = s->at_text_len[k];
+    uint8_t raw[SMS_PDU_MAX], *t;
+    g_autofree char *res = NULL;
+    int len, err = -1, index;
+    uint16_t mr, qerr;
+    SmsTpdu p;
+
+    if (!s->cmgf) {                             /* PDU mode: hex */
+        if (n % 2 || n / 2 > SMS_PDU_MAX || n < 4) {
+            err = 304;
+            goto done;
+        }
+        for (int i = 0; i < n / 2; i++) {
+            int hi = at_hex(in[2 * i]), lo = at_hex(in[2 * i + 1]);
+
+            if (hi < 0 || lo < 0) {
+                err = 304;
+                goto done;
+            }
+            raw[i] = hi << 4 | lo;
+        }
+        len = n / 2;
+        if (sms_tpdu_off(raw, len) < 0 ||
+            len - sms_tpdu_off(raw, len) != s->at_pdu_len[k]) {
+            err = 304;                          /* (its <length> not so) */
+            goto done;
+        }
+    } else {                                    /* text mode: a SUBMIT */
+        uint8_t ud[160];
+        int dcs = s->csmp[3], vpf, a, udl;
+
+        t = raw + 1;
+        raw[0] = 0;                             /* (the module's SMSC) */
+        t[0] = (s->csmp[0] & ~3) | 1;
+        vpf = t[0] >> 3 & 3;
+        t[1] = 0;                               /* (TP-MR: the module's) */
+        a = sms_addr_bcd(s->at_da[k], false, t + 2);
+        if (a < 0) {
+            err = 305;
+            goto done;
+        }
+        if (s->at_toda[k] >= 0) {
+            t[3] = s->at_toda[k] | 0x80;
+        }
+        len = 2 + a;
+        t[len++] = s->csmp[2];
+        t[len++] = dcs;
+        if (vpf == 2) {
+            t[len++] = s->csmp[1];
+        } else if (vpf) {
+            t[0] &= ~0x18;                      /* (absolute, enhanced: not
+                                                   kept here) */
+        }
+        if ((dcs >> 6 == 0 && (dcs & 0x0c) == 0) ||
+            (dcs >> 4 == 0xf && !(dcs & 0x04)) || dcs >> 4 == 0xc ||
+            dcs >> 4 == 0xd) {                  /* GSM 7-bit */
+            udl = sms_te_septets(in, n, s->cscs, ud, 160);
+            if (udl < 0) {
+                err = 305;
+                goto done;
+            }
+            t[len++] = udl;
+            len += sms_gsm7_pack(ud, udl, 0, t + len);
+        } else {                                /* 8-bit, UCS2: hex */
+            if (n % 2 || n / 2 > 140) {
+                err = 305;
+                goto done;
+            }
+            t[len++] = n / 2;
+            for (int i = 0; i < n / 2; i++) {
+                int hi = at_hex(in[2 * i]), lo = at_hex(in[2 * i + 1]);
+
+                if (hi < 0 || lo < 0) {
+                    err = 305;
+                    goto done;
+                }
+                t[len++] = hi << 4 | lo;
+            }
+        }
+        len += 1;                               /* (with the SMSC's) */
+    }
+    if (s->at_prompt[k] == AT_SMS_SEND) {
+        qerr = wms_send(s, raw, len, &mr);
+        if (qerr) {
+            err = qerr == QMI_ERR_DELIVERY_FAILURE ? 331 :
+                  qerr == QMI_ERR_SMSC_ADDR ? 330 : s->cmgf ? 305 : 304;
+            goto done;
+        }
+        res = g_strdup_printf("\r\n+CMGS: %d\r\n\r\nOK\r\n", mr);
+    } else {
+        int off = sms_tpdu_off(raw, len);
+        bool mo = sms_parse(raw + off, len - off, true, &p);
+        int stat = s->at_stat[k];
+
+        if (!mo && !sms_parse(raw + off, len - off, false, &p)) {
+            err = s->cmgf ? 305 : 304;
+            goto done;
+        }
+        if (stat < 0) {
+            stat = mo ? 2 : 1;                  /* (STO UNSENT, REC READ) */
+        }
+        index = sms_put(&s->sms, s->sms.cpms[1], -1, at_tag(stat), raw, len);
+        if (index < 0) {
+            err = 322;                          /* (memory full) */
+            goto done;
+        }
+        sms_save(&s->sms);
+        qemu_log("rm520n: SMS: written: %s %d\n",
+                 sms_mem_name[s->sms.cpms[1]], index);
+        res = g_strdup_printf("\r\n+CMGW: %d\r\n\r\nOK\r\n", index);
+    }
+done:
+    s->at_prompt[k] = AT_SMS_NONE;
+    if (err >= 0) {
+        res = g_strdup_printf("\r\n+CMS ERROR: %d\r\n", err);
+    }
+    tty_out(s, port, res);
+}
+
+/* a byte the host typed after the prompt */
+static void at_sms_rx(RM520NState *s, int port, char ch)
+{
+    int k = port - TTY_AT1;
+
+    if (ch == 0x1b) {                           /* ESC: not sent */
+        s->at_prompt[k] = AT_SMS_NONE;
+        tty_out(s, port, "\r\nOK\r\n");
+    } else if (ch == 0x1a) {                    /* Ctrl-Z: sent */
+        at_sms_go(s, port);
+    } else if (ch == '\r') {
+        if (s->cmgf && s->at_text_len[k] < (int)sizeof(s->at_text[k])) {
+            s->at_text[k][s->at_text_len[k]++] = '\n';  /* (a new line) */
+            tty_out(s, port, "\r\n> ");
+        }
+    } else if (ch == 8 || ch == 127) {
+        s->at_text_len[k] -= s->at_text_len[k] > 0;
+    } else if (ch != '\n' &&
+               s->at_text_len[k] < (int)sizeof(s->at_text[k])) {
+        char e[2] = { ch, 0 };
+
+        s->at_text[k][s->at_text_len[k]++] = ch;
+        if (s->at_echo[k]) {
+            tty_out(s, port, e);
+        }
+    }
+}
+
+/* a quoted argument (@arg, at a "), its text in @out (from the TE's
+ * character set); where after it, or NULL */
+static const char *at_arg_str(RM520NState *s, const char *arg, char *out,
+                              int max)
+{
+    const char *end;
+    g_autofree char *raw = NULL;
+
+    if (*arg != '"' || !(end = strchr(arg + 1, '"'))) {
+        return NULL;
+    }
+    raw = g_strndup(arg + 1, end - arg - 1);
+    return sms_te_ascii(raw, s->cscs, out, max) ? end + 1 : NULL;
+}
+
+/* numbers after a command's =: how many, each -1 if left out ("1,,3") */
+static int at_ints(const char *arg, int *v, int max)
+{
+    int n = 0;
+
+    while (n < max) {
+        char *end;
+
+        v[n] = -1;
+        if (g_ascii_isdigit(*arg)) {
+            v[n] = strtol(arg, &end, 10);
+            arg = end;
+        }
+        n++;
+        if (*arg != ',') {
+            break;
+        }
+        arg++;
+    }
+    return *arg ? -1 : n;
+}
+
+/*
+ * An SMS command of 27.005's: 1 if it was one (its answer given; false
+ * from it: at_line's error, +CMS's if at_cms set), else 0
+ */
+static int at_sms(RM520NState *s, int port, const char *cmd, bool *ok)
+{
+    RmSmsStore *st = &s->sms;
+    int k = port - TTY_AT1, v[6], n, mem;
+    const char *arg = NULL;
+    GString *g;
+
+    *ok = true;
+#define AT(name)    (!g_ascii_strcasecmp(cmd, name))
+#define ATP(name)   (!g_ascii_strncasecmp(cmd, name, strlen(name)) && \
+                     (arg = cmd + strlen(name)))
+    if (AT("+CSMS=?")) {
+        at_info(s, port, "+CSMS: (0,1)");
+    } else if (AT("+CSMS?")) {
+        at_info(s, port, "+CSMS: %d,1,1,1", s->csms);
+    } else if (ATP("+CSMS=")) {
+        if (at_ints(arg, v, 1) != 1 || v[0] < 0 || v[0] > 1) {
+            *ok = at_cms(s, 302);
+        } else {
+            s->csms = v[0];
+            at_info(s, port, "+CSMS: 1,1,1");
+        }
+    } else if (AT("+CMGF=?")) {
+        at_info(s, port, "+CMGF: (0,1)");
+    } else if (AT("+CMGF?")) {
+        at_info(s, port, "+CMGF: %d", s->cmgf);
+    } else if (AT("+CMGF") || ATP("+CMGF=")) {
+        n = AT("+CMGF") ? 1 : at_ints(arg, v, 1);
+        if (AT("+CMGF")) {
+            v[0] = 0;
+        }
+        if (n != 1 || v[0] < 0 || v[0] > 1) {
+            *ok = false;
+        } else {
+            s->cmgf = v[0];
+        }
+    } else if (AT("+CSCS=?")) {
+        at_info(s, port, "+CSCS: (\"GSM\",\"IRA\",\"UCS2\")");
+    } else if (AT("+CSCS?")) {
+        at_info(s, port, "+CSCS: \"%s\"", at_cscs_name[s->cscs]);
+    } else if (ATP("+CSCS=")) {
+        n = -1;
+        for (int i = 0; i < ARRAY_SIZE(at_cscs_name); i++) {
+            g_autofree char *q = g_strdup_printf("\"%s\"", at_cscs_name[i]);
+
+            n = g_ascii_strcasecmp(arg, q) ? n : i;
+        }
+        if (n < 0) {
+            *ok = false;
+        } else {
+            s->cscs = n;
+        }
+    } else if (AT("+CSCA=?")) {
+        /* (OK) */
+    } else if (AT("+CSCA?")) {
+        g = g_string_new("+CSCA: ");
+        at_quoted(s, g, st->smsc);
+        g_string_append_printf(g, ",%d", st->smsc[0] == '+' ? 145 : 129);
+        at_info(s, port, "%s", g->str);
+        g_string_free(g, true);
+    } else if (ATP("+CSCA=")) {
+        char num[24];
+        uint8_t b[12];
+
+        arg = at_arg_str(s, arg, num, sizeof(num));
+        if (!arg || (*arg && (*arg != ',' ||
+                              at_ints(arg + 1, v, 1) != 1)) ||
+            sms_addr_bcd(num, true, b) < 0) {
+            *ok = false;
+        } else {
+            if (*arg && v[0] == 145 && num[0] != '+') {
+                memmove(num + 1, num, sizeof(num) - 1);
+                num[0] = '+';
+                num[sizeof(num) - 1] = 0;
+            }
+            g_strlcpy(st->smsc, num, sizeof(st->smsc));
+            sms_save(st);
+        }
+    } else if (AT("+CPMS=?")) {
+        at_info(s, port, "+CPMS: (\"SM\",\"ME\",\"MT\"),(\"SM\",\"ME\","
+                "\"MT\"),(\"SM\",\"ME\",\"MT\")");
+    } else if (AT("+CPMS?")) {
+        int m[3] = { st->cpms[0], st->cpms[1], at_mem3(s) };
+
+        at_info(s, port, "+CPMS: \"%s\",%d,%d,\"%s\",%d,%d,\"%s\",%d,%d",
+                sms_mem_name[m[0]], sms_count(st, m[0]), sms_slots(m[0]),
+                sms_mem_name[m[1]], sms_count(st, m[1]), sms_slots(m[1]),
+                sms_mem_name[m[2]], sms_count(st, m[2]), sms_slots(m[2]));
+    } else if (ATP("+CPMS=")) {
+        g_auto(GStrv) mems = g_strsplit(arg, ",", 4);
+        int m[3] = { -1, -1, -1 };
+
+        n = g_strv_length(mems);
+        for (int i = 0; i < n && i < 3; i++) {
+            m[i] = at_mem(mems[i]);
+        }
+        if (n < 1 || n > 3 || m[0] < 0 || (n > 1 && m[1] < 0) ||
+            (n > 2 && m[2] < 0)) {
+            *ok = at_cms(s, 302);
+        } else {
+            st->cpms[0] = m[0];
+            st->cpms[1] = n > 1 ? m[1] : st->cpms[1];
+            if (n > 2) {                        /* (mem3: WMS's routes) */
+                for (int c = 0; c < SMS_CLASSES; c++) {
+                    if (c != 2) {
+                        st->route_storage[c] = m[2];
+                        st->route_action[c] = SMS_STORE;
+                    }
+                }
+            }
+            sms_save(st);
+            m[1] = st->cpms[1];
+            m[2] = at_mem3(s);
+            at_info(s, port, "+CPMS: %d,%d,%d,%d,%d,%d",
+                    sms_count(st, m[0]), sms_slots(m[0]),
+                    sms_count(st, m[1]), sms_slots(m[1]),
+                    sms_count(st, m[2]), sms_slots(m[2]));
+        }
+    } else if (AT("+CMGL=?")) {
+        at_info(s, port, s->cmgf ? "+CMGL: (\"REC UNREAD\",\"REC READ\","
+                "\"STO UNSENT\",\"STO SENT\",\"ALL\")" : "+CMGL: (0-4)");
+    } else if (AT("+CMGL") || ATP("+CMGL=")) {
+        int stat = -1;
+
+        if (AT("+CMGL")) {
+            stat = 0;                           /* (REC UNREAD) */
+        } else if (s->cmgf) {
+            stat = at_stat_of(arg);
+        } else if (at_ints(arg, v, 1) == 1 && v[0] >= 0 && v[0] <= 4) {
+            stat = v[0];
+        }
+        if (stat < 0) {
+            *ok = at_cms(s, s->cmgf ? 305 : 304);
+            return 1;
+        }
+        mem = st->cpms[0];
+        g = g_string_new(NULL);
+        for (int i = 0; i < sms_slots(mem); i++) {
+            RmSms *m = &st->mem[mem][i];
+
+            if (m->len && (stat == 4 || at_stat(m->tag) == stat)) {
+                at_show(s, g, i, m);
+                if (m->tag == SMS_MT_UNREAD) {
+                    m->tag = SMS_MT_READ;       /* (read now) */
+                }
+            }
+        }
+        if (g->len) {
+            g_string_prepend(g, "\r\n");
+            tty_out(s, port, g->str);
+            sms_save(st);
+        }
+        g_string_free(g, true);
+    } else if (ATP("+CMGR=")) {
+        mem = st->cpms[0];
+        if (at_ints(arg, v, 1) != 1 || v[0] < 0 || v[0] >= sms_slots(mem)) {
+            *ok = at_cms(s, 321);
+        } else if (st->mem[mem][v[0]].len) {    /* (an empty one: OK) */
+            RmSms *m = &st->mem[mem][v[0]];
+
+            g = g_string_new("\r\n");
+            at_show(s, g, -1, m);
+            tty_out(s, port, g->str);
+            g_string_free(g, true);
+            if (m->tag == SMS_MT_UNREAD) {
+                m->tag = SMS_MT_READ;
+                sms_save(st);
+            }
+        }
+    } else if (AT("+CMGD=?")) {
+        mem = st->cpms[0];
+        g = g_string_new("+CMGD: (");
+        for (int i = 0; i < sms_slots(mem); i++) {
+            if (st->mem[mem][i].len) {
+                g_string_append_printf(g, "%d,", i);
+            }
+        }
+        if (g->str[g->len - 1] == ',') {
+            g_string_truncate(g, g->len - 1);
+        }
+        g_string_append(g, "),(0-4)");
+        at_info(s, port, "%s", g->str);
+        g_string_free(g, true);
+    } else if (ATP("+CMGD=")) {
+        mem = st->cpms[0];
+        n = at_ints(arg, v, 2);
+        if (n < 1 || (n == 2 && (v[1] < 0 || v[1] > 4)) ||
+            ((n == 1 || v[1] <= 0) &&
+             (v[0] < 0 || v[0] >= sms_slots(mem)))) {
+            *ok = at_cms(s, 321);
+        } else {
+            int flag = n == 2 ? v[1] : 0, count = 0;
+
+            for (int i = 0; i < sms_slots(mem); i++) {
+                RmSms *m = &st->mem[mem][i];
+
+                if (m->len && (flag ? (flag == 4 || m->tag == SMS_MT_READ ||
+                                       (flag >= 2 && m->tag == SMS_MO_SENT) ||
+                                       (flag >= 3 &&
+                                        m->tag == SMS_MO_UNSENT)) :
+                               i == v[0])) {
+                    sms_drop(st, mem, i);
+                    count++;
+                }
+            }
+            sms_save(st);
+            qemu_log("rm520n: SMS: %d deleted from %s\n", count,
+                     sms_mem_name[mem]);
+        }
+    } else if (AT("+CMGS=?") || AT("+CMGW=?") || AT("+CMSS=?") ||
+               AT("+CMGR=?")) {
+        /* (OK) */
+    } else if (ATP("+CMGS=") || ATP("+CMGW=") || AT("+CMGW")) {
+        bool send = cmd[4] == 'S' || cmd[4] == 's';
+
+        s->at_toda[k] = -1;
+        s->at_stat[k] = -1;
+        s->at_da[k][0] = 0;
+        if (AT("+CMGW")) {
+            arg = "";
+        }
+        if (s->cmgf) {                          /* <da>[,<toda>[,<stat>]] */
+            if (*arg) {
+                arg = at_arg_str(s, arg, s->at_da[k], sizeof(s->at_da[k]));
+                if (!arg) {
+                    *ok = at_cms(s, 305);
+                    return 1;
+                }
+            } else if (send) {
+                *ok = at_cms(s, 305);
+                return 1;
+            }
+            if (*arg == ',') {
+                g_autofree char *rest = g_strdup(arg + 1);
+                char *c = strchr(rest, ',');
+                int i = 0;
+
+                if (c) {
+                    *c++ = 0;
+                    i = at_stat_of(c);
+                    if (i < 0 || i > 3 || send) {
+                        *ok = at_cms(s, 305);
+                        return 1;
+                    }
+                    s->at_stat[k] = i;
+                }
+                if (*rest && at_ints(rest, v, 1) == 1) {
+                    s->at_toda[k] = v[0];
+                } else if (*rest) {
+                    *ok = at_cms(s, 305);
+                    return 1;
+                }
+            }
+        } else {                                /* <length>[,<stat>] */
+            n = at_ints(arg, v, 2);
+            if (n < 1 || v[0] < 1 || v[0] > 164 || (n == 2 && send) ||
+                (n == 2 && (v[1] < 0 || v[1] > 3))) {
+                *ok = at_cms(s, 304);
+                return 1;
+            }
+            s->at_pdu_len[k] = v[0];
+            s->at_stat[k] = n == 2 ? v[1] : -1;
+        }
+        s->at_text_len[k] = 0;
+        s->at_prompt[k] = send ? AT_SMS_SEND : AT_SMS_WRITE;
+    } else if (ATP("+CMSS=")) {
+        char da[48] = "";
+        uint8_t raw[SMS_PDU_MAX];
+        uint16_t mr, qerr;
+        int off, toda = -1;
+        RmSms *m;
+
+        mem = st->cpms[1];
+        n = at_ints(arg, v, 1);
+        if (n != 1) {                           /* <index>,<da>[,<toda>] */
+            const char *c = strchr(arg, ',');
+
+            if (!c || (v[0] = atoi(arg), c = at_arg_str(s, c + 1, da,
+                                                        sizeof(da))) == NULL ||
+                (*c && (*c != ',' || at_ints(c + 1, &toda, 1) != 1))) {
+                *ok = at_cms(s, 305);
+                return 1;
+            }
+        }
+        if (v[0] < 0 || v[0] >= sms_slots(mem) || !st->mem[mem][v[0]].len) {
+            *ok = at_cms(s, 321);
+            return 1;
+        }
+        m = &st->mem[mem][v[0]];
+        if (m->tag < SMS_MO_SENT) {
+            *ok = at_cms(s, 302);               /* (a received one) */
+            return 1;
+        }
+        memcpy(raw, m->pdu, m->len);
+        n = m->len;
+        off = sms_tpdu_off(raw, n);
+        if (*da) {                              /* (its DA replaced) */
+            uint8_t a[12];
+            int was = (raw[off + 2] + 1) / 2 + 2, now;
+
+            now = sms_addr_bcd(da, false, a);
+            if (now < 0 || n - was + now > SMS_PDU_MAX) {
+                *ok = at_cms(s, 305);
+                return 1;
+            }
+            if (toda >= 0) {
+                a[1] = toda | 0x80;
+            }
+            memmove(raw + off + 2 + now, raw + off + 2 + was,
+                    n - off - 2 - was);
+            memcpy(raw + off + 2, a, now);
+            n += now - was;
+        }
+        qerr = wms_send(s, raw, n, &mr);
+        if (qerr) {
+            *ok = at_cms(s, qerr == QMI_ERR_DELIVERY_FAILURE ? 331 :
+                            qerr == QMI_ERR_SMSC_ADDR ? 330 : 304);
+            return 1;
+        }
+        m->tag = SMS_MO_SENT;
+        sms_save(st);
+        at_info(s, port, "+CMSS: %d", mr);
+    } else if (AT("+CNMI=?")) {
+        at_info(s, port, "+CNMI: (0-2),(0-3),(0,2),(0-2),(0,1)");
+    } else if (AT("+CNMI?")) {
+        at_info(s, port, "+CNMI: %d,%d,%d,%d,%d", st->cnmi[0], st->cnmi[1],
+                st->cnmi[2], st->cnmi[3], st->cnmi[4]);
+    } else if (AT("+CNMI") || ATP("+CNMI=")) {
+        static const int top[5] = { 2, 3, 2, 2, 1 };
+
+        n = AT("+CNMI") ? 0 : at_ints(arg, v, 5);
+        if (n < 0) {
+            *ok = at_cms(s, 303);
+            return 1;
+        }
+        for (int i = 0; i < n; i++) {
+            if (v[i] > top[i] || (i == 2 && v[i] == 1)) {
+                *ok = at_cms(s, 303);
+                return 1;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            if (v[i] >= 0) {
+                st->cnmi[i] = v[i];
+            }
+        }
+        sms_save(st);
+    } else if (AT("+CNMA=?")) {
+        at_info(s, port, "+CNMA: (0-2)");
+    } else if (AT("+CNMA") || ATP("+CNMA=")) {
+        if (!s->cnma || s->csms != 1) {
+            *ok = at_cms(s, 340);               /* (none expected) */
+        } else {
+            s->cnma = false;
+        }
+    } else if (AT("+CSDH=?")) {
+        at_info(s, port, "+CSDH: (0,1)");
+    } else if (AT("+CSDH?")) {
+        at_info(s, port, "+CSDH: %d", s->csdh);
+    } else if (AT("+CSDH") || ATP("+CSDH=")) {
+        n = AT("+CSDH") ? 1 : at_ints(arg, v, 1);
+        if (AT("+CSDH")) {
+            v[0] = 0;
+        }
+        if (n != 1 || v[0] < 0 || v[0] > 1) {
+            *ok = false;
+        } else {
+            s->csdh = v[0];
+        }
+    } else if (AT("+CSMP=?")) {
+        /* (OK) */
+    } else if (AT("+CSMP?")) {
+        at_info(s, port, "+CSMP: %d,%d,%d,%d", s->csmp[0], s->csmp[1],
+                s->csmp[2], s->csmp[3]);
+    } else if (ATP("+CSMP=")) {
+        n = at_ints(arg, v, 4);
+        if (n < 1 || n > 4) {
+            *ok = at_cms(s, 305);
+            return 1;
+        }
+        for (int i = 0; i < n; i++) {
+            if (v[i] > 255) {
+                *ok = at_cms(s, 305);
+                return 1;
+            }
+            if (v[i] >= 0) {
+                s->csmp[i] = v[i];
+            }
+        }
+    } else if (AT("+CMMS=?")) {
+        at_info(s, port, "+CMMS: (0-2)");
+    } else if (AT("+CMMS?")) {
+        at_info(s, port, "+CMMS: %d", s->cmms);
+    } else if (ATP("+CMMS=")) {
+        if (at_ints(arg, v, 1) != 1 || v[0] < 0 || v[0] > 2) {
+            *ok = at_cms(s, 303);
+        } else {
+            s->cmms = v[0];
+        }
+    } else if (AT("+CSCB=?")) {
+        at_info(s, port, "+CSCB: (0,1)");
+    } else if (AT("+CSCB?")) {
+        at_info(s, port, "+CSCB: 0,\"\",\"\"");
+    } else if (ATP("+CSCB=")) {
+        /* (taken: no cell broadcast here) */
+    } else {
+        return 0;
+    }
+#undef AT
+#undef ATP
+    return 1;
 }
 
 /* a time of the host's clock (UTC): hhmmss and ddmmyy */
@@ -2213,8 +3122,12 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
     char hms[16], dmy[16], plmn[16];
     const char *arg;
     uint8_t was;
+    bool sms_ok;
 
     *cme = -1;
+    if (at_sms(s, port, cmd, &sms_ok)) {
+        return sms_ok;
+    }
     snprintf(plmn, sizeof(plmn), c->mnc_digits == 3 ? "%03u%03u" : "%03u%02u",
              c->mcc % 1000, c->mnc % 1000);
 #define IS(name)    (!g_ascii_strcasecmp(cmd, name))
@@ -2271,8 +3184,7 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
         }
     } else if (PREFIX("+QSIMSTAT=") || PREFIX("+QSIMDET=") ||
                PREFIX("+CREG=") || PREFIX("+CGREG=") || PREFIX("+CEREG=") ||
-               PREFIX("+C5GREG=") || PREFIX("+CSCS=") || PREFIX("+CMGF=") ||
-               PREFIX("+CNMI=") || PREFIX("+QURCCFG=") || PREFIX("+QCFG=") ||
+               PREFIX("+C5GREG=") || PREFIX("+QURCCFG=") || PREFIX("+QCFG=") ||
                PREFIX("+QNWPREFCFG=") || PREFIX("+CGEREP=") ||
                PREFIX("+CTZR=") || PREFIX("+CGDCONT=") ||
                PREFIX("+QINDCFG=")) {
@@ -2468,7 +3380,7 @@ static void at_line(RM520NState *s, int port, char *line)
 {
     char *c = line;
     bool quoted = false;
-    int cme = -1;
+    int cme = -1, k = port - TTY_AT1;
 
     while (*c == ' ') {
         c++;
@@ -2504,6 +3416,7 @@ static void at_line(RM520NState *s, int port, char *line)
             }
             save = *end;
             *end = '\0';
+            s->at_cms = -1;
             if (!at_command(s, port, c, &cme)) {
                 goto error;
             }
@@ -2511,15 +3424,26 @@ static void at_line(RM520NState *s, int port, char *line)
             c = end;
             continue;
         }
+        s->at_cms = -1;
         if (!at_command(s, port, c, &cme)) {
             goto error;
+        }
+        if (s->at_prompt[k]) {                  /* (+CMGS, +CMGW: its PDU or
+                                                   text next) */
+            tty_out(s, port, "\r\n> ");
+            return;
         }
         c = end;
     }
     tty_out(s, port, "\r\nOK\r\n");
     return;
 error:
-    if (s->cmee && cme >= 0) {
+    if (s->at_cms >= 0) {
+        g_autofree char *e = g_strdup_printf("\r\n+CMS ERROR: %d\r\n",
+                                             s->at_cms);
+
+        tty_out(s, port, e);
+    } else if (s->cmee && cme >= 0) {
         g_autofree char *e = g_strdup_printf("\r\n+CME ERROR: %d\r\n", cme);
 
         tty_out(s, port, e);
@@ -2536,6 +3460,10 @@ static void at_rx(RM520NState *s, int port, const uint8_t *b, int n)
     for (int i = 0; i < n; i++) {
         char ch = b[i];
 
+        if (s->at_prompt[k]) {                  /* (after "> ") */
+            at_sms_rx(s, port, ch);
+            continue;
+        }
         if (s->at_echo[k]) {
             char e[2] = { ch, 0 };
 
@@ -3279,6 +4207,11 @@ static void rm520n_handle_reset(USBDevice *dev)
     s->at_len[0] = s->at_len[1] = 0;
     s->at_echo[0] = s->at_echo[1] = true;       /* (E1, as it starts) */
     s->cmee = 0;
+    s->cmgf = s->csdh = s->csms = s->cmms = 0;  /* (27.005's, as it starts) */
+    s->cscs = SMS_CSCS_GSM;
+    memcpy(s->csmp, (uint8_t[]){ 17, 167, 0, 0 }, 4);
+    s->cnma = false;
+    s->at_prompt[0] = s->at_prompt[1] = 0;
     s->gnss = false;
     timer_del(s->nmea);
     s->diag_in_len = 0;                         /* (DIAG as the firmware */

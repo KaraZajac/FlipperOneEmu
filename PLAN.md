@@ -403,7 +403,9 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       WMS, as ModemManager has them: the module's memories (the SIM's 50, its own
       255), the routes, a message from the cell's air stored and told (a silent one,
       and the SIM's, not), one sent to the air, all kept in the device's
-      `modem-sms.json` (2026-12-05, log 169). Not yet: SMS over AT (+CMGS ...)
+      `modem-sms.json` (2026-12-05, log 169); SMS over AT as the module's manual has
+      them (27.005: text and PDU mode, its character sets, the memories, list, read,
+      write, send, delete, +CMTI and +CMT), the same memories (log 170)
 - ◐ A detector of cell-site simulators, as EFF's Rayhunter is, with what the Flipper
       has of its modem besides (research: 2026-11-29). Its DIAG (`ttyUSB0`) as the
       module's firmware serves it: Qualcomm's framing, its version, build, log masks,

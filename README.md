@@ -470,10 +470,12 @@ asking where the modem is (LPP), which answers with its GNSS fix, or asking by S
 (SUPL INIT). The SMS reach the modem too, which takes them as the module does
 (QMI's WMS): the friend's stored and listed by ModemManager (`mmcli -m 0
 --messaging-list-sms`), the silent one and the SIM's not; and the modem's own reach
-the air (`cell_air.py --listen SECONDS`, `--echo` to have each sent back). The
-messages are kept in the device's `modem-sms.json`, as the SIM and the module keep
-theirs. The air moves the modem's GNSS receiver
-too (`{"gnss": {"lat", "lon"}}`), so a scenario can take the device on a journey: `far`
+the air (`cell_air.py --listen SECONDS`, `--echo` to have each sent back). An app
+that talks to the modem itself has them over AT too (TS 27.005's commands, as the
+RM520N's manual has them: `+CMGF`, `+CMGL`, `+CMGS` ...; `scripts/modem_at.py` sends
+some from Flipper OS's shell). The messages are kept in the device's
+`modem-sms.json`, as the SIM and the module keep theirs. The air moves the modem's
+GNSS receiver too (`{"gnss": {"lat", "lon"}}`), so a scenario can take the device on a journey: `far`
 hears the home cell's identity 390 km from home, and `clone` a catcher that copies it on
 its own radio, for a detector that keeps a map of the cells it hears. `scripts/modem_diag.py` is a
 client of the port for Flipper OS's shell: it sets the log masks (Rayhunter's codes

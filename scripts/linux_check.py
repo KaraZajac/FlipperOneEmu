@@ -192,6 +192,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import struct
@@ -692,6 +693,78 @@ def sms_checks(check, con, d, qlog):
           [m[0] for m in kept.get("me", [])] == [1] and kept.get("mr") == 1,
           f"{gone} {log} {kept.get('me')} {kept.get('mr')}")
 
+
+def push_script(con, path, dest):
+    """a script of this PC's onto the device (the console's: no network)"""
+    blob = base64.b64encode(path.read_bytes()).decode()
+    con.run(f"rm -f {dest}.b64", 30)
+    for k in range(0, len(blob), 2000):
+        con.run(f"echo {blob[k:k + 2000]} >> {dest}.b64", 30)
+    con.run(f"base64 -d {dest}.b64 > {dest}", 30)
+
+
+def sms_at_checks(check, con, d, qlog):
+    """the modem's SMS over AT (TS 27.005), as an app uses them with
+    ModemManager stopped (masked: D-Bus would start it again, and it would
+    read the port too) (scripts/modem_at.py on its AT port): text mode,
+    the memories (the echo of sms_checks' there, unread); one sent (+CMGS),
+    which the air sends back: +CMTI, read (+CMGR); one written as a PDU
+    (+CMGW) and sent from the memory (+CMSS); then all deleted (+CMGD's
+    flag 4); ModemManager again, registered, no SMS"""
+    import cell_air
+    push_script(con, ROOT / "scripts" / "modem_at.py", "/tmp/modem_at.py")
+    text = "PDU mode"
+    tpdu = bytes([0x11, 0, len(SMS_FRIEND) - 1]) + \
+        cell_air.sms_digits(SMS_FRIEND) + bytes([0, 0, 0xa7, len(text)]) + \
+        cell_air.gsm7(text)
+    listener = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts" / "cell_air.py"), "-n", d.name,
+         "--listen", "75", "--echo"], stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True)
+    time.sleep(2)                       # (connected)
+    cmds = ["ATE0", "AT+CMGF=1", "AT+CSCS=\"GSM\"", "AT+CSDH=1",
+            "AT+CPMS?", "AT+CMGL=\"ALL\"",
+            f"AT+CMGS=\"{SMS_FRIEND}\"", ">Hi from AT", "wait:CMTI:40",
+            "AT+CMGR=0", "AT+CMGF=0", f"AT+CMGW={len(tpdu)}",
+            ">00" + tpdu.hex().upper(), "AT+CMSS=2", "wait:CMTI:40",
+            "AT+CMGD=0,4", "AT+CPMS?"]
+    got = con.run(
+        "sudo systemctl mask --runtime --now ModemManager >/dev/null 2>&1; "
+        "sleep 2; sudo python3 /tmp/modem_at.py " +
+        " ".join(shlex.quote(c) for c in cmds) + "; sudo systemctl unmask "
+        "--runtime ModemManager >/dev/null 2>&1; sudo systemctl start "
+        "ModemManager; for i in $(seq 90); do mmcli "
+        "-m 0 2>/dev/null | grep -q 'state: .*registered' && break; sleep 1; "
+        "done; mmcli -m 0 --messaging-list-sms | tail -1", 300) or []
+    try:
+        heard = listener.communicate(timeout=90)[0]
+    except subprocess.TimeoutExpired:
+        listener.kill()
+        heard = listener.communicate()[0]
+    (d / "cell-air-at.log").write_text(heard)
+    want = [
+        "OK", "OK", "OK", "OK",
+        '+CPMS: "ME",1,255,"ME",1,255,"ME",1,255', "OK",
+        '+CMGL: 1,"REC UNREAD","+99955507788",,"26/11/30,18:00:00+00",145,24',
+        "Hello from a Flipper One", "OK",
+        ">", "+CMGS: 2", "OK", '+CMTI: "ME",0',
+        '+CMGR: "REC UNREAD","+99955507788",,"26/11/30,18:00:00+00",145,4,0,'
+        '0,"+99900000100",145,10', "Hi from AT", "OK",
+        "OK", ">", "+CMGW: 2", "OK", "+CMSS: 3", "OK", '+CMTI: "ME",3',
+        "OK", '+CPMS: "ME",0,255,"ME",0,255,"ME",0,255', "OK",
+        "No sms messages were found"]
+    # (ModemManager may have read the first echo over AT too, at its +CMTI)
+    got = [re.sub(r'^(\+CMGL: 1,)"REC READ"', r'\1"REC UNREAD"', line.strip())
+           for line in got]
+    check("the modem's SMS over AT (27.005, ModemManager stopped): text mode "
+          "lists the echo; one sent (+CMGS), the air's echo told (+CMTI) and "
+          "read (+CMGR); one written as a PDU (+CMGW) and sent from the "
+          "memory (+CMSS), echoed too; all deleted (+CMGD); ModemManager "
+          "again, no SMS",
+          got == want and
+          "(TP-MR 2): 'Hi from AT'" in heard and
+          "(TP-MR 3): 'PDU mode'" in heard,
+          f"{got} {heard[-300:]!r}")
 
 def diag_frames(raw):
     """a QMDL's log packets (DIAG's frames, unescaped, their CRCs checked):
@@ -2100,6 +2173,7 @@ def uboot_checks(check, d, out, port, net):
           plane[1] != "registered" and plane[2] == "online no" and
           plane[3] == "registered", str(plane))
     sms_checks(check, con, d, qlog)
+    sms_at_checks(check, con, d, qlog)
     qmark, lmark = len(text_of(qlog)), len(text_of(linux))
     con.send("systemctl reboot")
     if menuless:                        # (its autoboot would loop: OS-12)
