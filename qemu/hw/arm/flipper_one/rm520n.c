@@ -24,6 +24,9 @@
  * a netdev, or before passt has answered, a call fails. IPv4 only: an IPv6
  * call is refused, as on a network without IPv6.
  *
+ * SMS: QMI's WMS (below), its messages kept in a file of the device's
+ * ("sms-file": rm520n_sms.c).
+ *
  * The M.2 slot's power and reset are the board's (FULL_CARD_POWER_OFF#
  * and RESET#, which Linux's tree holds released): the modem is on USB
  * while both are. So are W_DISABLE1#, airplane mode while low (Linux's
@@ -51,6 +54,7 @@
 #include "net/net.h"
 #include "net/eth.h"
 #include "flipper_one.h"
+#include "rm520n_sms.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(RM520NState, RM520N)
 
@@ -76,7 +80,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(RM520NState, RM520N)
 /* its services */
 enum {
     SVC_CTL = 0x00, SVC_WDS = 0x01, SVC_DMS = 0x02, SVC_NAS = 0x03,
-    SVC_UIM = 0x0b, SVC_WDA = 0x1a,
+    SVC_WMS = 0x05, SVC_UIM = 0x0b, SVC_WDA = 0x1a,
 };
 
 /* QMI's errors (libqmi's QmiProtocolError) */
@@ -88,6 +92,14 @@ enum {
 #define QMI_ERR_CALL_FAILED     0x000e
 #define QMI_ERR_OUT_OF_CALL     0x000f
 #define QMI_ERR_HW_RESTRICTED   0x0053
+#define QMI_ERR_MISSING_ARG     0x0011
+#define QMI_ERR_INVALID_TID     0x0016
+#define QMI_ERR_INVALID_INDEX   0x0031
+#define QMI_ERR_NO_ENTRY        0x0032
+#define QMI_ERR_STORAGE_FULL    0x0033
+#define QMI_ERR_DELIVERY_FAILURE 0x0038
+#define QMI_ERR_ENCODING        0x003a
+#define QMI_ERR_SMSC_ADDR       0x0049
 #define DOWN_MAX        256             /* packets for the host, at most */
 #define CALL_MTU        1500
 
@@ -103,6 +115,8 @@ enum {
 #define SIM_ICCID       "8900101234567890123"
 #define SIM_IMSI        "001010123456789"
 #define SIM_SPN         "FlipperOneEmu"
+#define SIM_SMSC        "+99900000100"      /* (its EF_SMSP's: the home
+                                               network's, cell_air.py's) */
 
 /* its network, as it starts: LTE on band 3 with an NR cell beside it
  * (EN-DC: 5G NSA); the cell's air may move it (s->cell) */
@@ -168,6 +182,13 @@ struct RM520NState {
     bool w_disable1;                    /* W_DISABLE1# active (low) */
     uint8_t airplane_ctl;               /* AT+QCFG="airplanecontrol" */
     uint32_t link_layer;                /* WDA's: 1 802.3, 2 raw IP */
+
+    /* SMS: its memories and settings (kept: sms_file), each WMS client's
+     * Set Event Report, the last transfer's transaction, if unacknowledged */
+    RmSmsStore sms;
+    char *sms_file;
+    bool wms_ind[256];
+    uint32_t wms_tid, wms_unacked;
 
     /* its data */
     NICConf conf;
@@ -448,7 +469,8 @@ static void qmi_ctl(RM520NState *s, uint8_t tid, uint16_t msg,
         uint16_t major, minor;
     } versions[] = {
         { SVC_CTL, 1, 5 }, { SVC_WDS, 1, 67 }, { SVC_DMS, 1, 14 },
-        { SVC_NAS, 1, 25 }, { SVC_UIM, 1, 46 }, { SVC_WDA, 1, 16 },
+        { SVC_NAS, 1, 25 }, { SVC_WMS, 1, 10 }, { SVC_UIM, 1, 46 },
+        { SVC_WDA, 1, 16 },
     };
     QBuf q = { .n = 0 };
     const uint8_t *v;
@@ -488,6 +510,9 @@ static void qmi_ctl(RM520NState *s, uint8_t tid, uint16_t msg,
         if (v[0] == SVC_DMS) {
             s->dms_mode_ind[b[1]] = false;
         }
+        if (v[0] == SVC_WMS) {
+            s->wms_ind[b[1]] = false;
+        }
         tlv(&q, 0x01, b, 2);
         qmi_answer(s, SVC_CTL, 0, tid, msg, QMI_ERR_NONE, &q);
         break;
@@ -505,6 +530,9 @@ static void qmi_ctl(RM520NState *s, uint8_t tid, uint16_t msg,
         }
         if (v[0] == SVC_DMS) {
             s->dms_mode_ind[v[1]] = false;
+        }
+        if (v[0] == SVC_WMS) {
+            s->wms_ind[v[1]] = false;
         }
         tlv(&q, 0x01, v, 2);
         qmi_answer(s, SVC_CTL, 0, tid, msg, QMI_ERR_NONE, &q);
@@ -1485,6 +1513,477 @@ static void qmi_wda(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
     qmi_answer(s, SVC_WDA, cid, tid, msg, QMI_ERR_NONE, &q);
 }
 
+/*
+ * WMS: SMS, as ModemManager uses it (its messaging over QMI). A message for
+ * the modem (the cell's air's) is first what a phone makes of it: a Type 0
+ * (TP-PID 0x40, TS 23.040 9.2.3.9) acknowledged and thrown away; (U)SIM
+ * data download (0x7F, class 2) the SIM's, not the host's; a message
+ * waiting indication's "discard message" thrown away. The rest go where
+ * their class's route says (Set Routes; Get Routes): stored in the SIM's
+ * memory (UIM) or the module's (NV), unread, over the one a "Replace Short
+ * Message Type" 1-7 replaces, and told to each client that asked (Set
+ * Event Report: an Event Report indication, the memory and index); or
+ * given to them (a transfer route: the TPDU itself, for them to
+ * acknowledge with Send Ack, or acknowledged); or thrown away. Memories
+ * are listed (by status: List Messages), read as stored (Raw Read: the
+ * SMSC's address, the TPDU), retagged (Modify Tag), written (Raw Write)
+ * and emptied (Delete); messages are sent (Raw Send, Send From Memory
+ * Storage) to the cell's air, each its TP-MR the module's next, which the
+ * network takes while the modem is on it. GSM/WCDMA's (format 6, point to
+ * point) alone: a CDMA mode's lists are empty.
+ */
+#define WMS_FORMAT_GW_PP        0x06
+#define WMS_MODE_CDMA           0x00
+#define WMS_MODE_GW             0x01
+
+static void air_write(RM520NState *s, const char *line);
+
+static const char *const sms_mem_name[SMS_MEMS] = { "SM", "ME" };
+static const char *const sms_class_name[SMS_CLASSES] = {
+    "class 0", "class 1", "class 2", "class 3", "no class",
+};
+
+/* @mem's message @index, new: to each client that asked (an Event Report) */
+static void wms_told(RM520NState *s, int mem, int index)
+{
+    for (int cid = 1; cid < ARRAY_SIZE(s->wms_ind); cid++) {
+        if (s->wms_ind[cid]) {
+            QBuf q = { .n = 0 };
+            uint8_t b[5];
+
+            b[0] = mem;
+            stl_le_p(b + 1, index);
+            tlv(&q, 0x10, b, 5);                /* MT Message */
+            tlv_u8(&q, 0x12, WMS_MODE_GW);      /* Message Mode */
+            qmi_send(s, SVC_WMS, cid, 0, 0x0001, true, &q);
+        }
+    }
+}
+
+/* ... or the TPDU itself (a transfer route's), for them to acknowledge
+ * unless @acked */
+static void wms_transfer(RM520NState *s, const uint8_t *tpdu, int n,
+                         bool acked)
+{
+    s->wms_tid++;
+    for (int cid = 1; cid < ARRAY_SIZE(s->wms_ind); cid++) {
+        if (s->wms_ind[cid]) {
+            QBuf q = { .n = 0 };
+            uint8_t b[8 + SMS_PDU_MAX];
+
+            b[0] = acked;                       /* (0: acknowledge it) */
+            stl_le_p(b + 1, s->wms_tid);
+            b[5] = WMS_FORMAT_GW_PP;
+            stw_le_p(b + 6, n);
+            memcpy(b + 8, tpdu, n);
+            tlv(&q, 0x11, b, 8 + n);            /* Transfer Route MT Message */
+            tlv_u8(&q, 0x12, WMS_MODE_GW);
+            qmi_send(s, SVC_WMS, cid, 0, 0x0001, true, &q);
+        }
+    }
+    s->wms_unacked = acked ? 0 : s->wms_tid;
+}
+
+/* an SMS for the modem (the cell's air's: the SMSC that sends it, its
+ * TPDU), as the module takes it */
+static void wms_receive(RM520NState *s, const char *smsc,
+                        const uint8_t *tpdu, int n)
+{
+    RmSmsStore *st = &s->sms;
+    uint8_t pdu[SMS_PDU_MAX];
+    SmsTpdu p;
+    int k, mem, index, act, cls;
+
+    if (!sms_parse(tpdu, n, false, &p)) {
+        qemu_log("rm520n: SMS: not an SMS-DELIVER or STATUS-REPORT (%d "
+                 "bytes): refused\n", n);
+        return;
+    }
+    if (p.mti == 0 && p.pid == 0x40) {
+        qemu_log("rm520n: SMS: Type 0 from %s: acknowledged, thrown away\n",
+                 p.addr);
+        return;
+    }
+    if (p.mti == 0 && p.pid == 0x7f && p.cls == 2) {
+        qemu_log("rm520n: SMS: (U)SIM data download from %s: the SIM's\n",
+                 p.addr);
+        return;
+    }
+    if (p.mwi_discard) {
+        qemu_log("rm520n: SMS: a message waiting indication from %s: "
+                 "thrown away (\"discard message\")\n", p.addr);
+        return;
+    }
+    k = sms_addr_bcd(smsc, true, pdu);
+    if (k < 0) {
+        k = sms_addr_bcd("", true, pdu);
+    }
+    if (k + n > SMS_PDU_MAX) {
+        qemu_log("rm520n: SMS: from %s, too long: refused\n", p.addr);
+        return;
+    }
+    memcpy(pdu + k, tpdu, n);
+    cls = p.mti == 0 ? p.cls : SMS_CLASS_NONE;  /* (a status report's) */
+    act = st->route_action[cls];
+    mem = st->route_storage[cls];
+    if (act == SMS_TRANSFER || act == SMS_TRANSFER_ACK) {
+        wms_transfer(s, tpdu, n, act == SMS_TRANSFER_ACK);
+        qemu_log("rm520n: SMS: from %s: given to the host (a transfer "
+                 "route)\n", p.addr);
+        return;
+    }
+    if (act != SMS_STORE || mem >= SMS_MEMS) {
+        qemu_log("rm520n: SMS: from %s: thrown away (its route's)\n",
+                 p.addr);
+        return;
+    }
+    index = sms_put(st, mem, sms_replaces(st, mem, &p), SMS_MT_UNREAD, pdu,
+                    k + n);
+    if (index < 0) {
+        qemu_log("rm520n: SMS: from %s: the %s memory full, refused "
+                 "(memory capacity exceeded)\n", p.addr, sms_mem_name[mem]);
+        return;
+    }
+    sms_save(st);
+    qemu_log("rm520n: SMS: from %s (%s), stored: %s %d\n", p.addr,
+             p.mti == 2 ? "a status report" : sms_class_name[cls],
+             sms_mem_name[mem], index);
+    wms_told(s, mem, index);
+}
+
+/* @raw (an SMSC's address, an SMS-SUBMIT or SMS-COMMAND) sent: to the
+ * cell's air, its TP-MR in *mr. A QMI error if not */
+static uint16_t wms_send(RM520NState *s, const uint8_t *raw, int n,
+                         uint16_t *mr)
+{
+    g_autoptr(QDict) d = NULL;
+    QDict *x;
+    uint8_t out[SMS_PDU_MAX];
+    char smsc[48], hex[2 * SMS_PDU_MAX + 1];
+    GString *json;
+    SmsTpdu p;
+    int len, off;
+
+    if (s->opmode != 0) {
+        return QMI_ERR_DELIVERY_FAILURE;        /* (no network) */
+    }
+    len = sms_submit(&s->sms, raw, n, out, &p);
+    if (len < 0) {
+        return len == -2 ? QMI_ERR_SMSC_ADDR : QMI_ERR_ENCODING;
+    }
+    sms_save(&s->sms);                          /* (its TP-MR) */
+    d = qdict_new();
+    x = qdict_new();
+    off = sms_tpdu_off(out, len);
+    sms_addr_text(out, len, true, smsc, sizeof(smsc));
+    for (int i = off; i < len; i++) {
+        snprintf(hex + 2 * (i - off), 3, "%02X", out[i]);
+    }
+    qdict_put_str(x, "smsc", smsc);
+    qdict_put_str(x, "tpdu", hex);
+    qdict_put_str(x, "rat", s->cell.rat == RAT_NR ? "nr" : "lte");
+    qdict_put(d, "sms", x);
+    json = qobject_to_json(QOBJECT(d));
+    g_string_append_c(json, '\n');
+    air_write(s, json->str);
+    g_string_free(json, true);
+    qemu_log("rm520n: SMS: to %s (TP-MR %d), sent\n", p.addr, p.mr);
+    *mr = p.mr;
+    return QMI_ERR_NONE;
+}
+
+/* a message's place (@v, @len: its storage, its index): its memory and
+ * index; a QMI error if it is none (with @held: or holds nothing) */
+static uint16_t wms_slot(RM520NState *s, const uint8_t *v, int len,
+                         int *mem, int *index, bool held)
+{
+    if (!v || len < 5) {
+        return QMI_ERR_MISSING_ARG;
+    }
+    if (v[0] >= SMS_MEMS) {
+        return QMI_ERR_INVALID_ARG;
+    }
+    if (ldl_le_p(v + 1) >= sms_slots(v[0])) {
+        return QMI_ERR_INVALID_INDEX;
+    }
+    *mem = v[0];
+    *index = ldl_le_p(v + 1);
+    return held && !s->sms.mem[*mem][*index].len ? QMI_ERR_NO_ENTRY :
+           QMI_ERR_NONE;
+}
+
+/* Raw Write: a message into @mem as the host gives it, one of the modem's
+ * own (unsent) or one received (read) */
+static uint16_t wms_write(RM520NState *s, int mem, const uint8_t *pdu,
+                          int n, int *index)
+{
+    int off = sms_tpdu_off(pdu, n);
+    SmsTpdu p;
+    uint8_t tag;
+
+    if (off > 0 && sms_parse(pdu + off, n - off, true, &p)) {
+        tag = SMS_MO_UNSENT;
+    } else if (off > 0 && sms_parse(pdu + off, n - off, false, &p)) {
+        tag = SMS_MT_READ;
+    } else {
+        return QMI_ERR_ENCODING;
+    }
+    *index = sms_put(&s->sms, mem, -1, tag, pdu, n);
+    if (*index < 0) {
+        return QMI_ERR_STORAGE_FULL;
+    }
+    sms_save(&s->sms);
+    qemu_log("rm520n: SMS: written: %s %d\n", sms_mem_name[mem], *index);
+    return QMI_ERR_NONE;
+}
+
+static void qmi_wms(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
+                    const uint8_t *t, int n)
+{
+    static const uint8_t supported[] = {
+        0x00, 0x01, 0x1e, 0x20, 0x21, 0x22, 0x23, 0x24, 0x30, 0x31, 0x32,
+        0x33, 0x37, 0x42, 0x47, 0x4a,
+    };
+    RmSmsStore *st = &s->sms;
+    QBuf q = { .n = 0 };
+    uint16_t err = QMI_ERR_NONE, mr;
+    const uint8_t *v, *m, *x;
+    uint8_t b[4 + 5 * SMS_ME_SLOTS];
+    int len, mlen, xlen, mem, index, count;
+
+    switch (msg) {
+    case 0x0000:                                /* Reset */
+        s->wms_ind[cid] = false;
+        break;
+    case 0x0001:                                /* Set Event Report */
+        v = tlv_find(t, n, 0x10, &len);         /* New MT Message Indicator */
+        if (v && len >= 1) {
+            s->wms_ind[cid] = v[0];
+        }
+        break;
+    case 0x001e:                                /* Get Supported Messages */
+        memset(b, 0, 12);
+        stw_le_p(b, 10);
+        for (int i = 0; i < ARRAY_SIZE(supported); i++) {
+            b[2 + supported[i] / 8] |= 1 << supported[i] % 8;
+        }
+        tlv(&q, 0x10, b, 12);
+        break;
+    case 0x0020:                                /* Raw Send */
+        v = tlv_find(t, n, 0x01, &len);         /* format, length, data */
+        if (!v || len < 3 || lduw_le_p(v + 1) > len - 3) {
+            err = QMI_ERR_MISSING_ARG;
+        } else if (v[0] != WMS_FORMAT_GW_PP) {
+            err = QMI_ERR_ENCODING;
+        } else {
+            err = wms_send(s, v + 3, lduw_le_p(v + 1), &mr);
+            if (!err) {
+                tlv_u16(&q, 0x01, mr);          /* Message ID */
+            } else if (err == QMI_ERR_DELIVERY_FAILURE) {
+                tlv_u8(&q, 0x13, 0);            /* (temporary) */
+            }
+        }
+        break;
+    case 0x0021:                                /* Raw Write */
+        v = tlv_find(t, n, 0x01, &len);         /* storage, format, data */
+        if (!v || len < 4 || lduw_le_p(v + 2) > len - 4) {
+            err = QMI_ERR_MISSING_ARG;
+        } else if (v[0] >= SMS_MEMS) {
+            err = QMI_ERR_INVALID_ARG;
+        } else if (v[1] != WMS_FORMAT_GW_PP) {
+            err = QMI_ERR_ENCODING;
+        } else if (!(err = wms_write(s, v[0], v + 4, lduw_le_p(v + 2),
+                                     &index))) {
+            tlv_u32(&q, 0x01, index);           /* Memory Index */
+        }
+        break;
+    case 0x0022:                                /* Raw Read */
+        v = tlv_find(t, n, 0x01, &len);         /* storage, index */
+        m = tlv_find(t, n, 0x10, &mlen);        /* Message Mode */
+        err = wms_slot(s, v, len, &mem, &index, true);
+        if (!err && m && mlen >= 1 && m[0] == WMS_MODE_CDMA) {
+            err = QMI_ERR_NO_ENTRY;             /* (no CDMA's here) */
+        }
+        if (!err) {
+            RmSms *sm = &st->mem[mem][index];
+
+            b[0] = sm->tag;
+            b[1] = WMS_FORMAT_GW_PP;
+            stw_le_p(b + 2, sm->len);
+            memcpy(b + 4, sm->pdu, sm->len);
+            tlv(&q, 0x01, b, 4 + sm->len);      /* Raw Message Data */
+        }
+        break;
+    case 0x0023:                                /* Modify Tag */
+        v = tlv_find(t, n, 0x01, &len);         /* storage, index, tag */
+        err = wms_slot(s, v, v && len >= 6 ? len : 0, &mem, &index, true);
+        if (!err && v[5] > SMS_MO_UNSENT) {
+            err = QMI_ERR_INVALID_ARG;
+        }
+        if (!err) {
+            st->mem[mem][index].tag = v[5];
+            sms_save(st);
+        }
+        break;
+    case 0x0024:                                /* Delete */
+        v = tlv_find(t, n, 0x01, &len);         /* Memory Storage */
+        x = tlv_find(t, n, 0x10, &xlen);        /* Memory Index */
+        m = tlv_find(t, n, 0x11, &mlen);        /* Message Tag */
+        if (!v || len < 1) {
+            err = QMI_ERR_MISSING_ARG;
+            break;
+        }
+        if (v[0] >= SMS_MEMS) {
+            err = QMI_ERR_INVALID_ARG;
+            break;
+        }
+        mem = v[0];
+        v = tlv_find(t, n, 0x12, &len);         /* Message Mode */
+        if (v && len >= 1 && v[0] == WMS_MODE_CDMA) {
+            break;                              /* (no CDMA's here) */
+        }
+        if (x && xlen >= 4 && ldl_le_p(x) >= sms_slots(mem)) {
+            err = QMI_ERR_INVALID_INDEX;
+            break;
+        }
+        count = 0;
+        for (int i = 0; i < sms_slots(mem); i++) {
+            RmSms *sm = &st->mem[mem][i];
+
+            if (sm->len && (!x || xlen < 4 || ldl_le_p(x) == i) &&
+                (!m || mlen < 1 || sm->tag == m[0])) {
+                sms_drop(st, mem, i);
+                count++;
+            }
+        }
+        sms_save(st);
+        qemu_log("rm520n: SMS: %d deleted from %s\n", count,
+                 sms_mem_name[mem]);
+        break;
+    case 0x0030:                                /* Get Message Protocol */
+        tlv_u8(&q, 0x01, 1);                    /* (3GPP's: WCDMA) */
+        break;
+    case 0x0031:                                /* List Messages */
+        v = tlv_find(t, n, 0x01, &len);         /* Storage Type */
+        x = tlv_find(t, n, 0x11, &xlen);        /* Message Tag */
+        m = tlv_find(t, n, 0x12, &mlen);        /* Message Mode */
+        if (!v || len < 1) {
+            err = QMI_ERR_MISSING_ARG;
+            break;
+        }
+        if (v[0] >= SMS_MEMS) {
+            err = QMI_ERR_INVALID_ARG;
+            break;
+        }
+        count = 0;
+        for (int i = 0; i < sms_slots(v[0]) &&
+             !(m && mlen >= 1 && m[0] == WMS_MODE_CDMA); i++) {
+            RmSms *sm = &st->mem[v[0]][i];
+
+            if (sm->len && (!x || xlen < 1 || sm->tag == x[0])) {
+                stl_le_p(b + 4 + 5 * count, i);
+                b[4 + 5 * count + 4] = sm->tag;
+                count++;
+            }
+        }
+        stl_le_p(b, count);
+        tlv(&q, 0x01, b, 4 + 5 * count);        /* Message List */
+        break;
+    case 0x0032:                                /* Set Routes */
+        v = tlv_find(t, n, 0x01, &len);         /* Route List */
+        if (!v || len < 2 || len < 2 + 4 * lduw_le_p(v)) {
+            err = QMI_ERR_MISSING_ARG;
+            break;
+        }
+        count = lduw_le_p(v);
+        for (int i = 0; i < count; i++) {
+            const uint8_t *r = v + 2 + 4 * i;   /* type, class, where, what */
+
+            if (r[0] || r[1] >= SMS_CLASSES || r[3] > SMS_TRANSFER_ACK ||
+                (r[3] == SMS_STORE && r[2] >= SMS_MEMS)) {
+                err = QMI_ERR_INVALID_ARG;
+            }
+        }
+        if (err) {
+            break;
+        }
+        index = mem = 0;                        /* (class 1's, none's set) */
+        for (int i = 0; i < count; i++) {
+            const uint8_t *r = v + 2 + 4 * i;
+
+            st->route_storage[r[1]] = r[3] == SMS_STORE ? r[2] :
+                                      SMS_STORAGE_NONE;
+            st->route_action[r[1]] = r[3];
+            index |= r[1] == 1;
+            mem |= r[1] == SMS_CLASS_NONE;
+        }
+        if (index && !mem) {                    /* (no class's as class 1's,
+                                                   unless told: assumed) */
+            st->route_storage[SMS_CLASS_NONE] = st->route_storage[1];
+            st->route_action[SMS_CLASS_NONE] = st->route_action[1];
+        }
+        x = tlv_find(t, n, 0x10, &xlen);        /* Transfer Status Report */
+        st->report_to_client = x && xlen >= 1 && x[0] == 1;
+        sms_save(st);
+        break;
+    case 0x0033:                                /* Get Routes */
+        stw_le_p(b, SMS_CLASSES);
+        for (int c = 0; c < SMS_CLASSES; c++) {
+            b[2 + 4 * c] = 0;                   /* point to point */
+            b[3 + 4 * c] = c;
+            b[4 + 4 * c] = st->route_storage[c];
+            b[5 + 4 * c] = st->route_action[c];
+        }
+        tlv(&q, 0x01, b, 2 + 4 * SMS_CLASSES);
+        if (st->report_to_client) {
+            tlv_u8(&q, 0x10, 1);
+        }
+        break;
+    case 0x0037:                                /* Send Ack */
+        v = tlv_find(t, n, 0x01, &len);         /* transaction, protocol,
+                                                   success */
+        if (!v || len < 6) {
+            err = QMI_ERR_MISSING_ARG;
+        } else if (!s->wms_unacked || ldl_le_p(v) != s->wms_unacked) {
+            err = QMI_ERR_INVALID_TID;
+        } else {
+            s->wms_unacked = 0;
+            qemu_log("rm520n: SMS: the host's acknowledgement: %s\n",
+                     v[5] ? "RP-ACK" : "RP-ERROR");
+        }
+        break;
+    case 0x0042:                                /* Send From Memory Storage */
+        v = tlv_find(t, n, 0x01, &len);         /* storage, index, mode */
+        err = wms_slot(s, v, v && len >= 6 ? len : 0, &mem, &index, true);
+        if (!err && (v[5] == WMS_MODE_CDMA ||
+                     st->mem[mem][index].tag < SMS_MO_SENT)) {
+            err = QMI_ERR_INVALID_ARG;          /* (not one to send) */
+        }
+        if (!err) {
+            RmSms *sm = &st->mem[mem][index];
+
+            err = wms_send(s, sm->pdu, sm->len, &mr);
+            if (!err) {
+                sm->tag = SMS_MO_SENT;
+                sms_save(st);
+                tlv_u16(&q, 0x10, mr);          /* Message ID */
+            } else if (err == QMI_ERR_DELIVERY_FAILURE) {
+                tlv_u8(&q, 0x14, 0);            /* (temporary) */
+            }
+        }
+        break;
+    case 0x0047:                                /* Indication Register */
+        break;
+    case 0x004a:                /* Get Transport Network Registration Status */
+        tlv_u8(&q, 0x10, s->opmode == 0 ? 4 : 0);   /* full service, none */
+        break;
+    default:
+        err = QMI_ERR_INVALID_CMD;
+        break;
+    }
+    qmi_answer(s, SVC_WMS, cid, tid, msg, err, &q);
+}
+
 /* a QMUX frame from the host */
 static void qmi_rx(RM520NState *s, const uint8_t *b, int n)
 {
@@ -1529,6 +2028,9 @@ static void qmi_rx(RM520NState *s, const uint8_t *b, int n)
         break;
     case SVC_WDS:
         qmi_wds(s, cid, tid, msg, b + 13, tn);
+        break;
+    case SVC_WMS:
+        qmi_wms(s, cid, tid, msg, b + 13, tn);
         break;
     default:
         qmi_answer(s, svc, cid, tid, msg, QMI_ERR_INVALID_CMD, NULL);
@@ -2387,10 +2889,15 @@ static void diag_rx(RM520NState *s, const uint8_t *b, int n)
  *    nr_snr, name; each optional, the rest as they were), which QMI's and
  *    AT's answers give, and NAS's indications tell;
  *  - {"gnss": {"lat": D, "lon": D, "alt": D}}: where its GNSS receiver is
- *    from now (degrees, metres; alt optional): the device on a journey.
+ *    from now (degrees, metres; alt optional): the device on a journey;
+ *  - {"sms": {"smsc": NUMBER, "tpdu": HEX}}: an SMS for the modem (its
+ *    RP-DATA's: the SMSC that sends it, an SMS-DELIVER or
+ *    SMS-STATUS-REPORT), taken as WMS says, while the modem is on the
+ *    network (its radio off, the network keeps it).
  * To the air: the modem's identities and whether DIAG's host logs anything,
  * as it connects ({"modem": {"imsi", "imei", "logging"}}), and that again
- * as the masks change ({"diag": {"logging"}}).
+ * as the masks change ({"diag": {"logging"}}); each SMS it sends ({"sms":
+ * {"smsc", "tpdu": its SMS-SUBMIT or SMS-COMMAND, "rat": "lte" or "nr"}}).
  */
 
 static void air_write(RM520NState *s, const char *line)
@@ -2492,6 +2999,33 @@ static void air_log(RM520NState *s, QDict *d)
     diag_log(s, code, body, n);
 }
 
+static void air_sms(RM520NState *s, QDict *d)
+{
+    const char *smsc = qdict_get_try_str(d, "smsc");
+    const char *hex = qdict_get_try_str(d, "tpdu");
+    uint8_t tpdu[SMS_PDU_MAX];
+    int n = hex ? strlen(hex) / 2 : 0;
+
+    if (!hex || strlen(hex) % 2 || n < 2 || n > 164) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        unsigned v;
+
+        if (!g_ascii_isxdigit(hex[2 * i]) ||
+            !g_ascii_isxdigit(hex[2 * i + 1]) ||
+            sscanf(hex + 2 * i, "%2x", &v) != 1) {
+            return;
+        }
+        tpdu[i] = v;
+    }
+    if (!USB_DEVICE(s)->attached || s->opmode != 0) {
+        qemu_log("rm520n: SMS: not delivered: the modem off the network\n");
+        return;
+    }
+    wms_receive(s, smsc ?: "", tpdu, n);
+}
+
 static int air_can_receive(void *opaque)
 {
     return AIR_LINE_MAX;
@@ -2523,6 +3057,9 @@ static void air_receive(void *opaque, const uint8_t *buf, int size)
         }
         if (d && (x = qdict_get_qdict(d, "gnss"))) {
             air_gnss(s, x);
+        }
+        if (d && (x = qdict_get_qdict(d, "sms"))) {
+            air_sms(s, x);
         }
         qobject_unref(o);
     }
@@ -2733,6 +3270,8 @@ static void rm520n_handle_reset(USBDevice *dev)
     memset(s->next_cid, 0, sizeof(s->next_cid));
     memset(s->nas_ind, 0, sizeof(s->nas_ind));
     memset(s->dms_mode_ind, 0, sizeof(s->dms_mode_ind));
+    memset(s->wms_ind, 0, sizeof(s->wms_ind));
+    s->wms_unacked = 0;
     s->opmode = rm_pin_held(s) ? 1 : 0;         /* online, unless W_DISABLE1#
                                                    holds it in airplane mode */
     s->link_layer = 1;                          /* 802.3, until told */
@@ -2802,6 +3341,7 @@ static void rm520n_realize(USBDevice *dev, Error **errp)
     g_queue_init(&s->down);
     g_queue_init(&s->diag_q);
     rm520n_cell_default(&s->cell);
+    sms_load(&s->sms, s->sms_file, SIM_SMSC);
     qemu_chr_fe_set_handlers(&s->air, air_can_receive, air_receive, air_event,
                              NULL, s, NULL, true);
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
@@ -2832,6 +3372,7 @@ static const Property rm520n_props[] = {
     DEFINE_NIC_PROPERTIES(RM520NState, conf),
     DEFINE_PROP_STRING("gnss", RM520NState, gnss_prop),
     DEFINE_PROP_CHR("air", RM520NState, air),
+    DEFINE_PROP_STRING("sms-file", RM520NState, sms_file),
 };
 
 static void rm520n_class_init(ObjectClass *oc, const void *data)

@@ -340,8 +340,8 @@ screen and its CLI.
       rates and counters; a call dropped when the modem goes off line (2026-11-27,
       log 122); one card in the slot: `--nvme` or `--modem` (log 122); a reset takes
       the card's power, and Linux's tree gives it back (2026-11-28, log 123); its
-      serial ports (AT, NMEA) and GNSS: M6, below (log 134). Not modelled: its SMS
-      and voice
+      serial ports (AT, NMEA) and GNSS: M6, below (log 134); its SMS: M6, below (log
+      169). Not modelled: its voice
 
 ## M6: apps against the modules ☐
 Goal: a Flipper One app (FlipCTL's: a script, `.fap.py`, or a `.fap.AppImage`) made and
@@ -399,8 +399,11 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       as ModemManager and an app use them; GNSS: started by ModemManager's
       gps-unmanaged, its NMEA on `ttyUSB1`, a fix where `--gnss` puts it
       (2026-11-28, log 134); W_DISABLE1#'s airplane mode, as Linux's rfkill drives
-      it and Quectel's "airplanecontrol" has it (2026-12-05, log 167). Not yet:
-      SMS (QMI's WMS, AT's +CMGS ...)
+      it and Quectel's "airplanecontrol" has it (2026-12-05, log 167); SMS over QMI's
+      WMS, as ModemManager has them: the module's memories (the SIM's 50, its own
+      255), the routes, a message from the cell's air stored and told (a silent one,
+      and the SIM's, not), one sent to the air, all kept in the device's
+      `modem-sms.json` (2026-12-05, log 169). Not yet: SMS over AT (+CMGS ...)
 - ◐ A detector of cell-site simulators, as EFF's Rayhunter is, with what the Flipper
       has of its modem besides (research: 2026-11-29). Its DIAG (`ttyUSB0`) as the
       module's firmware serves it: Qualcomm's framing, its version, build, log masks,
@@ -423,8 +426,9 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       (log 142); a location server's LPP requests, the modem's answers (log 143), its
       SUPL INIT by SMS (log 144); NR's serving cell measured (log 145); releases' own
       priorities, to 2G and from 5G (log 146), a reject's (log 147); QMI's indications
-      and AT's answers as the cell moves, on 5G standalone too (log 148). Not yet: the
-      SMS reaching ModemManager
+      and AT's answers as the cell moves, on 5G standalone too (log 148); the SMS
+      reaching ModemManager, and the modem's own reaching the air (`--listen`,
+      `--echo`) (log 169)
 - ◐ LoRa (`run --lora`): the module's RP2350 (a second one, its own cluster, flash and
       OTP) on the GPIO header's USB (`1-1.1`, `fo_usb_dev.c`), an SX1262 on its SPI1
       (`sx1262.c`: RadioLib's commands, BUSY, DIO1, time on air), its air a socket

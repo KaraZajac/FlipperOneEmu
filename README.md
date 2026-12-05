@@ -222,7 +222,8 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
                                      # its GNSS receiver is (Greenwich unless told)
 scripts/cell_air.py -n NAME SCENARIO...  # the network around its modem, as its DIAG logs
                                      # it (--list: an attach, a commute, an IMSI catcher,
-                                     # a 2G redirect ...); --qmdl FILE: as a QMDL file
+                                     # a 2G redirect ...); --qmdl FILE: as a QMDL file;
+                                     # --listen SECONDS [--echo]: the modem's own SMS
 ./flipperoneemu run --linux --lora ...  # ... and the LoRa module on the GPIO header: an
                                      # RP2350 of its own (Meshtastic's firmware for the
                                      # Pico 2: scripts/fetch_lora.py once, or --lora
@@ -466,7 +467,12 @@ RRC, 5GMM) a registration, and a 5G catcher's identity request and reject, a rel
 LTE, null ciphering, a SUCI that hides nothing; and SMS the phone never shows, over LTE's
 NAS and 5G's: a "silent" one (Type 0), commands for the SIM card; and a location server
 asking where the modem is (LPP), which answers with its GNSS fix, or asking by SMS
-(SUPL INIT). The air moves the modem's GNSS receiver
+(SUPL INIT). The SMS reach the modem too, which takes them as the module does
+(QMI's WMS): the friend's stored and listed by ModemManager (`mmcli -m 0
+--messaging-list-sms`), the silent one and the SIM's not; and the modem's own reach
+the air (`cell_air.py --listen SECONDS`, `--echo` to have each sent back). The
+messages are kept in the device's `modem-sms.json`, as the SIM and the module keep
+theirs. The air moves the modem's GNSS receiver
 too (`{"gnss": {"lat", "lon"}}`), so a scenario can take the device on a journey: `far`
 hears the home cell's identity 390 km from home, and `clone` a catcher that copies it on
 its own radio, for a detector that keeps a map of the cells it hears. `scripts/modem_diag.py` is a

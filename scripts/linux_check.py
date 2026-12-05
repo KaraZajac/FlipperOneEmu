@@ -601,6 +601,98 @@ DIAG_SCENARIOS = ["catcher", "redirect-2g", "null-cipher", "nr-catcher",
                   "commute"]
 
 
+SMS_FRIEND = "+99955507788"             # (cell_air.py's FRIEND)
+
+
+def sms_list(con):
+    """ModemManager's SMS: each one's number, text, state and storage"""
+    out = con.run(
+        "for p in $(mmcli -m 0 --messaging-list-sms -K | awk -F': ' "
+        "'/sms.value/{print $2}'); do mmcli -s ${p##*/} -K | awk -F' *: ' "
+        "'/sms.content.number|sms.content.text|sms.properties.state|"
+        "sms.properties.storage /{printf \"%s|\", $2} END{print \"\"}'; "
+        "done", 60) or []
+    return [line.rstrip("|").split("|") for line in out if line]
+
+
+def sms_checks(check, con, d, qlog):
+    """the modem's SMS (QMI's WMS, as ModemManager uses it): cell_air.py's
+    silent-sms and sim-ota: the friend's SMS stored in the module's memory
+    (ModemManager's default, ME), the silent one (Type 0) thrown away, the
+    two for the SIM (data download) the SIM's; one sent (ModemManager's
+    create and send: WMS Raw Send) reaching the air, which sends it back
+    (cell_air.py --echo); the friend's deleted (WMS Delete); the module's
+    memory as the device's modem-sms.json keeps it"""
+    qmark = len(text_of(qlog))
+    air = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "cell_air.py"), "-n", d.name,
+         "silent-sms", "sim-ota"], capture_output=True, text=True,
+        timeout=180)
+    (d / "cell-air-sms.log").write_text(air.stdout + air.stderr)
+    con.run("for i in $(seq 30); do mmcli -m 0 --messaging-list-sms | "
+            "grep -q received && break; sleep 1; done; sleep 3", 60)
+    got = sms_list(con)
+    log = re.findall(r"rm520n: SMS: (.*)", text_of(qlog)[qmark:])
+    check("the modem's SMS (QMI's WMS): cell_air.py's friend's SMS stored "
+          "in the module's memory and listed by ModemManager; the silent "
+          "one (Type 0) thrown away, the two for the SIM (data download) "
+          "the SIM's",
+          air.returncode == 0 and
+          got == [[SMS_FRIEND, "See you at 8", "received", "me"]] and
+          log == [f"from {SMS_FRIEND} (no class), stored: ME 0",
+                  "Type 0 from +99955501234: acknowledged, thrown away",
+                  "(U)SIM data download from +99900000200: the SIM's",
+                  "(U)SIM data download from +99955501234: the SIM's"],
+          f"{got} {log} air {air.returncode}")
+    qmark = len(text_of(qlog))
+    listener = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts" / "cell_air.py"), "-n", d.name,
+         "--listen", "40", "--echo"], stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True)
+    time.sleep(2)                       # (connected)
+    sent = con.run(
+        "P=$(sudo mmcli -m 0 --messaging-create-sms=\"text='Hello from a "
+        f"Flipper One',number='{SMS_FRIEND}'\" | grep -o 'SMS/[0-9]*'); "
+        "sudo mmcli -s ${P##*/} --send >/dev/null 2>&1; echo $?; "
+        "mmcli -s ${P##*/} -K | awk -F' *: ' '/properties.state |"
+        "message-reference/{print $2}' | xargs; for i in $(seq 30); do "
+        "[ $(mmcli -m 0 --messaging-list-sms | grep -c received) -ge 2 ] && "
+        "break; sleep 1; done", 120) or []
+    try:
+        heard = listener.communicate(timeout=60)[0]
+    except subprocess.TimeoutExpired:
+        listener.kill()
+        heard = listener.communicate()[0]
+    (d / "cell-air-listen.log").write_text(heard)
+    got = sms_list(con)
+    check("... one sent (ModemManager's create and send: WMS Raw Send): "
+          "the air takes it (its TP-MR 1) and sends it back, received",
+          sent == ["0", "sent 1"] and
+          f"the modem's SMS to {SMS_FRIEND} (TP-MR 1): 'Hello from a "
+          "Flipper One'" in heard and
+          [SMS_FRIEND, "Hello from a Flipper One", "received", "me"] in got,
+          f"{sent} {got} {heard[-300:]!r}")
+    gone = con.run(
+        "for p in $(mmcli -m 0 --messaging-list-sms -K | awk -F': ' "
+        "'/sms.value/{print $2}'); do mmcli -s ${p##*/} -K | grep -q "
+        "'content.text *: See you at 8' && sudo mmcli -m 0 "
+        "--messaging-delete-sms=${p##*/} >/dev/null 2>&1 && echo deleted; "
+        "done", 60) or []
+    log = re.findall(r"rm520n: SMS: (.*)", text_of(qlog)[qmark:])
+    try:
+        kept = json.loads((d / "modem-sms.json").read_text())
+    except (OSError, ValueError):
+        kept = {}
+    check("... the friend's deleted (WMS Delete), the module's memory as "
+          "the device keeps it (modem-sms.json): the echo alone",
+          gone == ["deleted"] and log == [
+              f"to {SMS_FRIEND} (TP-MR 1), sent",
+              f"from {SMS_FRIEND} (no class), stored: ME 1",
+              "1 deleted from ME"] and
+          [m[0] for m in kept.get("me", [])] == [1] and kept.get("mr") == 1,
+          f"{gone} {log} {kept.get('me')} {kept.get('mr')}")
+
+
 def diag_frames(raw):
     """a QMDL's log packets (DIAG's frames, unescaped, their CRCs checked):
     each its code and body, the timestamp dropped"""
@@ -2007,6 +2099,7 @@ def uboot_checks(check, d, out, port, net):
           len(plane) == 4 and plane[0] == "low-power yes" and
           plane[1] != "registered" and plane[2] == "online no" and
           plane[3] == "registered", str(plane))
+    sms_checks(check, con, d, qlog)
     qmark, lmark = len(text_of(qlog)), len(text_of(linux))
     con.send("systemctl reboot")
     if menuless:                        # (its autoboot would loop: OS-12)

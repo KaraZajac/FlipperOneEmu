@@ -312,10 +312,12 @@ def cmd_run(args):
         # a 5G modem in the M.2 slot (a Quectel RM520N-GL, on the board's
         # hub): ModemManager's; its data through passt, if there; its GNSS
         # receiver's fix where told; its cell's air a socket (scripts/
-        # cell_air.py connects there: the network, and what DIAG logs of it)
+        # cell_air.py connects there: the network, and what DIAG logs of
+        # it); its SMS, its SIM's and its own, kept in modem-sms.json
         cmd += ["-machine", "modem=on",
                 "-chardev", f"socket,id=cell-air,path={d / 'cell-air.sock'},"
-                "server=on,wait=off", "-global", "rm520n.air=cell-air"]
+                "server=on,wait=off", "-global", "rm520n.air=cell-air",
+                "-global", f"rm520n.sms-file={d / 'modem-sms.json'}"]
         if shutil.which("passt"):
             cmd += ["-nic", "passt,model=rm520n"]
         if args.gnss:

@@ -5625,3 +5625,60 @@ register headers.
        `wifi_ap_check` PASS (92 s), `wifi_wpa2_check` PASS (109 s), `wifi_eap_check`
        PASS (112 s), `wifi_wpa3_check` PASS (148 s), `wifi_portal_check` PASS (107 s),
        `wifi_redblue_check` PASS (134 s); `bt_air_check` PASS (169 s).
+
+169. **SMS over QMI, as ModemManager has them.** The cell's air has played SMS for the
+     modem since log 142 (a friend's, a silent one, commands for the SIM card), but
+     only as DIAG logs them: the model took none (no QMI WMS), so ModemManager listed
+     none and could send none.
+     - **The module's memories** (`rm520n_sms.c`): the SIM's ("SM", 50 messages) and
+       the module's ("ME", 255), as the RM520N's AT manual has AT+CPMS ("ME",0,255 as
+       it comes; "SM",0,50 with a SIM). Each message is kept as 27.005's PDU mode and
+       QMI's raw format give it (its SMSC's address, then its TPDU) with its status;
+       with them the routes, the SMSC (the SIM's: +99900000100, the air's) and the
+       last TP-MR. All of it is kept in the device's `modem-sms.json` (the launcher's
+       `rm520n.sms-file`), as the SIM and the module's flash keep it: messages outlast
+       the emulator.
+     - **WMS** (service 5, in CTL's version list): what ModemManager 1.24 uses (its
+       `mm-broadband-modem-qmi.c`, `mm-sms-qmi.c`): Get/Set Routes, Set Event Report
+       and its Event Report indication, List Messages, Raw Read, Raw Write, Modify
+       Tag, Delete, Raw Send, Send From Memory Storage, Send Ack; also Reset, Get
+       Supported Messages, Get Message Protocol, Indication Register and Get Transport
+       Network Registration Status. GSM/WCDMA's only: a CDMA mode's lists are empty.
+     - **A message for the modem** (the air's `{"sms": {"smsc", "tpdu"}}`, now sent
+       with each SMS a scenario plays) is first what a phone makes of it: a Type 0
+       (TP-PID 0x40, TS 23.040 9.2.3.9) acknowledged and thrown away, as the standard
+       says; (U)SIM data download (0x7F, class 2) the SIM's, not the host's; a message
+       waiting indication's "discard message" thrown away. The rest go as their
+       class's route says: stored (unread; over the one a "Replace Short Message Type"
+       replaces) and told to each client that asked (an Event Report: the memory and
+       index), given to them (a transfer route: the TPDU, to acknowledge), or thrown
+       away. A new device stores every class in the module's memory but class 2, the
+       SIM's own (TS 23.038), on the SIM; ModemManager reads the routes, keeps "ME"
+       and sets classes 0 and 1 to it. (Not published: what the module's routes start
+       at, and where a message with no class goes when only class 1's route is set:
+       with class 1's here. Both assumed.) While the modem is off the network
+       (airplane mode, the slot off), the air's SMS do not reach it.
+     - **Sending:** Raw Send, or Send From Memory Storage: the PDU's SMSC, or the
+       module's if it gives none; its TP-MR the module's next (TS 23.040 9.2.3.6), the
+       message ID ModemManager reads; the SMS to the air
+       (`{"sms": {"smsc", "tpdu", "rat"}}`), which the network takes while the modem
+       is registered (otherwise a delivery failure, temporary).
+     - **`cell_air.py`:** `--listen SECONDS` takes the modem's own SMS as the network
+       does, each logged as sent (on LTE its Service Request, mo-Data; on 5G
+       standalone RRC's mo-SMS and a Service Request for signalling; the SMS-SUBMIT in
+       RP-DATA, the network's CP-ACK and RP-ACK, the modem's CP-ACK) and printed;
+       `--echo` sends each back, its user data as it was, from its recipient. GSM's
+       7-bit alphabet is now TS 23.038's table (with its extension), both ways; the
+       scenarios' bytes are as before (all 28, their log packets compared).
+     - **On the device:** `cell_air.py silent-sms sim-ota`, and ModemManager lists one
+       SMS, the friend's ("See you at 8", received, storage me); the silent one and
+       the SIM's two are in the QEMU log only. `mmcli -m 0 --messaging-create-sms` and
+       `--send`: sent, message reference 1; `cell_air.py --listen --echo` prints it
+       and sends it back; ModemManager lists the echo. `--messaging-delete-sms`
+       deletes the friend's from the module's memory, and from `modem-sms.json`.
+     - **Checked.** `linux_check --uboot`, which runs the modem, has three new checks
+       (the friend's stored and listed, the silent one and the SIM's not; one sent,
+       taken by the air and echoed back, received; the friend's deleted, the kept file
+       the echo alone): PASS (30, 444 s), first time. By hand, the device it kept,
+       started again: ModemManager lists the echo, from `modem-sms.json`.
+       `linux_check` PASS (86, 459 s).

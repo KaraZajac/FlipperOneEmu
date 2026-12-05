@@ -27,7 +27,11 @@ from here, through the device's cell-air.sock (the launcher makes it with
 - SMS for the modem, in those NAS messages' transport (SMS over SGs on LTE,
   SMS over NAS on 5G: TS 24.011's CP and RP layers, TS 23.040's TPDUs), one
   a location server's SUPL INIT (OMA's ULP, UPER); and a location server's
-  requests, in theirs (TS 37.355's LPP, UPER);
+  requests, in theirs (TS 37.355's LPP, UPER). Each SMS reaches the modem
+  itself too, which takes it as the module does (rm520n.c's WMS: stored
+  and told to ModemManager, or thrown away). --listen takes the modem's own
+  (each logged as sent: SMS-SUBMIT in RP-DATA, the network's RP-ACK) and
+  prints them; --echo sends each back, from its recipient;
 - where its GNSS receiver is, for a scenario that takes the device on a
   journey (ModemManager has the fix 30 s on).
 
@@ -47,6 +51,7 @@ frames, as the modem would send them), for Rayhunter's check tool, SCAT or
 QCSuper, with no emulator at all.
 
 usage: scripts/cell_air.py [-n NAME] [--wait] [--repeat N] SCENARIO...
+       scripts/cell_air.py [-n NAME] [SCENARIO...] --listen SECONDS [--echo]
        scripts/cell_air.py --qmdl FILE SCENARIO...
        scripts/cell_air.py --list
 
@@ -1049,13 +1054,37 @@ def sms_digits(number):
         bytes(d[i + 1] << 4 | d[i] for i in range(0, len(d), 2))
 
 
+# GSM's 7-bit default alphabet and its extension table (TS 23.038 6.2.1)
+GSM7 = ("@\u00a3$\u00a5\u00e8\u00e9\u00f9\u00ec\u00f2\u00c7\n\u00d8"
+        "\u00f8\r\u00c5\u00e5\u0394_\u03a6\u0393\u039b\u03a9\u03a0"
+        "\u03a8\u03a3\u0398\u039e\x1b\u00c6\u00e6\u00df\u00c9 !\"#"
+        "\u00a4%&'()*+,-./0123456789:;<=>?\u00a1ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "\u00c4\u00d6\u00d1\u00dc\u00a7\u00bfabcdefghijklmnopqrstuvwxyz"
+        "\u00e4\u00f6\u00f1\u00fc\u00e0")
+GSM7_EXT = {0x0a: "\f", 0x14: "^", 0x28: "{", 0x29: "}", 0x2f: "\\",
+            0x3c: "[", 0x3d: "~", 0x3e: "]", 0x40: "|", 0x65: "\u20ac"}
+
+
+def gsm7_septets(text):
+    """text as the alphabet's septets (the extension table's after ESC; what
+    it has not, "?")"""
+    ext = {c: k for k, c in GSM7_EXT.items()}
+    out = []
+    for ch in text:
+        if ch in ext:
+            out += [0x1b, ext[ch]]
+        else:
+            out.append(GSM7.find(ch) if ch in GSM7 and ch != "\x1b" else
+                       0x3f)
+    return out
+
+
 def gsm7(text):
-    """text in GSM's 7-bit default alphabet (its letters, digits, space and
-    most punctuation are ASCII's), packed (TS 23.038 6.1.2.1)"""
+    """text in GSM's 7-bit default alphabet, packed (TS 23.038 6.1.2.1)"""
     acc = n = 0
     out = bytearray()
-    for ch in text:
-        acc |= (ord(ch) & 0x7f) << n
+    for septet in gsm7_septets(text):
+        acc |= septet << n
         n += 7
         while n >= 8:
             out.append(acc & 0xff)
@@ -1064,6 +1093,27 @@ def gsm7(text):
     if n:
         out.append(acc)
     return bytes(out)
+
+
+def gsm7_text(ud, septets, skip=0):
+    """packed septets as text, the first @skip left out (a header's)"""
+    out, ext = [], False
+    for i in range(skip, septets):
+        o, sh = i * 7 // 8, i * 7 % 8
+        if o >= len(ud):
+            break
+        v = ud[o] >> sh
+        if sh > 1 and o + 1 < len(ud):
+            v |= ud[o + 1] << (8 - sh)
+        v &= 0x7f
+        if ext:
+            out.append(GSM7_EXT.get(v, GSM7[v]))
+            ext = False
+        elif v == 0x1b:
+            ext = True
+        else:
+            out.append(GSM7[v])
+    return "".join(out)
 
 
 def sms_deliver(sender, text="", pid=0x00, dcs=0x00, header=b""):
@@ -1076,6 +1126,9 @@ def sms_deliver(sender, text="", pid=0x00, dcs=0x00, header=b""):
         dcs >> 4 == 0xf and dcs & 0x04
     first = 0x04 | (0x40 if header else 0)      # (no more messages; UDHI)
     scts = bytes([0x62, 0x11, 0x03, 0x81, 0x00, 0x00, 0x00])
+    if dcs >> 6 == 0 and dcs & 0x0c == 0x08:   # (UCS2)
+        text = text.encode("utf-16-be")
+        eight = True
     if eight:
         ud = (bytes([len(header)]) + header if header else b"") + text
         udl = len(ud)
@@ -1154,6 +1207,54 @@ def rp_ack(ref):
     return bytes([0x02, ref])
 
 
+def rp_data_mo(ref, smsc, tpdu):
+    """RP-DATA, MS to network (TS 24.011 7.3.1.2): its reference, no
+    originator, the SMSC (the destination), the TPDU"""
+    da = sms_digits(smsc)
+    return bytes([0x00, ref, 0, len(da)]) + da + bytes([len(tpdu)]) + tpdu
+
+
+def rp_ack_n(ref):
+    """RP-ACK, network to MS"""
+    return bytes([0x03, ref])
+
+
+def submit_info(tpdu):
+    """an SMS-SUBMIT's (TS 23.040 9.2.2.2) destination, TP-MR, DCS, its
+    user data (its length, its octets, whether a header leads them) and
+    its text; None if it is none"""
+    if len(tpdu) < 7 or tpdu[0] & 3 != 1:
+        return None
+    vpf = tpdu[0] >> 3 & 3
+    n = 4 + (tpdu[2] + 1) // 2
+    digits = "".join(f"{b & 0xf:x}{b >> 4:x}" for b in tpdu[4:n])
+    da = ("+" if tpdu[3] & 0x70 == 0x10 else "") + \
+        digits[:tpdu[2]].replace("f", "")
+    pid, dcs = tpdu[n], tpdu[n + 1]
+    n += 2 + (0, 7, 1, 7)[vpf]
+    udl, ud = tpdu[n], tpdu[n + 1:]
+    udhi = bool(tpdu[0] & 0x40)
+    head = ud[0] + 1 if udhi and ud else 0
+    if dcs >> 6 == 0 and dcs & 0x0c == 0x08 or dcs >> 4 == 0xe:
+        text = ud[head:udl].decode("utf-16-be", "replace")
+    elif dcs >> 6 == 0 and dcs & 0x0c == 0x04 or \
+            dcs >> 4 == 0xf and dcs & 0x04:
+        text = ud[head:udl].hex()
+    else:
+        text = gsm7_text(ud, udl, (head * 8 + 6) // 7)
+    return {"da": da, "mr": tpdu[1], "pid": pid, "dcs": dcs, "udl": udl,
+            "ud": ud, "udhi": udhi, "text": text}
+
+
+def deliver_echo(info, sender):
+    """an SMS-DELIVER from @sender with an SMS-SUBMIT's user data, as it
+    was (its DCS, its header if any): the submit's echo"""
+    first = 0x04 | (0x40 if info["udhi"] else 0)
+    scts = bytes([0x62, 0x11, 0x03, 0x81, 0x00, 0x00, 0x00])
+    return bytes([first, len(sender.lstrip("+"))]) + sms_digits(sender) + \
+        bytes([0, info["dcs"]]) + scts + bytes([info["udl"]]) + info["ud"]
+
+
 def cp_data(rpdu, up=False, ti=0):
     """CP-DATA (TS 24.011 7.2.1): an RP message; its transaction (the
     network's, for an SMS to the modem: flagged as the other side's when
@@ -1171,8 +1272,11 @@ def cp_what(cp):
     if cp[1] == 0x04:
         return "CP-ACK"
     rp = cp[3:]
+    if cp[1] == 0x01 and rp[0] & 7 == 0:
+        return "CP-DATA: RP-DATA: SMS-SUBMIT"
     if cp[1] != 0x01 or rp[0] & 7 != 1:
-        return "CP-DATA: RP-ACK" if rp[0] & 7 == 2 else f"CP {cp[1]:#x}"
+        return "CP-DATA: RP-ACK" if rp[0] & 7 in (2, 3) else \
+            f"CP {cp[1]:#x}"
     tpdu = rp[5 + rp[2]:]
     pid = tpdu[3 + (tpdu[1] + 1) // 2]
     kind = {0x40: ", Type 0", 0x7f: ", SIM data download"}.get(pid, "")
@@ -1311,6 +1415,7 @@ class Air:
     def __init__(self, path=None, qmdl=None):
         self.qmdl = open(qmdl, "wb") if qmdl else None
         self.modem = {"imsi": "001010123456789"}
+        self.sent = []                          # (the modem's SMS, as sent)
         self.logging = bool(qmdl)
         self.buf = b""
         self.s = None
@@ -1342,6 +1447,8 @@ class Air:
                     self.logging = bool(msg["modem"].get("logging"))
                 if "diag" in msg:
                     self.logging = bool(msg["diag"].get("logging"))
+                if "sms" in msg:
+                    self.sent.append(msg["sms"])
             if "modem" in self.modem and time.monotonic() >= end:
                 return
 
@@ -1722,6 +1829,11 @@ class Play:
         self.nr_rrc(NR_UL_DCCH, nr_security_mode_complete(),
                     "SecurityModeComplete")
 
+    def deliver(self, tpdu):
+        """the SMS to the modem itself (its WMS takes it, as the module
+        does: stored and told, or thrown away)"""
+        self.air.send({"sms": {"smsc": SMSC, "tpdu": tpdu.hex()}})
+
     def sms(self, tpdu):
         """an SMS for the modem over LTE (SMS over SGs: TS 24.011's CP and RP
         layers in EMM's NAS transport): the idle modem woken; the SMS, its
@@ -1730,6 +1842,7 @@ class Play:
         ref = self.rng.getrandbits(8)
         self.nas(False, dl_nas_transport(cp_data(rp_data_mt(ref, SMSC,
                                                            tpdu))))
+        self.deliver(tpdu)
         self.nas(True, ul_nas_transport(cp_ack(up=True)))
         self.nas(True, ul_nas_transport(cp_data(rp_ack(ref), up=True)))
         self.nas(False, dl_nas_transport(cp_ack()))
@@ -1744,9 +1857,50 @@ class Play:
         ref = self.rng.getrandbits(8)
         self.nas5g(False, dl_nas_transport_5g(cp_data(rp_data_mt(ref, SMSC,
                                                                 tpdu))))
+        self.deliver(tpdu)
         self.nas5g(True, ul_nas_transport_5g(cp_ack(up=True)))
         self.nas5g(True, ul_nas_transport_5g(cp_data(rp_ack(ref), up=True)))
         self.nas5g(False, dl_nas_transport_5g(cp_ack()))
+        self.wait(0.5)
+        self.nr_release()
+
+    def sms_mo(self, tpdu, smsc=SMSC):
+        """the modem's own SMS over LTE (SMS over SGs): its Service Request
+        (mobile originated: mo-Data), AS security; the SMS (RP-DATA to the
+        SMSC), the network's CP-ACK and RP-ACK, the modem's CP-ACK
+        (the transaction the modem's: its messages unflagged); released"""
+        self.connect(cause=4, by_tmsi=True)
+        self.first(service_request(self.ue))
+        self.ue.secure = (2, 2)
+        self.rrc(DL_DCCH, security_mode_command(2, 2),
+                 "SecurityModeCommand (eea2, eia2)")
+        self.rrc(UL_DCCH, security_mode_complete(), "SecurityModeComplete")
+        ref = self.rng.getrandbits(8)
+        self.nas(True, ul_nas_transport(cp_data(rp_data_mo(ref, smsc,
+                                                           tpdu))))
+        self.nas(False, dl_nas_transport(cp_ack(up=True)))
+        self.nas(False, dl_nas_transport(cp_data(rp_ack_n(ref), up=True)))
+        self.nas(True, ul_nas_transport(cp_ack()))
+        self.wait(0.5)
+        self.release()
+
+    def nr_sms_mo(self, tpdu, smsc=SMSC):
+        """the same on 5G standalone (SMS over NAS): its Service Request
+        (signalling; RRC's mo-SMS), integrity protected, AS security"""
+        self.nr_connect(cause=7)
+        self.nr_first(service_request_5g(self.ue, kind=0), sht=1)
+        self.ue.secure = (2, 2)
+        self.nr_rrc(NR_DL_DCCH, nr_security_mode_command(2, 2),
+                    "SecurityModeCommand (nea2, nia2)")
+        self.nr_rrc(NR_UL_DCCH, nr_security_mode_complete(),
+                    "SecurityModeComplete")
+        ref = self.rng.getrandbits(8)
+        self.nas5g(True, ul_nas_transport_5g(cp_data(rp_data_mo(ref, smsc,
+                                                                tpdu))))
+        self.nas5g(False, dl_nas_transport_5g(cp_ack(up=True)))
+        self.nas5g(False, dl_nas_transport_5g(cp_data(rp_ack_n(ref),
+                                                      up=True)))
+        self.nas5g(True, ul_nas_transport_5g(cp_ack()))
         self.wait(0.5)
         self.nr_release()
 
@@ -2237,6 +2391,35 @@ SCENARIOS = {
 }
 
 
+def listen(air, seconds, echo=False):
+    """the modem's own SMS, for @seconds: each as the network takes it (its
+    NAS logged, as DIAG has it), printed; with @echo answered, its user
+    data sent back to the modem from its recipient"""
+    p = Play(air)
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        air.poll(min(0.5, max(0, end - time.monotonic())))
+        while air.sent:
+            msg = air.sent.pop(0)
+            try:
+                tpdu = bytes.fromhex(msg.get("tpdu", ""))
+            except ValueError:
+                continue
+            nr = msg.get("rat") == "nr"
+            info = submit_info(tpdu)
+            if info:
+                print(f"cell_air: the modem's SMS to {info['da']} (TP-MR "
+                      f"{info['mr']}): {info['text']!r}", flush=True)
+            else:
+                print(f"cell_air: the modem's SMS, not an SMS-SUBMIT: "
+                      f"{tpdu.hex()}", flush=True)
+            (p.nr_sms_mo if nr else p.sms_mo)(tpdu, msg.get("smsc") or SMSC)
+            if echo and info and info["da"]:
+                p.wait(1)
+                print(f"cell_air: its echo, from {info['da']}", flush=True)
+                (p.nr_sms if nr else p.sms)(deliver_echo(info, info["da"]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("scenario", nargs="*")
@@ -2248,8 +2431,15 @@ def main():
     ap.add_argument("--qmdl", metavar="FILE",
                     help="the log packets into a QMDL file, no emulator")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--listen", type=float, metavar="SECONDS",
+                    help="after the scenarios, the modem's own SMS for "
+                    "SECONDS: taken, logged, printed")
+    ap.add_argument("--echo", action="store_true",
+                    help="(--listen) each sent back from its recipient")
     args = ap.parse_args()
-    if args.list or not args.scenario:
+    if args.listen and args.qmdl:
+        sys.exit("cell_air: --listen needs the modem (no --qmdl)")
+    if args.list or not (args.scenario or args.listen):
         for name, (fn, verdict) in SCENARIOS.items():
             doc = " ".join(fn.__doc__.split())
             print(f"{name}: {doc}\n    Rayhunter 0.13: {verdict}")
@@ -2274,6 +2464,8 @@ def main():
                 p = Play(air, fast=bool(args.qmdl))
                 print(f"cell_air: {name}", flush=True)
                 SCENARIOS[name][0](p)
+        if args.listen:
+            listen(air, args.listen, args.echo)
     finally:
         air.close()
 
