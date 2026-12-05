@@ -334,7 +334,10 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
 - ☑ A developer's loop: `app install` (a file of this PC's, through passt; or the
       catalogue's, the runtime a script needs along), `app open` (FlipCTL's IPC),
       `app list`, `key`, `shot`; `examples/modem-status.fap.py`, against the 5G module
-      through ModemManager (2026-11-28, log 133)
+      through ModemManager (2026-11-28, log 133); another catalogue than FlipCTL's
+      (`--catalogue`: a URL, or an apps.toml on this PC served through passt), its
+      runtime from there or FlipCTL's, as a channel like POMEGRANATE's needs
+      (2026-12-04, log 157)
 - ☑ SDR, the MT7921 through BirriaSDR (`mt7921_sdr.c`): the chip's side of its
       protocol, BirriaSDR's Flipper One release (its program known by its SHA-256 at
       the boot ROM's download; the mailbox, GO, STOP, the packet limit; the RF SPI

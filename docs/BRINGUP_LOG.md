@@ -5086,3 +5086,21 @@ register headers.
        1.80 V, the rail's monitor at 1800 mV; `--uboot` PASS (316 s), `--maskrom` PASS
        (15 s), `smoke_test` PASS (42 s). QEMU patch 0031 (existing checkouts re-run
        `scripts/setup_qemu.sh`); next patch 0032.
+
+157. **Another catalogue than FlipCTL's: `app install NAME --catalogue URL|PATH`.** An app was
+     installed from a file of this PC's or from FlipCTL's own catalogue (flipctl-apps'
+     `apps.toml`) only. POMEGRANATE ships its panel app through a channel of its own (an
+     `apps.toml` beside the app), which its docs flagged as needing this.
+     - **`fo_app.py catalogue NAME [URL]`** takes the catalogue at URL ("@gw" as `fetch`
+       has it: passt's gateway, this PC's loopback). An entry's `url` relative to the
+       catalogue's own is taken from beside it. The runtime a script needs (`runtime =
+       "py"`) comes from that catalogue, or else from FlipCTL's: a channel of its own apps
+       alone, as POMEGRANATE's is, still gets the Python Runtime.
+     - **`--catalogue`** on the launcher's `app install NAME`: a URL as it is, or an
+       `apps.toml` on this PC (or its folder), whose folder the launcher serves on this
+       PC's loopback for as long as the install takes, as it does a single file.
+     - **Checked** on a device of build 2512 (`run --linux --net`): a folder with an
+       `apps.toml` and an app beside it (its `url` relative): the app installed into
+       `~/Apps/Test`, the Python Runtime fetched from FlipCTL's catalogue along with it, 31
+       MB; installed again with the runtime there already; a wrong SHA-256 in the catalogue
+       refused, the file left out and the launcher's exit status 1.

@@ -8,14 +8,21 @@ Sent in over the console and run as the user there; standard library only.
     fo_app.py fetch URL PATH [SHA256 SIZE]   a file into ~/Apps/PATH ("@gw" in
                                              URL: the default route's gateway,
                                              passt's way to this PC's loopback)
-    fo_app.py catalogue NAME                 an app of FlipCTL's catalogue by
-                                             name, and the runtime it needs
+    fo_app.py catalogue NAME [URL]           an app of FlipCTL's catalogue by
+                                             name, and the runtime it needs; or
+                                             of the catalogue at URL ("@gw" as
+                                             for fetch), its runtime from there
+                                             or else from FlipCTL's
     fo_app.py open PATH                      FlipCTL puts it on the panel
     fo_app.py list                           the apps in ~/Apps
 
 An install is a download beside the file (.part), checked against the
 catalogue's SHA-256 and size where there are some, made executable and only
-then renamed into place: FlipCTL never sees half a file.
+then renamed into place: FlipCTL never sees half a file. A catalogue is an
+apps.toml, as FlipCTL's own (flipctl-apps): its [[app]] tables, each with a
+name, a path under ~/Apps, a url (one relative to the catalogue's own is
+taken from beside it), a sha256 and a size, a runtime it needs or one it
+provides.
 """
 import hashlib
 import os
@@ -24,6 +31,7 @@ import socket
 import struct
 import sys
 import tomllib
+import urllib.parse
 import urllib.request
 
 APPS = pathlib.Path.home() / "Apps"
@@ -75,12 +83,22 @@ def fetch(url, path, sha=None, size=None):
     print(f"installed: {path} ({n} bytes)")
 
 
-def catalogue(name):
+def load(url):
+    """the catalogue at URL: its apps, each url made whole"""
+    if "@gw" in url:
+        url = url.replace("@gw", gateway())
     try:
-        with urllib.request.urlopen(CATALOGUE, timeout=60) as r:
+        with urllib.request.urlopen(url, timeout=60) as r:
             apps = tomllib.loads(r.read().decode())["app"]
-    except (OSError, ValueError, KeyError) as e:
-        sys.exit(f"the catalogue: {e}")
+        for a in apps:                  # (one relative to the catalogue's)
+            a["url"] = urllib.parse.urljoin(url, a["url"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"the catalogue ({url}): {e}")
+    return apps
+
+
+def catalogue(name, url=CATALOGUE):
+    apps = load(url)
     app = next((a for a in apps if a["name"].lower() == name.lower()), None)
     if app is None:
         sys.exit(f"{name}: not in the catalogue, which has: " +
@@ -88,6 +106,9 @@ def catalogue(name):
     runtime = app.get("runtime")
     if runtime:                         # (a script: its runtime first)
         rt = next((a for a in apps if a.get("provides") == runtime), None)
+        if rt is None and url != CATALOGUE:     # (a catalogue of the app
+            rt = next((a for a in load(CATALOGUE)   # alone: FlipCTL's)
+                       if a.get("provides") == runtime), None)
         if rt is None:
             sys.exit(f"{name}: no runtime in the catalogue provides {runtime}")
         if not dest(rt["path"]).exists():
@@ -118,8 +139,8 @@ def main():
     what = sys.argv[1:] or ["list"]
     if what[0] == "fetch" and len(what) in (3, 5):
         fetch(*what[1:])
-    elif what[0] == "catalogue" and len(what) == 2:
-        catalogue(what[1])
+    elif what[0] == "catalogue" and len(what) in (2, 3):
+        catalogue(*what[1:])
     elif what[0] == "open" and len(what) == 2:
         open_app(what[1])
     elif what[0] == "list":

@@ -361,12 +361,18 @@ the 5G module.
 ./flipperoneemu shot app.png         # its screen
 ./flipperoneemu app install "Wi-Fi Scanner"   # or an app of FlipCTL's catalogue, as
                                      # its App Manager installs it
+./flipperoneemu app install NAME --catalogue dist/channel   # or of another catalogue:
+                                     # an apps.toml (a URL, or a folder on this PC)
 ./flipperoneemu app list
 ```
 
 A file from this PC goes to the device through passt's gateway (a one-off server on
 this PC's loopback); a catalogue app the device downloads itself, checked against the
-catalogue's SHA-256. An app's first start takes a while here (the Python Runtime about
+catalogue's SHA-256. Another catalogue (`--catalogue`) is an `apps.toml` as FlipCTL's
+own: a URL ("@gw" for passt's gateway), or one on this PC, whose folder the launcher
+serves to the device the same way, an app's relative `url` taken from beside it; the
+runtime a script needs comes from there, or else from FlipCTL's catalogue (a channel
+of its own apps alone, as POMEGRANATE's is). An app's first start takes a while here (the Python Runtime about
 half a minute): if FlipCTL's spinner stays after it has drawn, a key brings it in front.
 FlipCTL reads its folders again when an app is opened, so a file changed is listed
 anew from its next `open` (`install --open` does both).

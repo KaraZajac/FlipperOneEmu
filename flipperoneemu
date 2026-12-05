@@ -29,6 +29,7 @@
                                          into ~/Apps as FlipCTL's App Manager
                                          puts it: a .fap.py or .fap.AppImage
                                          from this PC, or one of its catalogue
+                                         (or of another: --catalogue URL|PATH)
     ./flipperoneemu app [-n NAME] open PATH | list   on the panel; listed
     ./flipperoneemu key [-n NAME] KEY...  front-panel keys (ok, back, up ...)
 
@@ -711,8 +712,10 @@ def guest_fo_app(d):
 def cmd_app(args):
     """FlipCTL's apps on a running device: installed in ~/Apps as its App
     Manager puts them, opened on the panel, listed"""
+    import functools
     import hashlib
     import http.server
+    import re
     import shlex
     import threading
     d = device_dir(args.name)
@@ -729,7 +732,30 @@ def cmd_app(args):
     elif args.action == "open":
         out = fo_app("open " + shlex.quote(args.app), 60)
     elif not os.path.isfile(args.app):          # one of the catalogue's
-        out = fo_app("catalogue " + shlex.quote(args.app), 900)
+        url, srv = args.catalogue, None
+        if url and not re.match(r"[a-z]+://", url):
+            # an apps.toml of this PC's (or its folder): its folder served
+            # on this PC's loopback, for the device to fetch through passt's
+            # gateway, the app beside it
+            toml = pathlib.Path(url).resolve()
+            if toml.is_dir():
+                toml = toml / "apps.toml"
+            if not toml.is_file():
+                die(f"{url}: no apps.toml there")
+            class Quiet(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+            handler = functools.partial(Quiet, directory=str(toml.parent))
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            url = f"http://@gw:{srv.server_address[1]}/{toml.name}"
+        try:
+            out = fo_app("catalogue " + shlex.quote(args.app) +
+                         (" " + shlex.quote(url) if url else ""), 900)
+        finally:
+            if srv:
+                srv.shutdown()
     else:                                       # a file of this PC's
         f = pathlib.Path(args.app).resolve()
         data = f.read_bytes()
@@ -1168,6 +1194,13 @@ def main():
     p.add_argument("--folder", default="Dev",
                    help="install: the folder under ~/Apps, which FlipCTL's "
                         "Apps lists it in (Dev unless told)")
+    p.add_argument("--catalogue", metavar="URL|PATH",
+                   help="install NAME: from this catalogue (an apps.toml as "
+                        "FlipCTL's: a URL, '@gw' for passt's gateway; or one "
+                        "on this PC, or its folder, served to the device "
+                        "with the files beside it), not FlipCTL's own; the "
+                        "runtime a script needs from there, or else from "
+                        "FlipCTL's")
     p.add_argument("--open", action="store_true",
                    help="install: ... and open it on the panel. (FlipCTL "
                         "reads its folders again when an app is opened: a "
