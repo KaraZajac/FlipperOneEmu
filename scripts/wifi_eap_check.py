@@ -96,7 +96,14 @@ def main():
              name, "--beacon-security", "wpa2-eap", "--clients", "3",
              "--beacon-channel", "6"], stdout=mlog, stderr=subprocess.STDOUT)
         time.sleep(20)
-        air = sniffed(con.run("cat /tmp/eap-air.txt", 30) or [])
+        rep = []                                # (its report, once it ends:
+        for _ in range(15):                     # it writes it all at its end)
+            rep = con.run("cat /tmp/eap-air.txt", 30) or []
+            if any(x.startswith("frames ") for x in rep):
+                break
+            time.sleep(2)
+        (out / "eap-air.txt").write_text("\n".join(rep) + "\n")
+        air = sniffed(rep)
         e = air["eapol"]
 
         idents = {a: n for a, n in air["identity"].items() if a in SIM}

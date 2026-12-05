@@ -27,6 +27,12 @@ does, for SECONDS, and prints one line per finding, "key value...":
                                  eap-mschapv2, eap-nak, eap-success,
                                  eap-failure; the 4-way handshake's m1-m4
     identity ADDR NAME           an EAP identity sent in the clear
+    dhcp ADDR NAME               a station's DHCP host name, in the clear
+    dns ADDR NAME                a name it looked up, in the clear
+    http ADDR METHOD HOST PATH   a web request it made, in the clear
+    post ADDR HOST PATH FIELDS   a form it submitted in the clear: its
+                                 fields' names (an open network's portal
+                                 sign-in: its password among them)
 """
 import collections
 import socket
@@ -124,6 +130,7 @@ def main():
     names, kinds, rates, freqs = {}, {}, collections.Counter(), set()
     signals = collections.defaultdict(list)
     eapol, idents = collections.Counter(), {}
+    seen = {"dhcp": {}, "dns": set(), "http": set(), "post": set()}
     end = time.time() + secs
     while time.time() < end:
         try:
@@ -182,6 +189,12 @@ def main():
                 if not flags & 0x40 and \
                         f[hl:hl + 8] == b"\xaa\xaa\x03\x00\x00\x00\x88\x8e":
                     eap(f[hl + 8:], a2, eapol, idents)
+                elif not flags & 0x40 and flags & 1 and \
+                        f[hl:hl + 8] == b"\xaa\xaa\x03\x00\x00\x00\x08\x00":
+                    try:                    # a station's IPv4, in the clear
+                        ipv4(f[hl + 8:], a2, seen)
+                    except (IndexError, struct.error):
+                        pass
     print("frames", frames)
     for b, ssid in sorted(bss.items()):
         print("bss", b, ssid)
@@ -206,6 +219,50 @@ def main():
         print("eapol", a, what, n)
     for a, name in sorted(idents.items()):
         print("identity", a, name)
+    for a, name in sorted(seen["dhcp"].items()):
+        print("dhcp", a, name)
+    for k in ("dns", "http", "post"):
+        for x in sorted(seen[k]):
+            print(k, *x)
+
+
+def ipv4(p, a2, seen):
+    """an IPv4 packet a station sent in the clear: its DHCP host name, the
+    names it looks up, the web requests it makes, a form's fields' names"""
+    if len(p) < 20 or p[0] >> 4 != 4:
+        return
+    body = p[(p[0] & 15) * 4:struct.unpack_from(">H", p, 2)[0]]
+    if p[9] == 17 and len(body) >= 8:
+        dport, d = struct.unpack_from(">H", body, 2)[0], body[8:]
+        if dport == 67 and len(d) >= 240 and d[236:240] == b"\x63\x82\x53\x63":
+            i = 240
+            while i + 1 < len(d) and d[i] != 255:
+                if d[i] == 12:
+                    seen["dhcp"][a2] = d[i + 2:i + 2 + d[i + 1]].decode(
+                        errors="replace").replace(" ", "_")
+                i += 1 if d[i] == 0 else 2 + d[i + 1]
+        elif dport == 53 and len(d) > 12 and not d[2] & 0x80:
+            labels, i = [], 12
+            while i < len(d) and 0 < d[i] < 64:
+                labels.append(d[i + 1:i + 1 + d[i]].decode(errors="replace"))
+                i += 1 + d[i]
+            if labels:
+                seen["dns"].add((a2, ".".join(labels).lower()))
+    elif p[9] == 6 and len(body) >= 20 and \
+            struct.unpack_from(">H", body, 2)[0] == 80:
+        head, _, rest = body[(body[12] >> 4) * 4:].partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        w = lines[0].split(" ")
+        if len(w) == 3 and w[2].startswith("HTTP/") and \
+                w[0] in ("GET", "POST", "HEAD", "PUT"):
+            host = next((x.split(":", 1)[1].strip() for x in lines[1:]
+                         if x.lower().startswith("host:")), "-")
+            seen["http"].add((a2, w[0], host, w[1]))
+            if w[0] == "POST" and b"=" in rest:
+                names = [kv.split(b"=")[0].decode(errors="replace")
+                         for kv in rest.split(b"&") if kv]
+                seen["post"].add((a2, host, w[1].split("?")[0],
+                                  ",".join(names)))
 
 
 def eap(e, a2, eapol, idents):

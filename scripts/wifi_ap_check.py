@@ -103,14 +103,16 @@ def main():
                 if l.strip() == SIM0 and i + 1 < len(r) and \
                         "ASSOC" in r[i + 1]:
                     flags, assoc = r[i + 1], True
-            if assoc:
+            if "AUTHORIZED" in flags:
                 break
         dump = con.run(f"sudo iw dev {W} station dump | grep -oE '{SIM0}' | "
                        f"head -1", 30) or []
         check("a client joins the AP through the host: it is an associated "
-              "station (wpa_cli, iw station dump) (the air -> the chip -> "
-              "the host)",
-              assoc and dump == [SIM0], f"flags={flags} dump={dump}")
+              "station, authorized (its port open: no WPS enrolment asked "
+              "for) (wpa_cli, iw station dump) (the air -> the chip -> the "
+              "host)",
+              assoc and "AUTHORIZED" in flags and dump == [SIM0],
+              f"flags={flags} dump={dump}")
 
         # the join went over the air: the client's association request and
         # the host's response both show on the medium

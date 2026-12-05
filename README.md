@@ -184,7 +184,11 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
                                      # Its networks open, WPA2 (--beacon-security wpa2) or
                                      # WPA2-Enterprise (wpa2-eap: PEAP, EAP-TTLS); its clients
                                      # join a device's own WPA2 AP too (--client-psk,
-                                     # --client-eap); `wifi_air.py --selftest`
+                                     # --client-eap). On a network they speak IP as
+                                     # Android, Windows and Apple do: DHCP, DNS, their
+                                     # captive-portal checks, a portal's sign-in form
+                                     # (--beacon-ip internet|portal; a device's own portal:
+                                     # scripts/wifi_portal.py); `wifi_air.py --selftest`
 ./flipperoneemu run --linux --lan ... # ... and a cable in its second port, to a LAN at
                                      # devices/NAME/lan.sock (QEMU's stream netdev): a VM
                                      # joins it with -netdev stream,addr.type=unix,

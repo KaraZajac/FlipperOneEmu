@@ -4416,45 +4416,46 @@ static void wifi_txs(MT7921State *s, uint16_t wcid, uint8_t pid,
     wifi_in(s, 0, r, 40, NULL, 0);
 }
 
-/* CCMP (IEEE 802.11 12.5.3) of a QoS data frame of three addresses (@n
- * bytes, its header 26) under @tk (its index @keyid) at packet number @pn,
- * into @out: the frame with its Protected bit, CCMP's header, the
- * ciphertext and its 8-byte MIC. Its length */
+/* CCMP (IEEE 802.11 12.5.3) of a data frame of three addresses (@n bytes,
+ * its header 26 with QoS, 24 without: a group frame's) under @tk (its index
+ * @keyid) at packet number @pn, into @out: the frame with its Protected
+ * bit, CCMP's header, the ciphertext and its 8-byte MIC. Its length */
 static int ccmp_seal(const uint8_t *tk, int keyid, uint64_t pn,
                      const uint8_t *f, int n, uint8_t *out)
 {
     AES_KEY k;
     uint8_t nonce[13], blk[32] = { 0 }, x[16], a[16], ks[16];
-    int pl = n - 26;
+    bool qos = f[0] & 0x80;
+    int hl = qos ? 26 : 24, pl = n - hl;
 
     AES_set_encrypt_key(tk, 128, &k);
-    nonce[0] = f[24] & 0x0f;                    /* its priority (TID) */
+    nonce[0] = qos ? f[24] & 0x0f : 0;          /* its priority (TID) */
     memcpy(nonce + 1, f + 10, 6);               /* A2 */
     for (int i = 0; i < 6; i++) {               /* PN5 ... PN0 */
         nonce[7 + i] = pn >> (8 * (5 - i));
     }
-    memcpy(out, f, 26);
+    memcpy(out, f, hl);
     out[1] |= 0x40;
-    out[26] = pn;
-    out[27] = pn >> 8;
-    out[28] = 0;
-    out[29] = 0x20 | keyid << 6;                /* ExtIV, its key */
+    out[hl] = pn;
+    out[hl + 1] = pn >> 8;
+    out[hl + 2] = 0;
+    out[hl + 3] = 0x20 | keyid << 6;            /* ExtIV, its key */
     for (int i = 0; i < 4; i++) {
-        out[30 + i] = pn >> (16 + 8 * i);
+        out[hl + 4 + i] = pn >> (16 + 8 * i);
     }
     /* the MIC: CBC-MAC over B0, the AAD (FC masked, A1-A3, the fragment
-     * number, the TID), the plaintext */
+     * number, with QoS the TID), the plaintext */
     x[0] = 0x59;                                /* Adata, M 8, L 2 */
     memcpy(x + 1, nonce, 13);
     x[14] = pl >> 8;
     x[15] = pl;
     AES_encrypt(x, x, &k);
-    blk[1] = 24;
+    blk[1] = qos ? 24 : 22;
     blk[2] = f[0] & 0x8f;
     blk[3] = (f[1] & 0x47) | 0x40;
     memcpy(blk + 4, f + 4, 18);
     blk[22] = f[22] & 0x0f;
-    blk[24] = f[24] & 0x0f;
+    blk[24] = qos ? f[24] & 0x0f : 0;
     for (int j = 0; j < 32; j += 16) {
         for (int i = 0; i < 16; i++) {
             x[i] ^= blk[j + i];
@@ -4463,7 +4464,7 @@ static int ccmp_seal(const uint8_t *tk, int keyid, uint64_t pn,
     }
     for (int j = 0; j < pl; j += 16) {
         for (int i = 0; i < 16 && j + i < pl; i++) {
-            x[i] ^= f[26 + j + i];
+            x[i] ^= f[hl + j + i];
         }
         AES_encrypt(x, x, &k);
     }
@@ -4475,15 +4476,15 @@ static int ccmp_seal(const uint8_t *tk, int keyid, uint64_t pn,
         a[15] = c;
         AES_encrypt(a, ks, &k);
         for (int i = 0; i < 16 && j + i < pl; i++) {
-            out[34 + j + i] = f[26 + j + i] ^ ks[i];
+            out[hl + 8 + j + i] = f[hl + j + i] ^ ks[i];
         }
     }
     a[14] = a[15] = 0;
     AES_encrypt(a, ks, &k);
     for (int i = 0; i < 8; i++) {
-        out[34 + pl + i] = x[i] ^ ks[i];
+        out[hl + 8 + pl + i] = x[i] ^ ks[i];
     }
-    return 34 + pl + 8;
+    return hl + 8 + pl + 8;
 }
 
 /* an 802.3 frame the host sends while the chip is an AP on the shared air
@@ -4559,6 +4560,22 @@ static void wifi_tx(MT7921State *s, const uint8_t *b, int len)
             ap_uplink(s, b + 68, n);
         }
     } else {
+        int wcid = txd1 & 0x3ff, hl = b[68] & 0x80 ? 26 : 24;
+        uint8_t sealed[2400 + 16];
+
+        /* an AP's data frame the host has the chip cipher (TXD3's
+         * PROTECT_FRAME: mac80211 hands it over without CCMP's header) —
+         * its broadcasts and multicasts, which skip the 802.3 path: under
+         * that index's key, a group frame's the GTK */
+        if (s->oap_on && (ldl_le_p(b + 16) & BIT(1)) &&
+            (b[68] & 0x0c) == 0x08 && wcid < OAP_WCIDS &&
+            s->oap_tk_on[wcid] && n >= hl && n <= 2400) {
+            wifi_air_send(s, s->oap_ch, sealed,
+                          ccmp_seal(s->oap_tk[wcid], s->oap_keyid[wcid],
+                                    ++s->oap_pn[wcid], b + 68, n, sealed),
+                          -40);
+            return;
+        }
         /* onto the shared air too (the channel it is on): other Flippers
          * and the medium hear what this one transmits */
         wifi_air_send(s, s->sniffing ? s->sniff_ch :

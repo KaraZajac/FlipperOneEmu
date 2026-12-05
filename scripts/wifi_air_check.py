@@ -148,8 +148,12 @@ def main():
               f" probes={probes} names={air['name']}")
 
         # a deauthentication at one client (sim-0, 06:4f:4d:00:00:01): it
-        # drops and handshakes back in, which the medium records
+        # drops and handshakes back in, which the medium records; the
+        # monitor listening through it (its rejoin's IP, in the clear)
         before = (d / "wifi-air.log").read_text()
+        con.run(f"(sudo python3 {sniff} mon0 14 > /tmp/rejoin-air.txt 2>&1 "
+                "&)", 30)
+        time.sleep(1)
         dea = ("import socket,struct\n"
                "rt=b'\\x00\\x00\\x08\\x00\\x00\\x00\\x00\\x00'\n"
                "f=struct.pack('<H',0x00c0)+b'\\x00\\x00'+"
@@ -162,7 +166,7 @@ def main():
                "print('SENT')\n")
         b = base64.b64encode(dea.encode()).decode()
         con.run(f"echo {b} | base64 -d | sudo timeout 10 python3 -", 30)
-        time.sleep(5)
+        time.sleep(14)
         mlog.flush()
         lines = (d / "wifi-air.log").read_text()[len(before):].splitlines()
         check("a deauthentication at one client drops it and it handshakes "
@@ -173,6 +177,19 @@ def main():
                   for l in lines) and
               any("sim-0" in l and "assoc-req" in l for l in lines),
               "; ".join(l.strip() for l in lines if "sim-0" in l)[-200:])
+        ip = sniffed(con.run("cat /tmp/rejoin-air.txt", 30) or [])
+        s0 = SIM[0]
+        check("its clients' IP is in the clear on the open network, to the "
+              "monitor: sim-0's rejoin (its DHCP host name, its captive-"
+              "portal check's lookup and GET of generate_204), the others' "
+              "lookups in the background",
+              ip["dhcp"].get(s0) == "sim-0" and
+              (s0, "connectivitycheck.gstatic.com") in ip["dns"] and
+              (s0, "GET", "connectivitycheck.gstatic.com",
+               "/generate_204") in ip["http"] and
+              len({a for a, _ in ip["dns"]}) >= 2,
+              f"dhcp={ip['dhcp']} dns={sorted(ip['dns'])[:6]} "
+              f"http={sorted(ip['http'])}")
     finally:
         if medium:
             medium.terminate()

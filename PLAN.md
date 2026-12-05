@@ -298,7 +298,17 @@ screen and its CLI.
       against their published vectors); the device as a WPA2 access point whose
       clients' data is carried both ways: the AP's frames on the air (the chip's
       802.3 path, which had gone nowhere), ciphered with the keys Linux installs,
-      a medium client authorized by Linux's own authenticator
+      a medium client authorized by Linux's own authenticator; IP on it (2026-12-05,
+      log 160): the medium's clients speak IP as their OSes do (`air_ip.py`: DHCP, ARP,
+      DNS, TCP, HTTP; Android's, Windows' and Apple's captive-portal checks; a portal's
+      sign-in form filled in and submitted, then the check again; DNS lookups in the
+      background), the medium's network has the internet behind it or a captive portal
+      in front of it (`--beacon-ip`), and a device's own portal (`wifi_portal.py`,
+      Linux's sockets, a stand-in for POMEGRANATE's) signs them in over the chip's AP,
+      open or WPA2 (the chip ciphering an AP's broadcasts under the GTK, which had gone
+      out in the clear; no client asking an AP for WPS enrolment, which had kept an open
+      AP's port shut); a monitor reads their DHCP names, lookups, requests and a form's
+      fields in the clear on an open network
 - ☑ The M.2 slot (Key B: its USB on the hub's port 4) and a 5G modem in it (`run
       --modem`): a Quectel RM520N-GL's QMI interface (rm520n.c), qmi_wwan's, on while
       Linux's tree has the slot's supply up and its power-off and reset lines released;

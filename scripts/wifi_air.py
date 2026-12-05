@@ -5,10 +5,12 @@
 each puts on a channel, the others on it hear.
 
     scripts/wifi_air.py [-n NAME]... [--beacon-channel CH] [--beacon-ssid S]
-                        [--beacon-security open|wpa2] [--beacon-psk P]
+                        [--beacon-security open|wpa2|wpa2-eap] [--beacon-psk P]
+                        [--beacon-ip internet|portal|portal-api|none]
                         [--clients N] [--client-psk SSID=PASS]...
+                        [--client-eap SSID=METHOD:IDENTITY:PASSWORD]...
                         [--no-clients] [--no-beacon] [--quiet]
-    scripts/wifi_air.py --selftest      its WPA2 handshakes, no device
+    scripts/wifi_air.py --selftest      its handshakes and IP, no device
 
 Connects to each device's Wi-Fi air (devices/NAME/wifi-air.sock, from
 `run --wifi-air`; "one" unless told) and is the medium between them: a frame
@@ -27,12 +29,23 @@ participants of its own on the test channel (--beacon-channel, 6 by default):
     beacon (the privacy bit and an RSN element), the 4-way handshake after an
     association (EAPOL-Key, its GTK wrapped in message 3), then its data
     protected (CCMP) — a handshake a monitor can capture and, knowing the
-    passphrase, check;
+    passphrase, check; wpa2-eap makes it WPA2-Enterprise (802.1X: PEAP and
+    EAP-TTLS, scripts/air_eap.py). Behind it a network (--beacon-ip,
+    scripts/air_ip.py): its clients' DHCP server, DNS server and web, with
+    the internet behind it (each OS's captive-portal check answered as the
+    real one answers it), or a captive portal in front of it (portal: DNS
+    answering itself, the web redirected to a sign-in page until a client
+    signs in; portal-api also names its API in DHCP, RFC 8910), or none;
   - a few reactive client devices (--clients, 3 by default) that probe with
     randomised MACs and no network name (as phones and laptops do now), join
     the test network (or a device's own AP: an open one, or a WPA2 one named
     with --client-psk SSID=PASS), carry a little traffic, and — when a
     deauthentication is put on the air at them — drop and handshake back in.
+    On a network they speak IP as their OS does (Android, Windows, Apple
+    in turn): DHCP, ARP, DNS, TCP and HTTP; its captive-portal check, and
+    behind a portal its sign-in form filled in (user<i>@air.test,
+    user<i>-wifi) and submitted, then the check again — a device's own
+    portal (scripts/wifi_portal.py, or POMEGRANATE's) gets real clients.
     They are the shared-air equivalent of the in-C air (mt7921.c's
     air_stas[]): a monitor on the channel hears a populated network, not a
     lone beacon.
@@ -64,6 +77,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import air_crypto as ac                 # noqa: E402
 import air_eap as ae                    # noqa: E402
+import air_ip as ai                     # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -93,6 +107,7 @@ def data_hdr(f):
 # ethertype (IEEE 802's 0x88b5), "wifi_air" and its name, which an AP's
 # host receives as such (once decrypted, on a secured network)
 LLC_LOCAL = b"\xaa\xaa\x03\x00\x00\x00\x88\xb5"
+SNAP = LLC_LOCAL[:6]                    # LLC/SNAP's header: an ethertype next
 
 
 def payload(name):
@@ -142,18 +157,19 @@ def which_message(info):
     return 4 if info & KI_SECURE else 2
 
 
-def ccmp(tk, frame, pn, encrypt=True):
+def ccmp(tk, frame, pn, encrypt=True, keyid=0):
     """a data frame (three addresses, QoS or not) protected with CCMP under
-    @tk at packet number @pn, or (encrypt=False) a protected one opened: the
-    frame in the clear, or None if its MIC fails (IEEE 802.11 12.5.3)"""
+    @tk (its key ID @keyid: a group key's 1 or 2) at packet number @pn, or
+    (encrypt=False) a protected one opened: the frame in the clear, or None
+    if its MIC fails (IEEE 802.11 12.5.3)"""
     hdr_len = data_hdr(frame)
     fc0, fc1 = frame[0], frame[1]
     if encrypt:
         pn_b = pn.to_bytes(6, "big")
         head = bytes([fc0, fc1 | 0x40]) + frame[2:hdr_len]
         body = frame[hdr_len:]
-        ccmp_hdr = bytes([pn_b[5], pn_b[4], 0, 0x20, pn_b[3], pn_b[2],
-                          pn_b[1], pn_b[0]])
+        ccmp_hdr = bytes([pn_b[5], pn_b[4], 0, 0x20 | keyid << 6, pn_b[3],
+                          pn_b[2], pn_b[1], pn_b[0]])
     else:
         head, ccmp_hdr = frame[:hdr_len], frame[hdr_len:hdr_len + 8]
         body = frame[hdr_len + 8:]
@@ -170,6 +186,17 @@ def ccmp(tk, frame, pn, encrypt=True):
     if encrypt:
         return head + ccmp_hdr + out
     return bytes([head[0], head[1] & ~0x40 & 0xff]) + head[2:] + out
+
+
+def gtk_of(kd):
+    """message 3's key data's GTK KDE: (the GTK, its key ID), or (None, 0)"""
+    i = 0
+    while i + 2 <= len(kd):
+        t, ln = kd[i], kd[i + 1]
+        if t == 0xdd and ln >= 6 and kd[i + 2:i + 6] == b"\x00\x0f\xac\x01":
+            return bytes(kd[i + 8:i + 2 + ln]), kd[i + 6] & 3
+        i += 2 + ln
+    return None, 0
 
 
 def rsn_akms(ies):
@@ -260,14 +287,16 @@ def deauth(dst, src, bssid, seq, reason=7):
     return hdr(0x00c0, dst, src, bssid, seq) + struct.pack("<H", reason)
 
 
-def data_up(bssid, sta, seq, payload, tid=0):
-    """QoS data from client @sta to its AP (to the distribution system)"""
-    return hdr(0x0188, bssid, sta, bssid, seq) + struct.pack("<H", tid) + \
-        payload
+def data_up(bssid, sta, seq, payload, tid=0, da=None):
+    """QoS data from client @sta to its AP (to the distribution system; its
+    destination @da, the AP's own host unless told)"""
+    return hdr(0x0188, bssid, sta, da or bssid, seq) + \
+        struct.pack("<H", tid) + payload
 
 
 def data_down(sta, bssid, seq, payload, tid=0):
-    """QoS data from the AP to client @sta (from the distribution system)"""
+    """QoS data from the AP to client @sta, or to all (from the distribution
+    system: from the AP's own host)"""
     return hdr(0x0288, sta, bssid, bssid, seq) + struct.pack("<H", tid) + \
         payload
 
@@ -345,7 +374,7 @@ class AP:
     name = "AP"
 
     def __init__(self, bssid, ssid, channel, dbm=-48, security="open",
-                 psk=None, users=None, offer="peap", cert=None):
+                 psk=None, users=None, offer="peap", cert=None, ip=None):
         self.bssid, self.ssid, self.channel = bssid, ssid, channel
         self.security = security
         self.band = 2 if channel > 14 else 1
@@ -364,6 +393,14 @@ class AP:
         # each MS-CHAPv2 response or password its server was given
         self.users, self.offer, self.cert = users or {}, offer, cert
         self.captured = []
+        # the network behind it (air_ip.Net: DHCP, DNS, the web), with the
+        # internet behind it (ip="internet") or a captive portal in front
+        # ("portal"; "portal-api" naming its API in DHCP), or none
+        self.net = (ai.Net(bssid, portal=ip.startswith("portal"),
+                           api=ip == "portal-api")
+                    if ip in ("internet", "portal", "portal-api") else None)
+        self.gpn = 0                            # the GTK's packet number
+        self.notes = []
 
     def _seq(self):
         self.seq = (self.seq + 1) & 0xfff
@@ -375,6 +412,8 @@ class AP:
     def next_due(self, now):
         due = [self.next_beacon] + [sa["due"] for sa in self.sa.values()
                                     if sa["due"]]
+        if self.net:
+            due.append(self.net.next_due())
         return max(0.0, min(due) - now)
 
     def tick(self, now):
@@ -399,6 +438,25 @@ class AP:
                     sa["due"] = now + 1.0
                     continue
                 self._send_key(mac, sa, now, again=True)
+        if self.net:                            # (its TCP's retries)
+            self.net.tick(now)
+            self._net_out()
+
+    def _net_out(self):
+        """its network's frames onto the air: to a client (under its PTK on
+        a secured network), or to all (under the GTK, key ID 1)"""
+        for dst, etype, p in self.net.out():
+            body = SNAP + struct.pack("!H", etype) + p
+            if dst[0] & 1:
+                f = data_down(dst, self.bssid, self._seq(), body)
+                if self.security != "open":
+                    self.gpn += 1
+                    f = ccmp(self.gtk, f, self.gpn, keyid=1)
+                self._emit(f)
+            elif dst in self.clients:
+                self._emit(self._data(dst, body))
+        self.notes += self.net.notes
+        self.net.notes.clear()
 
     def _send_key(self, mac, sa, now, again=False):
         """message 1, or 3 once the client's message 2 came, of the 4-way
@@ -463,7 +521,8 @@ class AP:
         elif t == 2 and a1 == self.bssid and a2 in self.clients:  # uplink
             mac, sa, hl = bytes(a2), self.sa.get(bytes(a2)), data_hdr(f)
             if f[1] & 0x40:                     # protected: its keys's
-                if not sa or not sa["tk"] or not ccmp(sa["tk"], f, 0, False):
+                f = ccmp(sa["tk"], f, 0, False) if sa and sa["tk"] else None
+                if not f:
                     return
             elif f[hl:hl + 8] == LLC_EAPOL:     # EAP, the 4-way handshake
                 if sa and sa["m"] == "eap":
@@ -474,7 +533,12 @@ class AP:
             elif self.security != "open":       # (nothing else unprotected)
                 return
             self.ups[mac] = self.ups.get(mac, 0) + 1
-            if self.ups[mac] % 3 == 0:          # answer now and then
+            if f[hl:hl + 6] == SNAP and f[hl:hl + 8] != LLC_LOCAL:
+                if self.net:                    # IP, ARP: its network's
+                    self.net.receive(bytes(f[16:22]), mac, int.from_bytes(
+                        f[hl + 6:hl + 8], "big"), f[hl + 8:])
+                    self._net_out()
+            elif self.ups[mac] % 3 == 0:        # answer now and then
                 self._emit(self._data(mac, bytes(64)))
 
     def _eap(self, mac, sa, e, now):
@@ -538,9 +602,12 @@ SCAN, AUTHING, ASSOCING, KEYING, UP, EAPING = range(6)
 # the kinds of client, each its WPS primary device type (category,
 # subcategory, as the in-C air uses), signal, and how often it has traffic
 KINDS = [
-    {"model": "Phone",  "cat": 10, "sub": 5, "dbm": -55, "every": 1.5},
-    {"model": "Laptop", "cat": 1,  "sub": 5, "dbm": -63, "every": 2.5},
-    {"model": "Tablet", "cat": 1,  "sub": 9, "dbm": -58, "every": 2.0},
+    {"model": "Phone",  "cat": 10, "sub": 5, "dbm": -55, "every": 1.5,
+     "os": "android"},
+    {"model": "Laptop", "cat": 1,  "sub": 5, "dbm": -63, "every": 2.5,
+     "os": "windows"},
+    {"model": "Tablet", "cat": 1,  "sub": 9, "dbm": -58, "every": 2.0,
+     "os": "apple"},
 ]
 
 
@@ -549,13 +616,20 @@ class Client:
     open network it hears, or a WPA2-Personal one it has the passphrase of
     (@psks: SSID -> passphrase; the 4-way handshake, then its data
     protected), carries a little traffic, and drops and rejoins when
-    deauthenticated"""
+    deauthenticated. On a network it speaks IP (air_ip.Host, as its OS:
+    DHCP, then its captive-portal check, a portal's form signed in with
+    its user's email and password)"""
 
     def __init__(self, i, channel, psks=None, eaps=None):
         k = KINDS[i % len(KINDS)]
         self.name = f"sim-{i}"
         self.ident = bytes([0x06, 0x4f, 0x4d, 0, 0, i + 1])   # its stable MAC
         self.model, self.cat, self.sub = k["model"], k["cat"], k["sub"]
+        self.os = k["os"]
+        self.login = {"email": f"user{i}@air.test",
+                      "password": f"user{i}-wifi"}
+        self.ipv4 = None                        # its IP, on a network
+        self.gtk, self.gtk_id = None, 0
         self.dbm, self.every = k["dbm"], k["every"]
         self.channel = channel
         self.band = 2 if channel > 14 else 1
@@ -587,9 +661,10 @@ class Client:
     def _emit(self, frame):
         self.tx.append((self.channel, self.band, self.dbm, frame))
 
-    def _up(self, payload):
-        """data up to its AP: protected once its keys are in"""
-        f = data_up(self.bssid, self.ident, self._seq(), payload)
+    def _up(self, payload, da=None):
+        """data up to its AP (for @da beyond it): protected once its keys
+        are in"""
+        f = data_up(self.bssid, self.ident, self._seq(), payload, da=da)
         if self.tk:
             self.pn += 1
             f = ccmp(self.tk, f, self.pn)
@@ -600,14 +675,64 @@ class Client:
         self.bssid = self.ssid = None
         self.pmk = self.ptk = self.tk = None
         self.eap = self.sup = None
+        self.ipv4, self.gtk = None, None
+
+    def _online(self, now):
+        """on its network (associated, keyed if it is secured): its traffic,
+        a background scan now and then, and its IP (DHCP first)"""
+        self.state = UP
+        self.timer = now + random.uniform(0.3, 0.8)
+        self.bgprobe = now + random.uniform(2.0, 4.0)
+        self.ipv4 = ai.Host(self.ident, self.name, self.os, self.login)
+        self.ipv4.due = now + random.uniform(0.1, 0.5)
+
+    def _ip_out(self):
+        """what its IP sends, up to its AP; what it did, noted"""
+        for dst, etype, p in self.ipv4.out():
+            self._up(SNAP + struct.pack("!H", etype) + p, da=dst)
+        self.notes += self.ipv4.notes
+        self.ipv4.notes.clear()
+
+    def _down(self, f):
+        """data from its AP, to it or to all: deciphered (under its PTK, or
+        the GTK for a group frame), then its IP's (a marked frame of the
+        AP's own, noted)"""
+        a1, hl = bytes(f[4:10]), data_hdr(f)
+        group = bool(a1[0] & 1)
+        if f[1] & 0x40:
+            if len(f) < hl + 16:
+                return
+            key = ((self.gtk if f[hl + 3] >> 6 == self.gtk_id else None)
+                   if group else self.tk)
+            f = ccmp(key, f, 0, False) if key else None
+            if not f:
+                return
+            if not group and f[hl:hl + 8] == LLC_LOCAL:
+                self.notes.append("deciphered from its AP: " +
+                                  f[hl + 8:hl + 40].rstrip(b"\0")
+                                  .decode(errors="replace"))
+                return
+        elif self.tk:                           # (secured: nothing clear)
+            return
+        sa = bytes(f[16:22])
+        if self.ipv4 and sa != self.ident and f[hl:hl + 6] == SNAP:
+            self.ipv4.receive(a1, sa, int.from_bytes(f[hl + 6:hl + 8], "big"),
+                              f[hl + 8:])
+            self._ip_out()
 
     def wps(self):
         return wps_elem(self.model, self.cat, self.sub)
 
     def next_due(self, now):
-        return max(0.0, self.timer - now)
+        due = self.timer
+        if self.state == UP and self.ipv4:
+            due = min(due, self.ipv4.next_due())
+        return max(0.0, due - now)
 
     def tick(self, now):
+        if self.state == UP and self.ipv4:
+            self.ipv4.tick(now)
+            self._ip_out()
         if now < self.timer:
             return
         if self.state == SCAN:                  # look around (fresh MAC)
@@ -663,13 +788,12 @@ class Client:
             if aseq == 2 and status == 0:
                 self.state = ASSOCING
                 self.timer = now + 1.5
-                # (its WPS element on an open network only: an AP takes one
-                # in a secured network's association as a WPS enrolment, and
-                # runs no 4-way handshake)
-                secured = self.pmk or self.eap
+                # (no WPS element, as a phone's has none: Linux's AP takes
+                # one in an association as a WPS enrolment, open network or
+                # not, and keeps the client's port shut for EAP-WSC — no
+                # 4-way handshake, its data dropped. Its probes carry it)
                 self._emit(assoc_req(self.bssid, self.ident, self.ssid,
                                      self._seq(),
-                                     wps=b"" if secured else self.wps(),
                                      rsn=RSN_IE_EAP if self.eap else
                                      RSN_IE if self.pmk else b""))
         elif (t == 0 and sub == 1 and self.state == ASSOCING and
@@ -687,9 +811,7 @@ class Client:
                     self.state, self.started = EAPING, False
                     self.timer = now + 1.0
                     return
-                self.state = UP
-                self.timer = now + random.uniform(0.3, 0.8)
-                self.bgprobe = now + random.uniform(2.0, 4.0)
+                self._online(now)
         elif (t == 2 and self.state == KEYING and a1 == self.ident and
               a2 == self.bssid and not f[1] & 0x40 and
               f[data_hdr(f):data_hdr(f) + 8] == LLC_EAPOL):   # message 1, 3
@@ -712,15 +834,9 @@ class Client:
                 self._drop()
                 self.hold = now + random.uniform(2.0, 4.0)
                 self.timer = self.hold
-        elif (t == 2 and self.state == UP and self.tk and a1 == self.ident
-              and a2 == self.bssid and f[1] & 0x40):  # its AP's, protected
-            clear = ccmp(self.tk, f, 0, False)
-            if clear:                           # (deciphered: a marked one
-                hl = data_hdr(clear)            # noted for the log)
-                if clear[hl:hl + 8] == LLC_LOCAL:
-                    self.notes.append("deciphered from its AP: " +
-                                      clear[hl + 8:hl + 40].rstrip(b"\0")
-                                      .decode(errors="replace"))
+        elif (t == 2 and self.state == UP and a2 == self.bssid and
+              f[1] & 3 == 2 and (a1 == self.ident or a1[0] & 1)):
+            self._down(f)                       # its AP's, to it or to all
         elif t == 0 and sub in (10, 12):        # disassoc / deauth at us
             mine = a1 == self.ident or (a1 == BROADCAST and a2 == self.bssid)
             if self.state != SCAN and mine:
@@ -745,17 +861,17 @@ class Client:
             self._emit(data_up(self.bssid, self.ident, self._seq(),
                                LLC_EAPOL + mic_set(self.ptk[:16], m2), 7))
         elif m == 3 and self.ptk and mic_good(self.ptk[:16], e):
-            if ac.aes_unwrap(self.ptk[16:32], k["data"]) is None:
+            kd = ac.aes_unwrap(self.ptk[16:32], k["data"])
+            if kd is None:
                 return                          # (its key data not ours)
+            self.gtk, self.gtk_id = gtk_of(kd)  # (group frames under it)
             self.replay = k["replay"]
             m4 = eapol_key(KI_V2 | KI_PAIRWISE | KI_MIC | KI_SECURE,
                            k["replay"], bytes(32), key_len=0)
             self._emit(data_up(self.bssid, self.ident, self._seq(),
                                LLC_EAPOL + mic_set(self.ptk[:16], m4), 7))
             self.tk, self.pn = self.ptk[32:48], 0
-            self.state = UP
-            self.timer = now + random.uniform(0.3, 0.8)
-            self.bgprobe = now + random.uniform(2.0, 4.0)
+            self._online(now)
 
     def drain(self):
         tx, self.tx = self.tx, []
@@ -940,6 +1056,27 @@ def selftest():
     check("... and the EAP-TTLS one its password itself",
           pw and pw["user"] == prof[2]["identity"] and
           pw["password"] == prof[2]["password"])
+
+    # IP: an open network with the internet behind it, then a WPA2 one
+    # behind a captive portal (Windows' DHCP answers broadcast: the GTK's)
+    web = AP(TEST_BSSID, "AIR-CAFE", 6, ip="internet")
+    cl = [Client(i, 6) for i in range(3)]
+    run([web] + cl, 0.0, 20.0)
+    check("IP on an open network: each client leases an address (DHCP), "
+          "resolves its OS's check host and finds the internet (Android's "
+          "generate_204, Windows' connecttest, Apple's hotspot-detect)",
+          all(c.ipv4 and c.ipv4.found == "internet" for c in cl))
+    hotel = AP(TEST_BSSID, "AIR-HOTEL", 6, security="wpa2", psk="hotel-pass",
+               ip="portal")
+    cl = [Client(i, 6, {"AIR-HOTEL": "hotel-pass"}) for i in range(3)]
+    run([hotel] + cl, 0.0, 25.0)
+    check("... on a WPA2 one behind a captive portal: each finds the portal, "
+          "signs in with its email and password and is through, Windows' "
+          "DHCP answers broadcast under the GTK",
+          all(c.ipv4 and c.ipv4.found == "through" for c in cl) and
+          {(x["email"], x["password"]) for x in hotel.net.captured} ==
+          {(f"user{i}@air.test", f"user{i}-wifi") for i in range(3)} and
+          any("broadcast" in n for n in hotel.notes))
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
@@ -962,6 +1099,12 @@ def main():
     ap.add_argument("--beacon-psk", default="pomegranate-test", metavar="P",
                     help="its passphrase with wpa2 (pomegranate-test unless "
                     "told), which the clients know")
+    ap.add_argument("--beacon-ip", default="internet", metavar="IP",
+                    choices=("internet", "portal", "portal-api", "none"),
+                    help="the network behind it (internet unless told: DHCP, "
+                    "DNS, each OS's captive-portal check answered; portal: a "
+                    "captive portal its clients sign in to; portal-api: one "
+                    "that names its API in DHCP; none)")
     ap.add_argument("--clients", type=int, default=3, metavar="N",
                     help="simulated client devices (3 unless told); each "
                     "joins an open network on the channel, the medium's or "
@@ -982,8 +1125,8 @@ def main():
                     help="no test network of the medium's own")
     ap.add_argument("--quiet", action="store_true", help="log nothing")
     ap.add_argument("--selftest", action="store_true",
-                    help="the medium's WPA2 network and clients in this "
-                    "process, no device: their handshakes checked")
+                    help="the medium's networks and clients in this "
+                    "process, no device: their handshakes and IP checked")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
@@ -1009,7 +1152,9 @@ def main():
         parts.append(AP(TEST_BSSID, args.beacon_ssid, args.beacon_channel,
                         security=args.beacon_security, psk=args.beacon_psk,
                         users={p["identity"]: p["password"]
-                               for p in own if p}))
+                               for p in own if p},
+                        ip=None if args.beacon_ip == "none" else
+                        args.beacon_ip))
     for i in range(n):
         eaps = dict(eap_given)
         if own[i]:

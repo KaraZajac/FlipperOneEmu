@@ -5194,3 +5194,87 @@ register headers.
        first; each one's EAP-Success, then its 4-way handshake, then its data protected:
        PASS (111 s). Linux's own 802.1X authenticator is not in the
        image (hostapd), so the device as an enterprise AP is POMEGRANATE's to stand.
+
+160. **The shared air's clients speak IP: DHCP, DNS, the web, and a captive portal's
+     sign-in.** POMEGRANATE's captive portal (an evil twin's sign-in page) needs clients
+     that do what phones and laptops do on joining a network: lease an address, look
+     names up, run their operating system's captive-portal check, and sign in when a
+     portal answers it. The medium's clients carried a marked LLC/SNAP frame and nothing
+     else.
+     - **`scripts/air_ip.py`** (standard library only, driven by Ethernet frames and the
+       time, no sockets): `Host`, a client's IPv4: DHCP (DISCOVER, REQUEST; its host
+       name; Windows asks for its answers broadcast, as it does; the portal API's URI
+       of RFC 8910, option 114), ARP, DNS (its answers' compressed names), TCP (one
+       connection at a time, in order, retried; its MSS 1460), HTTP/1.0. Then as its OS
+       does: Android's check (connectivitycheck.gstatic.com/generate_204, 204 the
+       internet), Windows' (www.msftconnecttest.com/connecttest.txt, "Microsoft Connect
+       Test") or Apple's (captive.apple.com/hotspot-detect.html, "Success"); anything
+       else is a portal: its redirect followed, its page's form filled in as a user
+       would (the email and password fields theirs, the terms ticked, hidden fields
+       kept) and submitted, then the check again; with an API named by DHCP, RFC 8908's
+       JSON asked first and its user-portal-url followed. Then a DNS lookup every 6 to
+       12 s of a name its OS looks up in the background (its clock, its push service,
+       its store). `Net`, the network behind an access point: one host at .1 of a /24
+       that is its clients' router, DHCP server (leases from .100), DNS server and web
+       server, and `Portal`, what the web answers: the internet (each check answered as
+       the real one is, names in TEST-NET-3), or a captive portal (DNS answering itself,
+       every request redirected to its sign-in page until the client signs in; each
+       sign-in kept). `python3 scripts/air_ip.py`: 7 of 7 (RFC 1071's checksum example,
+       a UDP datagram's, a DNS name plain and compressed; each OS against the internet,
+       then against a portal, each one's email and password, terms and token at the
+       portal; a portal named by DHCP, its API asked).
+     - **In the medium** (`scripts/wifi_air.py`): its clients Android, Windows and Apple
+       in turn, each with its user's sign-in (user<i>@air.test, user<i>-wifi); on a
+       network (associated, keyed if it is secured) a client runs a `Host`, its frames
+       ToDS with their destination in addr3; it keeps the GTK from message 3's key data
+       now (its KDE) and opens group frames under it. The medium's own network has a
+       `Net` behind it (`--beacon-ip internet`, the default; `portal`; `portal-api`;
+       `none`), its broadcasts under the GTK, key ID 1. `--selftest`, 10 of 10: on an
+       open network each client finds the internet; on a WPA2 one behind a portal each
+       signs in (Windows' DHCP answers under the GTK) and is through.
+     - **A device's own portal: `scripts/wifi_portal.py`** (on the device, beside
+       air_ip.py): a DHCP server, a DNS server answering every name with itself and a
+       web server serving `Portal`'s pages, out of Linux's own sockets on the AP's
+       interface (wpa_supplicant's AP mode brings up no DHCP or DNS). It writes a line
+       for each lease, lookup, request and sign-in. A stand-in for POMEGRANATE's portal.
+     - **Two things found on the way.** (1) The clients' WPS element in their
+       association request: Linux's AP took it as a WPS enrolment on an open network
+       too (log 158 found it for secured ones), forced 802.1X and kept the port shut —
+       the station `authorized: no`, its data dropped (`rx drop misc`), deauthenticated
+       when EAP-WSC timed out. Log 152's open AP had been checked for its association
+       only. A phone puts none there; now no client does (their probes keep it, which
+       names them), and `wifi_ap_check` asks for the station authorized as well. (2)
+       The chip's broadcasts as an AP went out unciphered: mac80211 hands an AP's
+       multicast and broadcast data over as 802.11 (no station for the 802.3 path),
+       non-QoS, the chip to cipher it (TXD3's PROTECT_FRAME), and only the 802.3 path
+       sealed (log 158). Now an 802.11-format data frame the host has the chip protect
+       goes onto the air CCMP-ciphered under its WLAN index's key, a group frame's the
+       GTK with its key ID; `ccmp_seal` takes a 24-byte header as well as QoS's.
+     - **What a monitor reads on an open network** (`scripts/wifi_sniff.py`): each
+       station's DHCP host name, the names it looks up, its web requests, and a form it
+       submits in the clear (its fields' names: a portal's sign-in, its password among
+       them; their values not printed).
+     - **Checked.** `scripts/wifi_portal_check.py` (new; a device): the chip an AP with
+       the portal on it, the medium's three clients joining it: each leases from Linux
+       (its DHCP answers broadcast, through the chip), resolves its OS's check host
+       through the portal's DNS, is redirected (its TCP against Linux's) and finds the
+       portal, loads the sign-in page and submits its form (the portal has each one's
+       email and password), checks again and is through: open PASS (108 s), WPA2 PASS
+       (107 s; it failed with no leases before the chip sealed group frames). Within
+       3.3 s of the medium's start all three are through. `wifi_air_check` listens
+       through its deauthentication now: sim-0's rejoin in the clear (its DHCP host
+       name, its lookup of connectivitycheck.gstatic.com and its GET of /generate_204),
+       the others' background lookups: PASS (123 s).
+     - **Two checks made sturdier on the way.** `wifi_eap_check` read its sniffer's
+       report a fixed time after starting it; with more on the air the report (written
+       all at the sniffer's end) was not there yet and every check came back empty. It
+       waits for the report now. And the console helper (`linux_check.Console`) took out
+       a kernel message only when it began a line: dw_mmc's "Interrupt latency" warning
+       (logs 52 and on: its watchdog and the emulation's slow wakes) once came out in
+       the middle of the sniffer's line, which split it and lost a device's name. A
+       kernel message is taken out wherever it is now, its newline with it, so the line
+       is whole again.
+     - **No regression:** `wifi_air_check` PASS (123 s), `wifi_ap_check` PASS (92 s),
+       `wifi_wpa2_check` PASS (109 s), `wifi_eap_check` PASS (116 s),
+       `wifi_redblue_check` PASS (132 s), `linux_check` PASS (402 s). The model rebuilt;
+       no QEMU patch.

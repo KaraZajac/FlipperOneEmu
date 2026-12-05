@@ -214,6 +214,10 @@ MODELS = {4: 64, 8: 64, 16: 128}
 MEMORY_GB, UFS_GB = 4, 64
 MIC_HZ, MIC_PEAK = 440, 1638            # the microphone's file: -26 dBFS
 KMSG = re.compile(r"^\[\s*\d+\.\d+\]")
+# ... and one the kernel printed into the middle of a command's line (a
+# warning on the console as the line went out: dw_mmc's "Interrupt latency"
+# now and then), taken out with its newline so the line is whole again
+KMSG_IN = re.compile(r"\[\s*\d+\.\d+\] [^\n]*\n")
 # terminal escapes: CSI (with intermediates: agetty's \e[!p), OSC (\e]104\a),
 # and the cursor's save and restore (\e7, \e8: U-Boot's query of the
 # terminal's size wraps its other output, in the middle of a line now and
@@ -274,6 +278,7 @@ class Console:
         while time.time() < deadline:
             with self.lock:
                 text = ESC.sub("", self.buf[start:]).replace("\r", "")
+            text = KMSG_IN.sub("", text)
             lines = text.split("\n")
             if any(line.strip() == end for line in lines):
                 out, inside = [], False
@@ -447,14 +452,19 @@ def png_pixels(path, points):
 def sniffed(lines):
     """scripts/wifi_sniff.py's findings: by kind, then address (and what)"""
     s = {"from": {}, "to": {}, "name": {}, "signal": {}, "bss": {},
-         "beacons": {}, "rate": {}, "freq": [], "eapol": {}, "identity": {}}
+         "beacons": {}, "rate": {}, "freq": [], "eapol": {}, "identity": {},
+         "dhcp": {}, "dns": set(), "http": set(), "post": set()}
     for line in lines or []:
         w = line.split(" ")
         try:
             if w[0] in ("from", "eapol") and len(w) == 4:
                 s[w[0]][w[1], w[2]] = int(w[3])
-            elif w[0] == "identity" and len(w) >= 3:
-                s["identity"][w[1]] = " ".join(w[2:])
+            elif w[0] in ("identity", "dhcp") and len(w) >= 3:
+                s[w[0]][w[1]] = " ".join(w[2:])
+            elif w[0] == "dns" and len(w) == 3:
+                s["dns"].add((w[1], w[2]))
+            elif w[0] in ("http", "post") and len(w) == 5:
+                s[w[0]].add(tuple(w[1:]))
             elif w[0] in ("to", "signal", "beacons", "rate") and len(w) == 3:
                 s[w[0]][w[1]] = int(w[2])
             elif w[0] in ("name", "bss") and len(w) >= 3:
