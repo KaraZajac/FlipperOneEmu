@@ -106,13 +106,15 @@ With --uboot it checks the boot through U-Boot instead, as on the device
 at power-on), and its rockusb makes USB0 a Rockusb device, which the
 computer enumerates; in Rockusb's Loader mode over USB/IP (fo_rockusb.py)
 sectors read are the card's, and 64 KiB written read back the same and are
-in the card's image (then put back); `boot` goes on. Then: the machine loads
+in the card's image (then put back); the boot command goes on (the
+image's, but for its going round again when the menu fails). Then: the machine loads
 U-Boot from the card's u-boot.itb as SPL would, and U-Boot sees the board's
 revision and the 4 GiB of DRAM the DDR blob left word of (or the
 --memory model's: 8, or 16 and a 128 GB UFS); it finds the
 card's boot entries and shows its boot menu on the Flipper's screen; the
-Flipper's keys pick the Minimal profile of the build's kernel, and U-Boot
-boots it with the entry's own options, a seed for KASLR (from the TRNG) and
+Flipper's keys pick the Minimal profile of the build's kernel (a U-Boot
+built without its menu, Flipper OS's OS-12, has it picked from its shell
+instead), and U-Boot boots it with the entry's own options, a seed for KASLR (from the TRNG) and
 all of the DRAM past TF-A's 2 MiB; Flipper OS reaches its login. A 5G modem
 is in the M.2 slot (`run --modem`; the default check has an NVMe there): a
 Quectel RM520N-GL on USB 3 (the hub's port 4) once Linux's tree powers the
@@ -121,8 +123,8 @@ option, QMI on qmi_wwan), ModemManager registering it on its network, its
 GNSS started as on the device (gps-unmanaged) and a fix read off ttyUSB1,
 and with passt a call on it, NetworkManager's, the gateway answering
 through it. A reboot
-comes back to U-Boot's menu, and from there to the kernel and the login
-again; and a reboot with --reboot-argument=maskrom (the tree's reboot mode)
+comes back to U-Boot's menu (or its shell, OS-12), and from there to the
+kernel and the login again; and a reboot with --reboot-argument=maskrom (the tree's reboot mode)
 leaves the RK3576 in its MaskROM, which the computer enumerates. A computer
 is on the USB-C port from the start: the boot entry's options mask no getty
 (OS-02).
@@ -1602,13 +1604,9 @@ def uboot_selected(panel):
     return None
 
 
-def uboot_pick(panel, linux, want, mark, shot=None):
-    """U-Boot's boot menu, after @mark in the console's log: the entry whose
-    file is @want's picked with the pad, and OK. The selection is read off the
-    Flipper's screen after each key: U-Boot polls the keys between redraws of
-    the screen, which are slow here, so it can miss a short press or repeat a
-    long one. Its number and the screen as the menu showed it (saved to
-    @shot), or None"""
+def uboot_listed(linux, want, mark):
+    """U-Boot's scan, after @mark in the console's log: the number (Seq) of
+    the boot entry whose file is @want's, or None"""
     if not wait_text(linux, r"bootflows, \d+ valid", 600, mark):
         return None
     # (U-Boot's word that its screen's redraw ran past its 50 ms can come in
@@ -1617,7 +1615,49 @@ def uboot_pick(panel, linux, want, mark, shot=None):
                   "", text_of(linux)[mark:].replace("\r", ""))
     listed = re.findall(r"^\s*(\d+)\s+bls\s+ready\s.*/loader/entries/(\S+)$",
                         text, re.M)
-    seq = next((int(n) for n, f in listed if want in f), None)
+    return next((int(n) for n, f in listed if want in f), None)
+
+
+def uboot_stop(con, linux, mark, timeout=300):
+    """U-Boot stopped at its shell: `s` from its start on, until its prompt
+    comes after @mark in the console's log (the line cleared then)"""
+    end = time.time() + timeout
+    while time.time() < end:
+        if re.search(r"(?m)^=> ?", text_of(linux)[mark:]):
+            time.sleep(0.5)
+            con.s.sendall(b"\x03")      # (the `s` that came after: away)
+            time.sleep(1)
+            return True
+        try:                            # (never waiting: not read while it
+            con.s.send(b"s", socket.MSG_DONTWAIT)   # boots)
+        except OSError:
+            pass
+        time.sleep(0.2)
+    return False
+
+
+def uboot_shell_boot(con, linux, want):
+    """from U-Boot's prompt: its scan, and the entry whose file is @want's
+    selected and booted, for a U-Boot built without its menu (OS-12). Its
+    number, or None"""
+    mark = len(text_of(linux))
+    con.send("bootflow scan -l")
+    seq = uboot_listed(linux, want, mark)
+    if seq is not None:
+        con.send(f"bootflow select {seq}")
+        time.sleep(1)
+        con.send("bootflow boot")
+    return seq
+
+
+def uboot_pick(panel, linux, want, mark, shot=None):
+    """U-Boot's boot menu, after @mark in the console's log: the entry whose
+    file is @want's picked with the pad, and OK. The selection is read off the
+    Flipper's screen after each key: U-Boot polls the keys between redraws of
+    the screen, which are slow here, so it can miss a short press or repeat a
+    long one. Its number and the screen as the menu showed it (saved to
+    @shot), or None"""
+    seq = uboot_listed(linux, want, mark)
     if seq is None:
         return None
     end, stable = time.time() + 120, 0
@@ -1700,7 +1740,11 @@ def uboot_rockusb_checks(check, d, port):
         check("Rockusb's Loader mode over USB/IP", False, str(e))
     con.s.sendall(b"\x03")              # (out of rockusb)
     time.sleep(1)
-    con.send("boot")
+    # (the image's bootcmd, but for its `else run bootcmd`: a U-Boot built
+    # without its menu says so and comes back to its prompt, where the
+    # bootcmd would scan again for ever: OS-12)
+    con.send("bootflow scan -l; if bootflow menu; then cls; bootflow boot; "
+             "fi")
     time.sleep(1)
     con.s.close()                       # (the console takes one at a time)
 
@@ -1724,11 +1768,25 @@ def uboot_checks(check, d, out, port, net):
           wait_text(linux, r"Model: Flipper One rev\. F0B0C1", 120) and
           wait_text(linux, rf"DRAM:\s+{MEMORY_GB} GiB", 30))
     before = panel.screen()
-    picked = uboot_pick(panel, linux, want, 0, out / "uboot-menu.png")
-    check("its boot menu on the Flipper's screen, with the card's boot "
-          f"entries; the keys pick {info['profile']} {info['version']}",
-          picked is not None and picked[1] != before,
-          picked and f"entry {picked[0]}")
+    seq = uboot_listed(linux, want, 0)
+    menuless = seq is not None and wait_text(linux, r"Menu not supported", 10)
+    if menuless:
+        # a U-Boot built without its menu (OS-12): the entry booted from its
+        # shell, so that the rest of the chain is still checked
+        print(f"      (its boot menu: none, build {info['build']}'s U-Boot "
+              f"has no menu (OS-12); entry {seq} booted from its shell)")
+        con = Console(d / "linux.sock")
+        con.send(f"bootflow select {seq}")
+        time.sleep(1)
+        con.send("bootflow boot")
+        time.sleep(1)
+        con.s.close()
+    else:
+        picked = uboot_pick(panel, linux, want, 0, out / "uboot-menu.png")
+        check("its boot menu on the Flipper's screen, with the card's boot "
+              f"entries; the keys pick {info['profile']} {info['version']}",
+              picked is not None and picked[1] != before,
+              picked and f"entry {picked[0]}")
     check("... and U-Boot boots it: its kernel, initrd and device tree from "
           "the card's btrfs root",
           wait_text(linux, re.escape(f"/@{info['profile']}/usr/lib/modules/"
@@ -1828,12 +1886,24 @@ def uboot_checks(check, d, out, port, net):
               str(data))
     qmark, lmark = len(text_of(qlog)), len(text_of(linux))
     con.send("systemctl reboot")
+    if menuless:                        # (its autoboot would loop: OS-12)
+        stop = threading.Thread(target=uboot_stop, args=(con, linux, lmark),
+                                daemon=True)
+        stop.start()
     check("reboot: the RK3576 starts again, at U-Boot",
           wait_text(qlog, r"the RK3576 starts again", 300, qmark) and
           wait_text(linux, r"U-Boot 20\d\d", 120, lmark))
-    check("... its menu again, and from there the kernel",
-          uboot_pick(panel, linux, want, lmark) is not None and
-          wait_text(linux, r"Booting Linux", 300, lmark))
+    if menuless:
+        stop.join(300)
+        check("... stopped at its shell (no menu: OS-12), and from there "
+              "the kernel",
+              re.search(r"(?m)^=> ?", text_of(linux)[lmark:]) is not None and
+              uboot_shell_boot(con, linux, want) is not None and
+              wait_text(linux, r"Booting Linux", 300, lmark))
+    else:
+        check("... its menu again, and from there the kernel",
+              uboot_pick(panel, linux, want, lmark) is not None and
+              wait_text(linux, r"Booting Linux", 300, lmark))
     lmark = len(text_of(linux))
     if not check("... to its login again",
                  wait_text(linux, r"login:", 1200, lmark) and con.ready(300)):

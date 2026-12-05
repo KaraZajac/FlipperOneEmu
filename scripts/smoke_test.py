@@ -581,19 +581,23 @@ def body(check, name, d, out, port):
               first is not None and first[:2] == (FRAME_W, H) and
               shows_gui(first[2], panel.screen()), first and first[:2])
         # keys, judged on the screen itself (the stream's frames of them come
-        # seconds later here), in the desktop's Power tab: its menu holds
-        # still, where the desktop's sleeping face moves. Down, Up and Back
-        # through the RPC; each one should change the screen at once
-        body = lambda: panel.screen()[16 * LCD_W:]     # (not the status bar)
+        # seconds later here), in the desktop's Power Menu (Power on the
+        # desktop opens it, the firmware's since 2026-11-30): its box holds
+        # still, where the desktop's scene moves behind it (ten frames a
+        # second, and dimmed behind the box two). Down, Up and Back through
+        # the RPC; each one should change the box at once
+        box = lambda: b"".join(bytes(panel.screen()[y * LCD_W + 68:
+                                                    y * LCD_W + 188])
+                               for y in range(44, 100))
 
         def settled(timeout=6, still=1.0):
-            """the screen once it has held still for @still seconds"""
+            """the box once it has held still for @still seconds"""
             end = time.time() + timeout
-            a, since = body(), time.time()
+            a, since = box(), time.time()
             while time.time() < end:
                 time.sleep(0.1)
-                if body() != a:
-                    a, since = body(), time.time()
+                if box() != a:
+                    a, since = box(), time.time()
                 elif time.time() - since >= still:
                     return a
             return None
@@ -601,13 +605,13 @@ def body(check, name, d, out, port):
         def key(name):
             before = settled()
             rpc.press(name)
-            return before is not None and until(lambda: body() != before, 2)
-        desk = body()
+            return before is not None and until(lambda: box() != before, 2)
+        desk = box()
         panel.tap("power")
-        until(lambda: body() != desk, 3)
+        until(lambda: box() != desk, 3)
         keys = {k: key(k) for k in ("down", "up", "back")}
-        check("... and keys through it: Down, Up and Back in the Power tab",
-              all(keys.values()), str(keys))
+        check("... and keys through it: Down, Up and Back in the desktop's "
+              "Power Menu", all(keys.values()), str(keys))
         rpc.stop_screen()
         rpc.close()
         # (a frame on its way still ends before the CLI's prompt is back)

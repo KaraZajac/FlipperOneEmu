@@ -79,7 +79,9 @@ screen and its CLI.
       over the CLI's UART, frame for frame as it shows (scripts/fo_rpc.py, the smoke
       test; the firmware's FW-02) (2026-11-25); keys through it, at once, over the UART
       and over USB (the smoke test presses them); the UART's line no longer waits for
-      its reader (QEMU patch 0016); the firmware's FW-03 to FW-06 (2026-11-26, log 84)
+      its reader (QEMU patch 0016); the firmware's FW-03 to FW-06 (2026-11-26, log 84);
+      its frames run-length encoded, as the firmware sends them since 2026-11-30, and
+      its new home screen and Power Menu in the smoke test (2026-12-04, log 155)
 - ☑ USB: the RP2350's controller as a device, and a computer at the cable's end that
       enumerates it: the firmware's CDC port (`37C1:F101`) on `devices/NAME/usb.sock`
       (2026-11-24); BOOTSEL: the boot ROM's own USB boot enumerates (2026-11-24); USB/IP,

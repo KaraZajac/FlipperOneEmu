@@ -16,10 +16,12 @@ PNGs (256x144, 8-bit grey), presses buttons (a ButtonEvent each of PRESS,
 SHORT and RELEASE: the firmware derives nothing from an injected event), and
 closes the session (RpcSessionCloseRequest). BUTTON: ok, back, key1, key2,
 power, key4, key5, sw, down, right, left, up, ptt. Keys take effect at once
-either way; over the UART a frame takes about 3.5 s, and --usb is the
-computer's own way (the Linux side stopped: while it runs, the USB-C port
-is its). A frame drawn while one is on its way is lost (the firmware's
-FW-02, docs/FIRMWARE_BUGS.md): --frames waits for the screen's next change.
+either way. Over the UART a frame takes about 0.1 s, run-length encoded as
+firmwares from 2026-11-30 send them (3.5 s plain, as older ones did), and
+--usb is the computer's own way (the Linux side stopped: while it runs, the
+USB-C port is its). On firmwares before 2026-11-30 a frame drawn while one
+is on its way is lost (the firmware's FW-02, docs/FIRMWARE_BUGS.md): --frames
+waits for the screen's next change.
 The session's opening and closing step round FW-03, FW-04 and FW-06.
 Standard library only.
 """
@@ -35,8 +37,25 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUTTONS = ["ok", "back", "key1", "key2", "power", "key4", "key5", "sw", "down",
            "right", "left", "up", "ptt"]
 PRESS, RELEASE, SHORT = 0, 1, 2
+PLAIN, RUN_LENGTH = 0, 1                # a Frame's encodings (frame.proto)
 READY = 0xFD                            # the firmware's "RPC mode" marker
 PROMPT = b"control>:"
+
+
+def run_length(data):
+    """a RUN_LENGTH frame's pixels (frame.proto; firmwares from 2026-11-30):
+    opcodes, one with its high bit set followed by (op & 0x7f) pixels as
+    they are, any other by one pixel repeated op times"""
+    out, i = bytearray(), 0
+    while i < len(data):
+        op = data[i]
+        if op & 0x80:
+            out += data[i + 1:i + 1 + (op & 0x7f)]
+            i += 1 + (op & 0x7f)
+        else:
+            out += data[i + 1:i + 2] * op
+            i += 2
+    return bytes(out)
 
 
 def varint(n):
@@ -181,9 +200,13 @@ class Rpc:
             if 1 in msg:
                 f = fields(msg[1])
                 w, h, enc = f.get(1, 0), f.get(2, 0), f.get(3, 0)
-                if enc != 0:
-                    raise ValueError(f"encoding {enc}: only PLAIN is read")
-                return w, h, f.get(5, b"")
+                data = f.get(5, b"")
+                if enc == RUN_LENGTH:
+                    data = run_length(data)
+                elif enc != PLAIN:
+                    raise ValueError(f"encoding {enc}: only PLAIN and "
+                                     "RUN_LENGTH are read")
+                return w, h, data
         return None
 
     def start_screen(self):

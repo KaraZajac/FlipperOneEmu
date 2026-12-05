@@ -4986,3 +4986,61 @@ register headers.
        rail at 0 V, the logic's at 758 mV with its current negative, DDR's at -250 mA, the big
        cores' rail at their regulator's voltage, read between two readings of it).
        `--uboot` PASS (347 s). `setup_qemu.sh --build` rebuilds the objects; no QEMU patch.
+
+155. **The newest firmware: the MCU's of 4 December, Flipper OS's build 2512.** Flipper's
+     builds since the emulator's last: the MCU firmware dev-04122026-61fa6126, 26 commits
+     past dev-27112026-ecad3c03 (a new home screen and menus, the screen stream run-length
+     encoded, auto power off, the battery on the home screen, the main expander left to a
+     running host); and Flipper OS 2512, past 2505 (kernel 7.4.0-rc5-g4d6b7247c3d2, and
+     U-Boot 2027.01-rc3 on its card). The emulator runs both; three things needed work,
+     none of them in the models.
+     - **The screen stream's frames run-length encoded** (the firmware's #311,
+       `frame.proto`'s RUN_LENGTH): opcodes, one with its high bit set followed by (op &
+       0x7f) pixels as they are, any other by one pixel repeated op times; PLAIN when that
+       would be no smaller. `scripts/fo_rpc.py` decodes them (it took PLAIN alone and
+       stopped at anything else). Checked against a port of the firmware's
+       `rle_compress()` with its constants (runs of up to 127, a threshold of 3): 303
+       frames, random and screen-like, back as they were. A frame is a few per cent of its
+       37 KB (the moving desktop's some 1 KB): over the CLI's UART at 115200 baud the
+       desktop streams at about 11 frames a second, 0.09 s a frame, where a PLAIN one
+       took 3.5 s.
+     - **The home screen anew** (#310 and on): a dolphin's scene that moves (ten frames a
+       second), three tabs over the soft keys (View: Help, Power, Edit: Settings), a Power
+       Menu over it (Start, Power OFF; over a running Flipper OS: Stop, Reboot), the scene
+       moving behind it, dimmed, twice a second. The smoke test's keys through the RPC
+       (Down, Up, Back) were judged on the whole screen held still, in the old desktop's
+       Power tab, which is gone; now on the Power Menu's box, which holds still while the
+       scene behind it moves.
+     - **U-Boot on build 2512's card never boots** (OS-12, docs/FIRMWARE_BUGS.md): it is
+       built without its boot menu (CONFIG_EXPO), so its boot command's `bootflow menu`
+       fails ("Menu not supported") and `else run bootcmd` starts the scan again, for
+       ever (every two seconds or so; Ctrl-C does not stop it), until its heap runs out
+       ("ERROR : xrealloc failed"). The emulator is not in it: the card's entries are found
+       each time round, and from U-Boot's shell `bootflow select` and `bootflow boot` boot
+       one. `linux_check --uboot` types the boot command without its `else`; when the menu
+       is not supported it boots the entry from U-Boot's shell, and after a reboot it stops
+       U-Boot at its start (`s`, sent without waiting) to do the same.
+     - **What the firmware does now, as the device would:** an hour without a key, with the
+       Linux side off, and the MCU powers the board off ("Power OFF in 1h" on its home
+       screen; the host holds the countdown while it is powered), so an emulated Flipper
+       One left at its desktop goes off as a real one does (a charger or a computer on the
+       USB-C port, `usb 1` or `usb 2`, starts it again). The battery on the home screen is
+       read once, at the MCU's start, and only with the Linux side off: the emulator starts
+       as a device found in use (log 85), so its home screen shows the battery as unknown,
+       as a real one's does after its MCU restarts under a running host; after a cold start
+       (`power reboot`) it shows 80. The main expander stays with a running host across an
+       MCU restart ("Host is powered: the CPU keeps the main expander"), which the model
+       already allowed.
+     - **Flipper OS 2512's tree:** the card's supply is a regulator of its own, switched by
+       GPIO0_B6; the emulated card does not depend on it. Nothing else of the tree changed
+       but its numbering.
+     - **FW-02, fixed upstream:** the stream's thread now takes the newest frame itself
+       after each send (#311), as FW-02's entry proposed. Checked
+       in the emulator: eight quick runs of keys through the RPC in the Settings menu
+       (two to five presses, 30 to 300 ms apart), each ending with the last frame as the
+       screen is, and the menu's opening too. FW-02 is marked fixed upstream; FW-03 to
+       FW-06 are in code this update did not touch.
+     - **Checked.** `smoke_test` PASS (42 s) on the new MCU firmware; `linux_check` PASS
+       (419 s) on build 2512 with it; `--uboot` PASS (346 s), its boot menu noted as
+       OS-12's, entry 7 booted from U-Boot's shell, and again after the reboot. No model
+       change, no QEMU rebuild.

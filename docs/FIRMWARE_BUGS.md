@@ -23,7 +23,7 @@ keeps its row, with the build that fixed it.
 | No. | What happens | Builds | Kind | Reported |
 | --- | --- | --- | --- | --- |
 | FW-01 | After a NACK on the main board's bus, that bus's state machine runs off its program, and every later transfer on the bus times out until the MCU restarts | dev 87f6cca3 | bus lost | no |
-| FW-02 | The RPC's screen stream loses a frame drawn while it is still sending the one before; when the screen then stays as it is, the computer's view of it stays stale until the next change | dev 2e3290e4 | stale screen over RPC | no |
+| FW-02 | The RPC's screen stream loses a frame drawn while it is still sending the one before; when the screen then stays as it is, the computer's view of it stays stale until the next change | dev 2e3290e4; fixed upstream (d357c3dd, 2026-11-30), fixed on dev 61fa6126 | stale screen over RPC | no |
 | FW-03 | An RPC session over the CLI does not end on its close request: the CLI's prompt does not come back until another byte comes, and that byte is lost | dev 2e3290e4 | RPC session left open | no |
 | FW-04 | Bytes that reach the USB serial port before its CLI session is up are never read, and the port takes no more input until the MCU restarts | dev 2e3290e4 | USB CLI deaf | no |
 | FW-05 | The USB serial port closed while the firmware is still sending leaves every later session there mute (no banner, no answers) until the MCU restarts | dev 2e3290e4 | USB CLI mute | no |
@@ -39,6 +39,7 @@ keeps its row, with the build that fixed it.
 | OS-09 | A monitor on the HDMI or DP port stays black: the boot entries still map every console to fb1 (`fbcon=map:1`), but the Flipper's own screen no longer has a framebuffer, so HDMI/DP's is fb0 and there is no fb1 | Flipper OS 2505 | no console on HDMI/DP | no |
 | OS-10 | A Bluetooth speaker or headphones never connect (`br-connection-profile-unavailable`): WirePlumber registers no A2DP endpoints, because its Bluetooth monitor waits for the user's seat to be active, and since FlipCTL runs outside a login session no session has a seat | Flipper OS 2505 | no Bluetooth audio | no |
 | OS-11 | FlipCTL's monitor for the Wi-Fi Scanner hears nothing on most channels: its claim makes NetworkManager's Wi-Fi interface the monitor, and that interface keeps the channel it was last connected on, so mac80211 drops every frame heard on any other | Flipper OS 2505 | an app's monitor deaf | no |
+| OS-12 | U-Boot on build 2512's image never boots Flipper OS: it is built without its boot menu, so its boot command's `bootflow menu` fails ("Menu not supported") and the command runs itself again, for ever, until U-Boot's heap runs out ("ERROR : xrealloc failed") | Flipper OS 2512 | no boot through U-Boot | no |
 
 ### FW-01: the main bus after a NACK, with words still queued
 
@@ -107,7 +108,13 @@ keeps its row, with the build that fixed it.
   frame was lost (or keep a second buffer), and have the thread, after a send, take
   the GUI's current frame if one was lost (`gui_update()` draws it again). A
   computer can ask for a fresh frame meanwhile: a stop and a start of the stream.
-- **Log:** entry 79.
+- **Fixed upstream:** the firmware's #311 (commit d357c3dd, 2026-11-30), which also
+  run-length encodes the frames: the GUI's callback now only flags a new frame, and
+  the stream's thread takes the GUI's current frame itself, after each send, so the
+  newest redraw is never lost. On dev-04122026-61fa6126, in the emulator: eight quick
+  runs of keys through the RPC in the Settings menu (two to five presses, 30 to
+  300 ms apart), each ending with the last frame as the screen is (log 155).
+- **Log:** entries 79 and 155.
 
 ### FW-03: an RPC session ends on its close request only when another byte comes
 
@@ -561,3 +568,34 @@ keeps its row, with the build that fixed it.
   managed interface anew. For the kernel: clear the interface's channel when its type
   changes.
 - **Log:** entry 132.
+
+### OS-12: U-Boot without its menu, its boot command round and round
+
+- **What happens:** from a card made from build 2512's image, U-Boot
+  2027.01-rc3-g2ff22e7d6bf1 (built 2026-12-04) starts, finds the card's ten boot
+  entries (BLS, on its btrfs root), says "Menu not supported", and scans again; and
+  again, every two seconds or so. No key stops it: Ctrl-C does not, and only `s` at
+  its very start, before its autoboot, gets its shell. Within a minute or two its heap
+  runs out ("ERROR : xrealloc failed") and its console takes no more input. Flipper OS
+  never starts.
+- **Why:** its boot command is `bootflow scan -l; if bootflow menu; then cls; bootflow
+  boot; else run bootcmd; fi`, as build 2505's was, and `bootflow menu` is there only
+  with CONFIG_EXPO (U-Boot's `cmd/bootflow.c`: without it, `printf("Menu not
+  supported\n"); return CMD_RET_FAILURE;`). This build's U-Boot is without it. So the
+  menu fails at once, and the `else run bootcmd` starts it all again, a level deeper
+  each time. Build 2505's U-Boot (2026.10) had the menu, on the Flipper's screen.
+- **What of the emulator is in its path:** none of the failure. U-Boot runs from the
+  card's u-boot.itb as on the device, the machine in SPL's place. Its scan of the card
+  works (the entries are found each time round), and from its shell `bootflow select`
+  and `bootflow boot` boot an entry, its kernel, initrd and device tree and all.
+- **Seen on:** Flipper OS build 2512 (kernel 7.4.0-rc5-g4d6b7247c3d2), in the
+  emulator. Not tried on a real Flipper One; a card made from the image should loop the
+  same way there.
+- **A fix, for the image's U-Boot:** build it with CONFIG_EXPO (and what its menu
+  needs), as build 2505's was; or a boot command that does not run itself again when
+  the menu fails (`bootflow scan -lb` boots the first entry it finds).
+- **In the checks:** `linux_check --uboot` types the boot command without its `else`;
+  when the menu is not supported it boots the entry from U-Boot's shell (`bootflow
+  select`, `bootflow boot`), and after a reboot it stops U-Boot at its start (`s`) to
+  do the same, so the rest of the chain is still checked.
+- **Log:** entry 155.
