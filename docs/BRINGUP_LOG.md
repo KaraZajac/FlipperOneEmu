@@ -5278,3 +5278,64 @@ register headers.
        `wifi_wpa2_check` PASS (109 s), `wifi_eap_check` PASS (116 s),
        `wifi_redblue_check` PASS (132 s), `linux_check` PASS (402 s). The model rebuilt;
        no QEMU patch.
+
+161. **WPA3-Personal on the shared air: SAE, protected management frames, and a
+     downgrade.** POMEGRANATE's downgrade test stands a WPA2-only twin next to a
+     transition-mode network (WPA2 and WPA3) and asks which clients join it; its
+     deauthentication attacks meet clients that protect their management frames. Both
+     need clients that do SAE, and that keep a WPA2 fallback or do not.
+     - **`scripts/air_sae.py`** (pure Python, standard library and air_crypto's AES):
+       NIST P-256 (affine points, Python's modular inverse) and SAE (IEEE 802.11-2020
+       12.4, RFC 7664's dragonfly): the password element by hunting and pecking
+       (HMAC-SHA256 seeds of the two MACs and the password, KDF-Hash-Length to a value
+       below the prime that is a curve's x, its y of the seed's parity; all 40 counters
+       tried, as the standard has it), a commit (scalar, element), the keys (KCK, PMK,
+       PMKID: the shared point's x through the KDF), a confirm (CN over the send-confirm
+       counter and both commits). A peer's commit is refused off the group, its scalar
+       out of range, its element off the curve, or our own reflected; an anti-clogging
+       token is taken. AKM 8's pieces: the PTK by KDF-SHA256-384, the EAPOL-Key MIC by
+       AES-CMAC (RFC 4493), BIP's MIC. `python3 scripts/air_sae.py`: 6 of 6 (RFC 4493's
+       four examples, the curve's order, the same password element on both sides, two
+       parties' PMK, PMKID and confirms, another password refused, a reflection
+       refused), in 0.3 s.
+     - **In the medium** (`wifi_air.py`): `--beacon-security wpa3` (SAE, management
+       frames protected and that required, MFPR and MFPC) and `wpa3-transition` (PSK and
+       SAE, protection offered), `--beacon-td` (Transition Disable in message 3). Its AP
+       answers a commit with its own and a confirm, once checked, with its own, as
+       Linux's does; refuses an association with SAE's AKM that did no SAE; puts the
+       IGTK (key ID 4) in message 3 when management frames are protected. A client
+       joins a network offering SAE with SAE (its commit, the AP's, its confirm, the
+       AP's), associates with SAE's RSN element and keeps it (message 2 carries the
+       same, as an authenticator checks), runs AKM 8's 4-way handshake (descriptor
+       version 0) and keeps the IGTK. With PMF it takes a deauthentication or
+       disassociation only protected — under its PTK (CCMP, a management frame's AAD and
+       nonce), or to all under the IGTK (BIP's MMIE) — and notes a forged one. A network
+       offering WPA2 only it joins with WPA2 unless it knows the network as WPA3
+       (`--client-wpa3`; on the medium's own transition network the third client of
+       each three) or was told Transition Disable: the downgrade a twin tries. The
+       medium's log names SAE's frames and each beacon's kind.
+     - **What a monitor reads** (`wifi_sniff.py`): each network's security (open, wep,
+       wpa2, wpa2-eap, wpa3, wpa3-transition: a downgrade's target) and each
+       transmitter's SAE frames.
+     - **Checked.** `wifi_air.py --selftest`, 16 of 16: WPA3 joins (SAE, AKM 8, PMF, the
+       AP's IGTK), another password refused at SAE's confirm; PMF: a forged
+       deauthentication leaves a WPA3 client on while a WPA2 one drops, one its AP
+       protects is taken; a transition network joined with SAE; a WPA2-only twin of it,
+       not knowing the passphrase, gets the clients with a WPA2 fallback (their message
+       2 checked offline with the passphrase, as a cracker would) and not the WPA3-only
+       one; Transition Disable, after which no client joins the twin.
+       `scripts/wifi_wpa3_check.py` (new; a device): the chip a WPA3 AP (wpa_supplicant's
+       AP mode: hostapd's SAE and authenticator, PMF required); the medium's client runs
+       SAE with Linux's (each one's commit and confirm on the air: the same password
+       element from two implementations, each proving the password), then AKM 8's
+       handshake, and is authorized with its management frames protected
+       ([AUTHORIZED][MFP]); its data both ways (mac80211's CCMP, the chip's). Then the
+       chip a monitor: it tells the medium's transition network as such and hears each
+       client's SAE, and a deauthentication it injects at sim-0 leaves sim-0 on. PASS
+       (145 s); against Linux's SAE at the first try. On the way the sniffer's new
+       table of networks' security had taken the name of its listening time; this check
+       caught it before any other ran it.
+     - **No regression:** `wifi_air_check` PASS (124 s), `wifi_ap_check` PASS (92 s),
+       `wifi_wpa2_check` PASS (108 s), `wifi_eap_check` PASS (115 s),
+       `wifi_redblue_check` PASS (133 s), `wifi_portal_check` PASS (110 s),
+       `linux_check` PASS (407 s). No change to the model.

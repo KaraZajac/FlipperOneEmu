@@ -308,7 +308,12 @@ screen and its CLI.
       open or WPA2 (the chip ciphering an AP's broadcasts under the GTK, which had gone
       out in the clear; no client asking an AP for WPS enrolment, which had kept an open
       AP's port shut); a monitor reads their DHCP names, lookups, requests and a form's
-      fields in the clear on an open network
+      fields in the clear on an open network; WPA3 on it (2026-12-05, log 161): SAE
+      (`air_sae.py`: P-256, hunting and pecking), AKM 8's handshake, management frames
+      protected (a forged deauthentication ignored), transition mode and a WPA2-only
+      twin's downgrade (clients with a WPA2 fallback join it, WPA3-only ones and those
+      told Transition Disable do not); the medium's client against Linux's SAE (the
+      chip a WPA3 AP); a monitor tells each network's security and hears SAE
 - ☑ The M.2 slot (Key B: its USB on the hub's port 4) and a 5G modem in it (`run
       --modem`): a Quectel RM520N-GL's QMI interface (rm520n.c), qmi_wwan's, on while
       Linux's tree has the slot's supply up and its power-off and reset lines released;

@@ -11,10 +11,14 @@ does, for SECONDS, and prints one line per finding, "key value...":
 
     frames N                     all of them
     bss BSSID SSID               each network's beacon
+    sec BSSID KIND               ... its security: open, wep, wpa2, wpa2-eap,
+                                 wpa3, wpa3-transition (WPA2 and WPA3: a
+                                 downgrade's target)
     beacons BSSID N
     from ADDR KIND N             frames each transmitter sent, by kind
-                                 (probe, auth, assoc, assoc-resp,
-                                 disassoc, data, null, asleep, ba,
+                                 (probe, auth, sae: SAE's commits and
+                                 confirms, assoc, assoc-resp, disassoc,
+                                 deauth, data, null, asleep, ba,
                                  protected, retry)
     to ADDR N                    data each station was sent (addr1)
     name ADDR NAME               WPS's (0x1011) or Wi-Fi Direct's device name
@@ -93,6 +97,24 @@ def wps_attrs(v):
         v = v[4 + n:]
 
 
+def security(f):
+    """a beacon's network's security, from its privacy bit and its RSN
+    element's AKMs (2 PSK, 8 SAE, 1 802.1X)"""
+    if len(f) < 36 or not f[34] & 0x10:
+        return "open"
+    rsn = dict(ies(f[36:])).get(48)
+    if not rsn or len(rsn) < 8:
+        return "wep"
+    try:
+        at = 8 + 4 * struct.unpack_from("<H", rsn, 6)[0]
+        akms = {rsn[at + 2 + 4 * k + 3]
+                for k in range(struct.unpack_from("<H", rsn, at)[0])}
+    except (struct.error, IndexError):
+        return "wpa2"
+    return ("wpa3-transition" if {2, 8} <= akms else "wpa3" if 8 in akms
+            else "wpa2-eap" if 1 in akms else "wpa2")
+
+
 def who(body):
     """(name, (category, subcategory)) from WPS's or Wi-Fi Direct's
     elements"""
@@ -125,7 +147,7 @@ def main():
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
     s.bind((iface, 0))
     s.settimeout(0.2)
-    frames, bss, beacons = 0, {}, collections.Counter()
+    frames, bss, beacons, sec = 0, {}, collections.Counter(), {}
     sent, to = collections.Counter(), collections.Counter()
     names, kinds, rates, freqs = {}, {}, collections.Counter(), set()
     signals = collections.defaultdict(list)
@@ -167,11 +189,14 @@ def main():
                 beacons[a2] += 1
                 ssid = dict(ies(f[36:])).get(0, b"")
                 bss[a2] = ssid.decode(errors="replace")
+                sec[a2] = security(f)
                 continue
             what = {4: "probe", 11: "auth", 0: "assoc", 1: "assoc-resp",
                     10: "disassoc", 12: "deauth"}.get(sub)
             if what:
                 sent[a2, what] += 1
+            if sub == 11 and len(f) >= 26 and f[24] == 3 and not f[25]:
+                sent[a2, "sae"] += 1        # (SAE's: algorithm 3)
             if sub in (0, 4):
                 name, k = who(f[24 + (4 if sub == 0 else 0):])
                 if name:
@@ -199,6 +224,7 @@ def main():
     for b, ssid in sorted(bss.items()):
         print("bss", b, ssid)
         print("beacons", b, beacons[b])
+        print("sec", b, sec.get(b, "open"))
     for (a, what), n in sorted(sent.items()):
         print("from", a, what, n)
     for a, n in sorted(to.items()):

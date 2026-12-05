@@ -181,10 +181,12 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
                                      # puts on a channel the others on it hear. Run an AP on the
                                      # chip (hostapd/wpa_supplicant) and it beacons onto the air
                                      # and takes clients (toward injection, two Flippers red/blue).
-                                     # Its networks open, WPA2 (--beacon-security wpa2) or
-                                     # WPA2-Enterprise (wpa2-eap: PEAP, EAP-TTLS); its clients
-                                     # join a device's own WPA2 AP too (--client-psk,
-                                     # --client-eap). On a network they speak IP as
+                                     # Its networks open, WPA2 (--beacon-security wpa2),
+                                     # WPA2-Enterprise (wpa2-eap: PEAP, EAP-TTLS) or WPA3
+                                     # (wpa3: SAE, PMF; wpa3-transition, a downgrade's
+                                     # target); its clients join a device's own AP too
+                                     # (--client-psk, --client-wpa3, --client-eap). On a
+                                     # network they speak IP as
                                      # Android, Windows and Apple do: DHCP, DNS, their
                                      # captive-portal checks, a portal's sign-in form
                                      # (--beacon-ip internet|portal; a device's own portal:

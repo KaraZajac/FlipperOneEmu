@@ -5,9 +5,11 @@
 each puts on a channel, the others on it hear.
 
     scripts/wifi_air.py [-n NAME]... [--beacon-channel CH] [--beacon-ssid S]
-                        [--beacon-security open|wpa2|wpa2-eap] [--beacon-psk P]
-                        [--beacon-ip internet|portal|portal-api|none]
+                        [--beacon-security open|wpa2|wpa2-eap|wpa3|
+                                           wpa3-transition] [--beacon-psk P]
+                        [--beacon-td] [--beacon-ip internet|portal|none]
                         [--clients N] [--client-psk SSID=PASS]...
+                        [--client-wpa3 SSID=PASS]...
                         [--client-eap SSID=METHOD:IDENTITY:PASSWORD]...
                         [--no-clients] [--no-beacon] [--quiet]
     scripts/wifi_air.py --selftest      its handshakes and IP, no device
@@ -30,7 +32,10 @@ participants of its own on the test channel (--beacon-channel, 6 by default):
     association (EAPOL-Key, its GTK wrapped in message 3), then its data
     protected (CCMP) — a handshake a monitor can capture and, knowing the
     passphrase, check; wpa2-eap makes it WPA2-Enterprise (802.1X: PEAP and
-    EAP-TTLS, scripts/air_eap.py). Behind it a network (--beacon-ip,
+    EAP-TTLS, scripts/air_eap.py); wpa3 WPA3-Personal (SAE, then AKM 8's
+    4-way handshake, management frames protected: scripts/air_sae.py), and
+    wpa3-transition both WPA2 and WPA3 (--beacon-td telling its SAE clients
+    Transition Disable). Behind it a network (--beacon-ip,
     scripts/air_ip.py): its clients' DHCP server, DNS server and web, with
     the internet behind it (each OS's captive-portal check answered as the
     real one answers it), or a captive portal in front of it (portal: DNS
@@ -40,8 +45,12 @@ participants of its own on the test channel (--beacon-channel, 6 by default):
     randomised MACs and no network name (as phones and laptops do now), join
     the test network (or a device's own AP: an open one, or a WPA2 one named
     with --client-psk SSID=PASS), carry a little traffic, and — when a
-    deauthentication is put on the air at them — drop and handshake back in.
-    On a network they speak IP as their OS does (Android, Windows, Apple
+    deauthentication is put on the air at them — drop and handshake back in
+    (on WPA3, PMF: an unprotected one they ignore). A network offering WPA3
+    they join with SAE; one offering WPA2 only, with the same name, they join
+    with WPA2 (a downgrade) unless they know it as WPA3 (--client-wpa3; the
+    medium's own transition network's third client of each three; or told
+    Transition Disable). On a network they speak IP as their OS does (Android, Windows, Apple
     in turn): DHCP, ARP, DNS, TCP and HTTP; its captive-portal check, and
     behind a portal its sign-in form filled in (user<i>@air.test,
     user<i>-wifi) and submitted, then the check again — a device's own
@@ -78,6 +87,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import air_crypto as ac                 # noqa: E402
 import air_eap as ae                    # noqa: E402
 import air_ip as ai                     # noqa: E402
+import air_sae as sae                   # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -94,6 +104,17 @@ RSN_IE = bytes([48, len(RSN_WPA2)]) + RSN_WPA2
 # ... and WPA2-Enterprise's: its AKM 802.1X (1)
 RSN_EAP = RSN_WPA2[:-3] + bytes([1, 0, 0])
 RSN_IE_EAP = bytes([48, len(RSN_EAP)]) + RSN_EAP
+# ... WPA3-Personal's: SAE's AKM (8), its management frames protected and
+# that required (MFPR, MFPC); and transition mode's, PSK's and SAE's AKMs,
+# management frame protection offered (MFPC)
+RSN_SAE = RSN_WPA2[:12] + bytes([1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0])
+RSN_IE_SAE = bytes([48, len(RSN_SAE)]) + RSN_SAE
+RSN_TRANS = RSN_WPA2[:12] + bytes([2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 8,
+                                   0x80, 0])
+RSN_IE_TRANS = bytes([48, len(RSN_TRANS)]) + RSN_TRANS
+RSN_IES = {"wpa2": RSN_IE, "wpa2-eap": RSN_IE_EAP, "wpa3": RSN_IE_SAE,
+           "wpa3-transition": RSN_IE_TRANS}
+MFPR, MFPC = 0x40, 0x80                 # RSN capabilities: MFP required, able
 LLC_EAPOL = b"\xaa\xaa\x03\x00\x00\x00\x88\x8e"   # 802.1X over LLC/SNAP
 # WMM's information element (QoS), which a client's association carries, as
 # a phone's or laptop's does: an AP then sends it QoS data
@@ -140,14 +161,30 @@ def eapol_key_fields(e):
             "data": e[99:99 + n]}
 
 
-def mic_set(kck, e):
+def _mic(kck, e, akm):
+    """an EAPOL-Key frame's MIC: AKM 8's (SAE) AES-CMAC, else HMAC-SHA1"""
+    return (sae.eapol_mic(kck, e) if akm == 8 else ac.eapol_mic(kck, e))[:16]
+
+
+def mic_set(kck, e, akm=2):
     """@e with its MIC, under @kck"""
-    return e[:MIC_AT] + ac.eapol_mic(kck, e) + e[MIC_AT + 16:]
+    return e[:MIC_AT] + _mic(kck, e, akm) + e[MIC_AT + 16:]
 
 
-def mic_good(kck, e):
+def mic_good(kck, e, akm=2):
     zero = e[:MIC_AT] + bytes(16) + e[MIC_AT + 16:]
-    return hmac.compare_digest(ac.eapol_mic(kck, zero), e[MIC_AT:MIC_AT + 16])
+    return hmac.compare_digest(_mic(kck, zero, akm), e[MIC_AT:MIC_AT + 16])
+
+
+def ki_ver(akm):
+    """the Key Information's descriptor version: AKM 8's 0 (AKM-defined),
+    else 2 (HMAC-SHA1, AES key wrap)"""
+    return 0 if akm == 8 else KI_V2
+
+
+def pair_keys(pmk, aa, spa, anonce, snonce, akm=2):
+    """the PTK (KCK, KEK, TK): AKM 8's by KDF-SHA256, else by the PRF"""
+    return (sae.ptk if akm == 8 else ac.ptk)(pmk, aa, spa, anonce, snonce)
 
 
 def which_message(info):
@@ -162,7 +199,8 @@ def ccmp(tk, frame, pn, encrypt=True, keyid=0):
     @tk (its key ID @keyid: a group key's 1 or 2) at packet number @pn, or
     (encrypt=False) a protected one opened: the frame in the clear, or None
     if its MIC fails (IEEE 802.11 12.5.3)"""
-    hdr_len = data_hdr(frame)
+    data = (frame[0] >> 2) & 3 == 2         # (a management frame's: PMF's)
+    hdr_len = data_hdr(frame) if data else 24
     fc0, fc1 = frame[0], frame[1]
     if encrypt:
         pn_b = pn.to_bytes(6, "big")
@@ -176,10 +214,12 @@ def ccmp(tk, frame, pn, encrypt=True, keyid=0):
         pn_b = bytes([ccmp_hdr[7], ccmp_hdr[6], ccmp_hdr[5], ccmp_hdr[4],
                       ccmp_hdr[1], ccmp_hdr[0]])
     tid = head[24] & 0x0f if hdr_len == 26 else 0
-    aad = (bytes([fc0 & 0x8f, (fc1 & 0x47) | 0x40]) + head[4:22] +
-           bytes([head[22] & 0x0f, 0]) +
+    aad = (bytes([fc0 & 0x8f if data else fc0, (fc1 & 0x47) | 0x40]) +
+           head[4:22] + bytes([head[22] & 0x0f, 0]) +
            (bytes([tid, 0]) if hdr_len == 26 else b""))
-    nonce = bytes([tid]) + head[10:16] + pn_b
+    # (the nonce's flags: the priority, or for a management frame its
+    # Management bit)
+    nonce = bytes([tid if data else 0x10]) + head[10:16] + pn_b
     out = ac.ccm(tk, nonce, aad, body, encrypt)
     if out is None:
         return None
@@ -188,15 +228,39 @@ def ccmp(tk, frame, pn, encrypt=True, keyid=0):
     return bytes([head[0], head[1] & ~0x40 & 0xff]) + head[2:] + out
 
 
-def gtk_of(kd):
-    """message 3's key data's GTK KDE: (the GTK, its key ID), or (None, 0)"""
-    i = 0
+def kdes(kd):
+    """message 3's key data's KDEs (00-0f-ac's): their data type -> data
+    (1 the GTK, 9 the IGTK, 0x20 Transition Disable)"""
+    out, i = {}, 0
     while i + 2 <= len(kd):
         t, ln = kd[i], kd[i + 1]
-        if t == 0xdd and ln >= 6 and kd[i + 2:i + 6] == b"\x00\x0f\xac\x01":
-            return bytes(kd[i + 8:i + 2 + ln]), kd[i + 6] & 3
+        if t == 0xdd and ln >= 4 and kd[i + 2:i + 5] == b"\x00\x0f\xac":
+            out[kd[i + 5]] = bytes(kd[i + 6:i + 2 + ln])
         i += 2 + ln
-    return None, 0
+    return out
+
+
+def gtk_of(kd):
+    """message 3's key data's GTK KDE: (the GTK, its key ID), or (None, 0)"""
+    g = kdes(kd).get(1)
+    return (g[2:], g[0] & 3) if g and len(g) >= 18 else (None, 0)
+
+
+def rsn_caps(ies):
+    """an element list's RSN element's capabilities (MFPR, MFPC), 0 without"""
+    i = 0
+    while i + 2 <= len(ies):
+        eid, ln = ies[i], ies[i + 1]
+        if eid == 48 and ln >= 8:
+            b = ies[i + 2:i + 2 + ln]
+            at = 8 + 4 * struct.unpack_from("<H", b, 6)[0]
+            if at + 2 > len(b):
+                return 0
+            at += 2 + 4 * struct.unpack_from("<H", b, at)[0]
+            return struct.unpack_from("<H", b, at)[0] if at + 2 <= len(b) \
+                else 0
+        i += 2 + ln
+    return 0
 
 
 def rsn_akms(ies):
@@ -237,8 +301,8 @@ def _net_body(ssid, channel, security="open"):
     body += bytes([0, len(ssid_b)]) + ssid_b    # SSID element
     body += RATES
     body += bytes([3, 1, channel])              # DS parameter set
-    if secured:                                 # RSN element: WPA2's
-        body += RSN_IE_EAP if security == "wpa2-eap" else RSN_IE
+    if secured:                                 # RSN element: its kind's
+        body += RSN_IES.get(security, RSN_IE)
     return body
 
 
@@ -265,6 +329,13 @@ def auth(dst, src, bssid, seq, authseq, status=0):
     """an open-system authentication frame (algorithm 0)"""
     return hdr(0x00b0, dst, src, bssid, seq) + struct.pack("<HHH", 0,
                                                            authseq, status)
+
+
+def auth_sae(dst, src, bssid, seq, aseq, status=0, body=b""):
+    """an SAE authentication frame (algorithm 3): a commit (@aseq 1) or a
+    confirm (2), its @body air_sae's"""
+    return hdr(0x00b0, dst, src, bssid, seq) + \
+        struct.pack("<HHH", sae.SAE_ALG, aseq, status) + body
 
 
 def assoc_req(bssid, sta, ssid, seq, wps=b"", rsn=b""):
@@ -346,6 +417,12 @@ def net_eap(f):
     return bool(akms) and 1 in akms
 
 
+def net_sae(f):
+    """... or WPA3-Personal, or offering it (its AKM SAE)"""
+    akms = rsn_akms(f[36:]) if len(f) >= 36 else None
+    return bool(akms) and 8 in akms
+
+
 def ie_ssid(ies):
     """the SSID element's value (bytes) from an element list, or None"""
     i = 0
@@ -374,7 +451,8 @@ class AP:
     name = "AP"
 
     def __init__(self, bssid, ssid, channel, dbm=-48, security="open",
-                 psk=None, users=None, offer="peap", cert=None, ip=None):
+                 psk=None, users=None, offer="peap", cert=None, ip=None,
+                 td=False):
         self.bssid, self.ssid, self.channel = bssid, ssid, channel
         self.security = security
         self.band = 2 if channel > 14 else 1
@@ -384,8 +462,13 @@ class AP:
         self.next_aid = 2
         self.next_beacon = 0.0
         self.tx = []
-        self.pmk = (ac.psk_pmk(psk, ssid.encode()) if security == "wpa2"
-                    else None)
+        self.pmk = (ac.psk_pmk(psk, ssid.encode())
+                    if security in ("wpa2", "wpa3-transition") else None)
+        # WPA3: SAE with each client (its password @psk), the IGTK its
+        # management frames are protected under, and Transition Disable
+        # (@td) told to its SAE clients in message 3
+        self.psk, self.saes, self.td = psk, {}, td
+        self.igtk = os.urandom(16)
         self.gtk = os.urandom(16)
         self.sa = {}                            # MAC -> its handshake, keys
         # WPA2-Enterprise: its EAP server's users (identity -> password), the
@@ -462,18 +545,26 @@ class AP:
         """message 1, or 3 once the client's message 2 came, of the 4-way
         handshake to @mac, each with a new replay counter"""
         sa["replay"] += 1
+        akm = sa.get("akm", 2)
         if sa["m"] == 1:
-            e = eapol_key(KI_V2 | KI_PAIRWISE | KI_ACK, sa["replay"],
+            e = eapol_key(ki_ver(akm) | KI_PAIRWISE | KI_ACK, sa["replay"],
                           sa["anonce"])
         else:
-            gtk_kde = (bytes([0xdd, 22, 0, 0x0f, 0xac, 1, 1, 0]) + self.gtk)
-            plain = RSN_IE + gtk_kde
+            # its RSN element (the beacon's), the GTK; with PMF the IGTK
+            # (key ID 4, its packet number 0); Transition Disable if told
+            plain = (RSN_IES.get(self.security, RSN_IE) +
+                     bytes([0xdd, 22, 0, 0x0f, 0xac, 1, 1, 0]) + self.gtk)
+            if sa.get("pmf"):
+                plain += (bytes([0xdd, 28, 0, 0x0f, 0xac, 9, 4, 0]) +
+                          bytes(6) + self.igtk)
+            if self.td and akm == 8:
+                plain += bytes([0xdd, 5, 0, 0x0f, 0xac, 0x20, 1])
             if len(plain) % 8 or len(plain) < 16:   # (padded: 0xdd, 0s)
                 plain += b"\xdd" + bytes(-(len(plain) + 1) % 8)
             e = mic_set(sa["kck"], eapol_key(
-                KI_V2 | KI_PAIRWISE | KI_INSTALL | KI_ACK | KI_MIC |
+                ki_ver(akm) | KI_PAIRWISE | KI_INSTALL | KI_ACK | KI_MIC |
                 KI_SECURE | KI_ENC, sa["replay"], sa["anonce"],
-                ac.aes_wrap(sa["kek"], plain)))
+                ac.aes_wrap(sa["kek"], plain)), akm)
         self._emit(data_down(mac, self.bssid, self._seq(), LLC_EAPOL + e, 7))
         sa["tries"] = sa["tries"] + 1 if again else 1
         sa["due"] = now + 1.0
@@ -490,19 +581,34 @@ class AP:
                                       self.channel, self._seq(),
                                       self.security))
         elif t == 0 and sub == 11 and a1 == self.bssid and len(f) >= 30:
-            if struct.unpack_from("<HHH", f, 24)[1] == 1:   # auth request
+            alg, aseq, status = struct.unpack_from("<HHH", f, 24)
+            if alg == 0 and aseq == 1 and self.security != "wpa3":
                 self._emit(auth(a2, self.bssid, self.bssid, self._seq(), 2, 0))
+            elif alg == sae.SAE_ALG and self.security.startswith("wpa3"):
+                self._sae(bytes(a2), aseq, status, f[30:])
         elif t == 0 and sub == 0 and a1 == self.bssid:      # assoc request
+            mac, ies = bytes(a2), f[28:]
+            akm = 8 if 8 in (rsn_akms(ies) or ()) else 2
+            if self.security.startswith("wpa3") and (
+                    akm == 8 and not getattr(self.saes.get(mac), "accepted",
+                                             False) or
+                    akm != 8 and self.security == "wpa3"):
+                self._emit(assoc_resp(mac, self.bssid, 0, self._seq(), 43))
+                return                          # (no SAE first: refused)
             aid = self.clients.get(a2)
             if aid is None:
                 aid, self.next_aid = self.next_aid, self.next_aid + 1
             self.clients[a2] = aid
             self._emit(assoc_resp(a2, self.bssid, aid, self._seq(), 0))
-            if self.pmk:                        # WPA2: the 4-way handshake
+            if self.security in ("wpa2", "wpa3", "wpa3-transition"):
                 sa = {"m": 1, "replay": 0, "anonce": os.urandom(32),
-                      "tk": None, "pn": 0, "tries": 0, "due": 0.0}
-                self.sa[bytes(a2)] = sa
-                self._send_key(bytes(a2), sa, now)
+                      "tk": None, "pn": 0, "tries": 0, "due": 0.0,
+                      "akm": akm, "pmk": self.saes[mac].pmk if akm == 8
+                      else self.pmk,
+                      "pmf": self.security.startswith("wpa3") and
+                      bool(rsn_caps(ies) & MFPC)}
+                self.sa[mac] = sa               # the 4-way handshake
+                self._send_key(mac, sa, now)
             elif self.security == "wpa2-eap":   # 802.1X first: EAP
                 srv = ae.Server(self.users, self.offer, self.cert)
                 sa = {"m": "eap", "replay": 0, "anonce": os.urandom(32),
@@ -541,6 +647,30 @@ class AP:
             elif self.ups[mac] % 3 == 0:        # answer now and then
                 self._emit(self._data(mac, bytes(64)))
 
+    def _sae(self, mac, aseq, status, body):
+        """SAE with a client, as Linux's AP has it: its commit answered with
+        ours, its confirm checked and answered with ours; a bad one
+        refused"""
+        if aseq == 1 and status == 0:
+            s = sae.Sae(self.psk, self.bssid, mac)
+            if not s.take_commit(body):
+                self._emit(auth_sae(mac, self.bssid, self.bssid, self._seq(),
+                                    1, 1))
+                return
+            self.saes[mac] = s
+            self._emit(auth_sae(mac, self.bssid, self.bssid, self._seq(), 1,
+                                0, s.commit()))
+        elif aseq == 2 and status == 0 and mac in self.saes:
+            s = self.saes[mac]
+            if not s.take_confirm(body):        # (another password)
+                self.saes.pop(mac)
+                self._emit(auth_sae(mac, self.bssid, self.bssid, self._seq(),
+                                    2, 15))
+                return
+            s.accepted = True
+            self._emit(auth_sae(mac, self.bssid, self.bssid, self._seq(), 2,
+                                0, s.confirm()))
+
     def _eap(self, mac, sa, e, now):
         """802.1X: the client's EAPOL-Start (the request again) or its EAP
         response, answered by its server; on its success the 4-way
@@ -572,14 +702,15 @@ class AP:
         if not sa or not k or k["replay"] != sa["replay"]:
             return
         m = which_message(k["info"])
+        akm = sa.get("akm", 2)
         if m == 2 and sa["m"] == 1:
-            ptk = ac.ptk(sa.get("pmk") or self.pmk, self.bssid, mac,
-                         sa["anonce"], k["nonce"])
-            if not mic_good(ptk[:16], e):
+            ptk = pair_keys(sa.get("pmk") or self.pmk, self.bssid, mac,
+                            sa["anonce"], k["nonce"], akm)
+            if not mic_good(ptk[:16], e, akm):
                 return                          # (a wrong passphrase)
             sa.update(m=3, kck=ptk[:16], kek=ptk[16:32], ptk=ptk)
             self._send_key(mac, sa, now)
-        elif m == 4 and sa["m"] == 3 and mic_good(sa["kck"], e):
+        elif m == 4 and sa["m"] == 3 and mic_good(sa["kck"], e, akm):
             sa.update(m=0, tk=sa["ptk"][32:48], due=0.0)
 
     def _data(self, mac, payload):
@@ -620,7 +751,7 @@ class Client:
     DHCP, then its captive-portal check, a portal's form signed in with
     its user's email and password)"""
 
-    def __init__(self, i, channel, psks=None, eaps=None):
+    def __init__(self, i, channel, psks=None, eaps=None, wpa3=()):
         k = KINDS[i % len(KINDS)]
         self.name = f"sim-{i}"
         self.ident = bytes([0x06, 0x4f, 0x4d, 0, 0, i + 1])   # its stable MAC
@@ -653,6 +784,14 @@ class Client:
         self.eap = self.sup = None
         self.started = False                    # (its EAPOL-Start sent)
         self.notes = []                         # (for the medium's log)
+        # WPA3: its SAE with an AP, the AKM it joined with (2 PSK, 8 SAE),
+        # management frames protected (PMF) and their IGTK; the networks it
+        # keeps no WPA2 fallback for (@wpa3, or told Transition Disable)
+        self.sae, self.akm, self.pmf, self.igtk = None, 2, False, None
+        self.wpa3_only = {k.encode() if isinstance(k, str) else k
+                          for k in wpa3}
+        self.rsn = b""                          # its association's RSN
+        self.said = set()                       # (what it noted once)
 
     def _seq(self):
         self.seq = (self.seq + 1) & 0xfff
@@ -676,6 +815,7 @@ class Client:
         self.pmk = self.ptk = self.tk = None
         self.eap = self.sup = None
         self.ipv4, self.gtk = None, None
+        self.sae, self.akm, self.pmf, self.igtk = None, 2, False, None
 
     def _online(self, now):
         """on its network (associated, keyed if it is secured): its traffic,
@@ -769,10 +909,19 @@ class Client:
             ssid = ie_ssid(f[36:]) if len(f) >= 36 else None
             if not ssid:
                 return
-            self.eap = None
+            self.eap, self.sae, self.akm = None, None, 2
             if net_open(f):
                 self.pmk = None
+            elif net_sae(f) and ssid in self.psks:      # WPA3 offered: SAE
+                self.pmk, self.akm = None, 8
             elif net_psk(f) and ssid in self.psks:      # (one it knows)
+                if ssid in self.wpa3_only:      # (it keeps no WPA2 for it)
+                    if ssid not in self.said:
+                        self.said.add(ssid)
+                        self.notes.append(
+                            f"<{ssid.decode(errors='replace')}> offers WPA2 "
+                            "only: not joined, it knows it as WPA3")
+                    return
                 self.pmk = ac.psk_pmk(self.psks[ssid], ssid)
             elif net_eap(f) and ssid in self.eaps:
                 self.pmk, self.eap = None, self.eaps[ssid]
@@ -780,22 +929,21 @@ class Client:
                 return
             self.bssid, self.ssid, self.state = bytes(a2), ssid, AUTHING
             self.timer = now + 1.5              # a deadline to fall back
+            if self.akm == 8:                   # SAE's commit first
+                self.pmf = bool(rsn_caps(f[36:]) & MFPC)
+                self.sae = sae.Sae(self.psks[ssid], self.ident, self.bssid)
+                self._emit(auth_sae(self.bssid, self.ident, self.bssid,
+                                    self._seq(), 1, 0, self.sae.commit()))
+                return
             self._emit(auth(self.bssid, self.ident, self.bssid,
                             self._seq(), 1, 0))
         elif (t == 0 and sub == 11 and self.state == AUTHING and
               a1 == self.ident and a2 == self.bssid and len(f) >= 30):
-            _, aseq, status = struct.unpack_from("<HHH", f, 24)
-            if aseq == 2 and status == 0:
-                self.state = ASSOCING
-                self.timer = now + 1.5
-                # (no WPS element, as a phone's has none: Linux's AP takes
-                # one in an association as a WPS enrolment, open network or
-                # not, and keeps the client's port shut for EAP-WSC — no
-                # 4-way handshake, its data dropped. Its probes carry it)
-                self._emit(assoc_req(self.bssid, self.ident, self.ssid,
-                                     self._seq(),
-                                     rsn=RSN_IE_EAP if self.eap else
-                                     RSN_IE if self.pmk else b""))
+            alg, aseq, status = struct.unpack_from("<HHH", f, 24)
+            if alg == sae.SAE_ALG and self.sae:
+                self._sae(aseq, status, f[30:], now)
+            elif alg == 0 and aseq == 2 and status == 0:
+                self._associate(now)
         elif (t == 0 and sub == 1 and self.state == ASSOCING and
               a1 == self.ident and a2 == self.bssid and len(f) >= 28):
             if struct.unpack_from("<HH", f, 24)[1] == 0:    # success
@@ -840,9 +988,66 @@ class Client:
         elif t == 0 and sub in (10, 12):        # disassoc / deauth at us
             mine = a1 == self.ident or (a1 == BROADCAST and a2 == self.bssid)
             if self.state != SCAN and mine:
+                if self.pmf and self.tk and not self._robust_ok(f):
+                    if "pmf" not in self.said:  # (PMF: a forged one, as an
+                        self.said.add("pmf")    # unprotected one must be)
+                        self.notes.append("an unprotected "
+                                          f"{'deauthentication' if sub == 12 else 'disassociation'}"
+                                          " ignored: its management frames "
+                                          "are protected (PMF)")
+                    return
                 self._drop()
                 self.hold = now + random.uniform(1.0, 3.0)
                 self.timer = self.hold          # a backoff, then look again
+
+    def _associate(self, now):
+        """its association request (its RSN element kept: message 2
+        carries the same, as an authenticator checks)"""
+        self.state = ASSOCING
+        self.timer = now + 1.5
+        self.rsn = (RSN_IE_SAE if self.akm == 8 else RSN_IE_EAP if self.eap
+                    else RSN_IE if self.pmk else b"")
+        # (no WPS element, as a phone's has none: Linux's AP takes one in an
+        # association as a WPS enrolment, open network or not, and keeps the
+        # client's port shut for EAP-WSC — no 4-way handshake, its data
+        # dropped. Its probes carry it)
+        self._emit(assoc_req(self.bssid, self.ident, self.ssid, self._seq(),
+                             rsn=self.rsn))
+
+    def _sae(self, aseq, status, body, now):
+        """SAE, the client's half: the AP's commit taken (our confirm
+        sent; asked for an anti-clogging token, our commit again with it),
+        its confirm checked; then the association, the PMK SAE's"""
+        if aseq == 1 and status == sae.ANTI_CLOGGING and len(body) > 2:
+            self._emit(auth_sae(self.bssid, self.ident, self.bssid,
+                                self._seq(), 1, 0,
+                                self.sae.commit(body[2:])))
+        elif aseq == 1 and status == 0 and self.sae.take_commit(body):
+            self._emit(auth_sae(self.bssid, self.ident, self.bssid,
+                                self._seq(), 2, 0, self.sae.confirm()))
+        elif aseq == 2 and status == 0 and self.sae.take_confirm(body):
+            self.pmk = self.sae.pmk
+            self._associate(now)
+        else:                                   # refused, or its confirm
+            self.notes.append(f"SAE with {self.bssid.hex(':')} failed "
+                              f"(status {status})")
+            self._drop()
+            self.hold = now + random.uniform(2.0, 4.0)
+            self.timer = self.hold
+
+    def _robust_ok(self, f):
+        """a deauthentication or disassociation it takes with PMF: one
+        protected under its PTK (CCMP), or to all under the IGTK (BIP:
+        its MMIE's MIC good)"""
+        if f[1] & 0x40:
+            return not f[4] & 1 and self.tk is not None and \
+                ccmp(self.tk, f, 0, False) is not None
+        if f[4] & 1 and self.igtk and len(f) >= 44 and f[-18:-16] == \
+                bytes([76, 16]):
+            aad = bytes([f[0], f[1] & 0xc7]) + f[4:22]
+            return hmac.compare_digest(
+                sae.bip_mic(self.igtk, aad, f[24:-8] + bytes(8)), f[-8:])
+        return False
 
     def _eapol(self, e, now):
         """the 4-way handshake, the supplicant's half: message 2 for a 1,
@@ -851,25 +1056,38 @@ class Client:
         if not k or k["replay"] <= self.replay:
             return                              # (a replay, or not a key)
         m = which_message(k["info"])
+        akm = self.akm
         if m == 1:
             snonce = os.urandom(32)
-            self.ptk = ac.ptk(self.pmk, self.bssid, self.ident, k["nonce"],
-                              snonce)
+            self.ptk = pair_keys(self.pmk, self.bssid, self.ident,
+                                 k["nonce"], snonce, akm)
             self.replay = k["replay"]
-            m2 = eapol_key(KI_V2 | KI_PAIRWISE | KI_MIC, k["replay"], snonce,
-                           RSN_IE, key_len=0)
+            m2 = eapol_key(ki_ver(akm) | KI_PAIRWISE | KI_MIC, k["replay"],
+                           snonce, self.rsn or RSN_IE, key_len=0)
             self._emit(data_up(self.bssid, self.ident, self._seq(),
-                               LLC_EAPOL + mic_set(self.ptk[:16], m2), 7))
-        elif m == 3 and self.ptk and mic_good(self.ptk[:16], e):
+                               LLC_EAPOL + mic_set(self.ptk[:16], m2, akm),
+                               7))
+        elif m == 3 and self.ptk and mic_good(self.ptk[:16], e, akm):
             kd = ac.aes_unwrap(self.ptk[16:32], k["data"])
             if kd is None:
                 return                          # (its key data not ours)
             self.gtk, self.gtk_id = gtk_of(kd)  # (group frames under it)
+            found = kdes(kd)
+            ig = found.get(9)                   # the IGTK (PMF)
+            if ig and len(ig) >= 24:
+                self.igtk = ig[8:24]
+            td = found.get(0x20)                # Transition Disable
+            if akm == 8 and td and td[0] & 1 and \
+                    self.ssid not in self.wpa3_only:
+                self.wpa3_only.add(self.ssid)
+                self.notes.append(f"<{self.ssid.decode(errors='replace')}> "
+                                  "disables transition: WPA3 only for it now")
             self.replay = k["replay"]
-            m4 = eapol_key(KI_V2 | KI_PAIRWISE | KI_MIC | KI_SECURE,
+            m4 = eapol_key(ki_ver(akm) | KI_PAIRWISE | KI_MIC | KI_SECURE,
                            k["replay"], bytes(32), key_len=0)
             self._emit(data_up(self.bssid, self.ident, self._seq(),
-                               LLC_EAPOL + mic_set(self.ptk[:16], m4), 7))
+                               LLC_EAPOL + mic_set(self.ptk[:16], m4, akm),
+                               7))
             self.tk, self.pn = self.ptk[32:48], 0
             self._online(now)
 
@@ -889,7 +1107,19 @@ def describe(frame):
                  11: "auth", 0: "assoc-req", 1: "assoc-resp",
                  12: "deauth", 10: "disassoc"}
         label = names.get(sub, f"mgmt-{sub}")
+        if sub == 11 and len(frame) >= 30 and \
+                struct.unpack_from("<H", frame, 24)[0] == sae.SAE_ALG:
+            label = ("auth sae-commit" if struct.unpack_from("<H", frame, 26)[0]
+                     == 1 else "auth sae-confirm")
+        if frame[1] & 0x40:
+            label += " (protected)"
         ssid = mgmt_ssid(frame, sub)
+        if ssid is not None and sub in (8, 5) and len(frame) >= 36:
+            akms = rsn_akms(frame[36:]) or set()
+            kind = ("wpa3-transition" if {2, 8} <= akms else "wpa3"
+                    if 8 in akms else "wpa2-eap" if 1 in akms else "wpa2"
+                    if 2 in akms else "")
+            return f"{label} {ssid}" + (f" {kind}" if kind else "")
         return f"{label} {ssid}" if ssid is not None else label
     if ftype == 1:
         return {11: "rts", 12: "cts", 13: "ack", 9: "block-ack"}.get(
@@ -1012,7 +1242,7 @@ def selftest():
           crack(psk) and not crack("not-the-passphrase"))
 
     # WPA2-Enterprise: the medium's network, then an evil twin in its place
-    def run(parts, t0, t1):
+    def run(parts, t0, t1, heard=None):
         t = t0
         while t < t1:
             for p in parts:
@@ -1022,6 +1252,8 @@ def selftest():
                 if not pend:
                     break
                 for p, (ch, _, dbm, f) in pend:
+                    if heard is not None:
+                        heard.append(f)
                     for q in parts:
                         if q is not p:
                             q.hear(f, ch, dbm, t)
@@ -1077,6 +1309,77 @@ def selftest():
           {(x["email"], x["password"]) for x in hotel.net.captured} ==
           {(f"user{i}@air.test", f"user{i}-wifi") for i in range(3)} and
           any("broadcast" in n for n in hotel.notes))
+
+    # WPA3: SAE, PMF; then a transition network, a WPA2-only twin of it
+    w3 = AP(TEST_BSSID, "AIR-WPA3", 6, security="wpa3", psk="air-wpa3-pass")
+    cl = [Client(i, 6, {"AIR-WPA3": "air-wpa3-pass"}) for i in range(3)]
+    bad3 = Client(3, 6, {"AIR-WPA3": "not-the-password"})
+    t = run([w3] + cl + [bad3], 0.0, 12.0)
+    check("WPA3: each client runs SAE (commit, confirm), then AKM 8's 4-way "
+          "handshake (KDF-SHA256, AES-CMAC), keyed as its AP is, PMF on and "
+          "its IGTK the AP's",
+          all(c.state == UP and c.akm == 8 and c.tk and c.pmf and
+              w3.sa.get(c.ident, {}).get("tk") == c.tk and c.igtk == w3.igtk
+              for c in cl))
+    check("... one with another password is refused at SAE's confirm",
+          bad3.state != UP and not w3.sa.get(bad3.ident))
+    cl[0].hear(deauth(cl[0].ident, TEST_BSSID, TEST_BSSID, 0), 6, -40, t)
+    good[0].hear(deauth(good[0].ident, TEST_BSSID, TEST_BSSID, 0), 6, -40, t)
+    real = ccmp(w3.sa[cl[1].ident]["tk"],
+                deauth(cl[1].ident, TEST_BSSID, TEST_BSSID, 0), 1)
+    cl[1].hear(real, 6, -48, t)
+    check("PMF: a forged deauthentication (unprotected) leaves a WPA3 client "
+          "on, while a WPA2 one drops; one its AP protects (CCMP under its "
+          "PTK) it takes", cl[0].state == UP and good[0].state == SCAN and
+          cl[1].state == SCAN)
+    home = AP(TEST_BSSID, "AIR-HOME", 6, security="wpa3-transition",
+              psk="home-pass")
+    cl = [Client(i, 6, {"AIR-HOME": "home-pass"},
+                 wpa3=("AIR-HOME",) if i == 2 else ()) for i in range(3)]
+    run([home] + cl, 0.0, 12.0)
+    check("a transition network (WPA2 and WPA3): each client joins it with "
+          "SAE", all(c.state == UP and c.akm == 8 for c in cl))
+    twin_mac = b"\x02\xde\xad\xbe\xef\x02"
+    twin = AP(twin_mac, "AIR-HOME", 6, security="wpa2", psk="a-guess")
+    fresh = [Client(i, 6, {"AIR-HOME": "home-pass"},
+                    wpa3=("AIR-HOME",) if i == 2 else ()) for i in range(3)]
+    heard = []
+    run([twin] + fresh, 0.0, 8.0, heard)
+    m1 = m2 = None
+    for f in heard:
+        a1, a2, _ = addrs(f)
+        if len(f) < 34 or f[1] & 0x40 or f[26:34] != LLC_EAPOL:
+            continue
+        k = eapol_key_fields(f[34:])
+        if k and which_message(k["info"]) == 1 and a1 == fresh[0].ident:
+            m1 = m1 or k
+        elif k and which_message(k["info"]) == 2 and a2 == fresh[0].ident \
+                and m1 and not m2:
+            m2 = f[34:]
+    cracked = m1 and m2 and mic_good(ac.ptk(
+        ac.psk_pmk("home-pass", b"AIR-HOME"), twin_mac, fresh[0].ident,
+        m1["nonce"], eapol_key_fields(m2)["nonce"])[:16], m2)
+    joined = {bytes(addrs(f)[1]) for f in heard
+              if type_sub(f) == (0, 0) and addrs(f)[0] == twin_mac}
+    check("a downgrade: a WPA2-only twin of it (its name, no WPA3) gets "
+          "the clients that keep a WPA2 fallback, their message 2 checked "
+          "offline with the passphrase as a cracker would; the one that "
+          "knows it as WPA3 does not join",
+          bool(cracked) and fresh[0].ident in joined and
+          fresh[2].ident not in joined)
+    homet = AP(TEST_BSSID, "AIR-HOME", 6, security="wpa3-transition",
+               psk="home-pass", td=True)
+    cl = [Client(i, 6, {"AIR-HOME": "home-pass"}) for i in range(2)]
+    t = run([homet] + cl, 0.0, 12.0)
+    for c in cl:
+        c._drop()                               # (gone, back later)
+    heard = []
+    run([AP(twin_mac, "AIR-HOME", 6, security="wpa2", psk="a-guess")] + cl,
+        t, t + 6.0, heard)
+    check("Transition Disable: told it in message 3, clients keep no WPA2 for "
+          "the network after: the twin is not joined",
+          all(b"AIR-HOME" in c.wpa3_only for c in cl) and
+          not any(type_sub(f) == (0, 0) for f in heard))
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
@@ -1090,12 +1393,17 @@ def main():
                     help="the test network's channel (6 unless told)")
     ap.add_argument("--beacon-ssid", default="POMEGRANATE-TEST", metavar="S",
                     help="the test network's SSID")
-    ap.add_argument("--beacon-security", choices=("open", "wpa2", "wpa2-eap"),
-                    default="open", metavar="S",
+    ap.add_argument("--beacon-security", default="open", metavar="S",
+                    choices=("open", "wpa2", "wpa2-eap", "wpa3",
+                             "wpa3-transition"),
                     help="the test network's security (open unless told; wpa2 "
                     "is WPA2-Personal: the 4-way handshake, data protected; "
                     "wpa2-eap WPA2-Enterprise: 802.1X, its EAP server's users "
-                    "the clients, then the 4-way handshake)")
+                    "the clients, then the 4-way handshake; wpa3 "
+                    "WPA3-Personal: SAE, PMF; wpa3-transition both)")
+    ap.add_argument("--beacon-td", action="store_true",
+                    help="with wpa3-transition: Transition Disable told to its "
+                    "SAE clients (they keep no WPA2 for it after)")
     ap.add_argument("--beacon-psk", default="pomegranate-test", metavar="P",
                     help="its passphrase with wpa2 (pomegranate-test unless "
                     "told), which the clients know")
@@ -1113,6 +1421,10 @@ def main():
                     metavar="SSID=PASS",
                     help="a WPA2 network the clients know besides the "
                     "medium's own (a device's AP); repeat for several")
+    ap.add_argument("--client-wpa3", action="append", default=[],
+                    metavar="SSID=PASS",
+                    help="a WPA3 network the clients know, and know as WPA3: "
+                    "SAE, no WPA2 (a downgrade) for it; repeat for several")
     ap.add_argument("--client-eap", action="append", default=[],
                     metavar="SSID=METHOD:IDENTITY:PASSWORD[:novalidate]",
                     help="a WPA2-Enterprise network the clients know (a "
@@ -1133,7 +1445,10 @@ def main():
     names = args.names or ["one"]
 
     psks = dict(kv.split("=", 1) for kv in args.client_psk if "=" in kv)
-    if args.beacon_security == "wpa2" and not args.no_beacon:
+    wpa3 = dict(kv.split("=", 1) for kv in args.client_wpa3 if "=" in kv)
+    psks.update(wpa3)
+    if args.beacon_security in ("wpa2", "wpa3", "wpa3-transition") and \
+            not args.no_beacon:
         psks.setdefault(args.beacon_ssid, args.beacon_psk)
     eap_given = {}
     for kv in args.client_eap:
@@ -1154,12 +1469,18 @@ def main():
                         users={p["identity"]: p["password"]
                                for p in own if p},
                         ip=None if args.beacon_ip == "none" else
-                        args.beacon_ip))
+                        args.beacon_ip, td=args.beacon_td))
     for i in range(n):
         eaps = dict(eap_given)
         if own[i]:
             eaps.setdefault(args.beacon_ssid, own[i])
-        parts.append(Client(i, args.beacon_channel, psks, eaps))
+        # (on the medium's own transition network the third of each three
+        # keeps no WPA2 for it: the others are what a downgrade finds)
+        own3 = ({args.beacon_ssid} if args.beacon_security ==
+                "wpa3-transition" and not args.no_beacon and i % 3 == 2
+                else set())
+        parts.append(Client(i, args.beacon_channel, psks, eaps,
+                            set(wpa3) | own3))
 
     sel = selectors.DefaultSelector()
     socks = {}                                  # name -> socket

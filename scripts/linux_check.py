@@ -453,7 +453,7 @@ def sniffed(lines):
     """scripts/wifi_sniff.py's findings: by kind, then address (and what)"""
     s = {"from": {}, "to": {}, "name": {}, "signal": {}, "bss": {},
          "beacons": {}, "rate": {}, "freq": [], "eapol": {}, "identity": {},
-         "dhcp": {}, "dns": set(), "http": set(), "post": set()}
+         "dhcp": {}, "dns": set(), "http": set(), "post": set(), "sec": {}}
     for line in lines or []:
         w = line.split(" ")
         try:
@@ -467,7 +467,7 @@ def sniffed(lines):
                 s[w[0]].add(tuple(w[1:]))
             elif w[0] in ("to", "signal", "beacons", "rate") and len(w) == 3:
                 s[w[0]][w[1]] = int(w[2])
-            elif w[0] in ("name", "bss") and len(w) >= 3:
+            elif w[0] in ("name", "bss", "sec") and len(w) >= 3:
                 s[w[0]][w[1]] = " ".join(w[2:])
             elif w[0] == "freq" and len(w) == 2:
                 s["freq"].append(int(w[1]))
