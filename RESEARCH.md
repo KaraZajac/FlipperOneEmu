@@ -110,6 +110,12 @@ shows of the hardware:
 - **Regulators.** vdd_cpu_big_s0 925 mV, vdd_cpu_lit_s0 900 mV, vdd_ddr_s0 850 mV,
   vdd_gpu_s0 700 mV, vdd_npu_s0 750 mV, vdda_ddr_pll_s0 850 mV.
 
+The emulator reads as this unit does (BRINGUP_LOG 154): the cores' revisions, the OTP's
+first bytes (its ID is the emulator's own), the PMIC's rails, and the power monitors'
+voltages and currents at rest, the negative ones too. Two rails differ, from what the
+emulator does not model: the GPU's is off (Panfrost lets it go when the GPU does not
+answer), and the card's I/O rail stays at 3.3 V (the emulated card does not run at UHS).
+
 The same update describes the software: FlipCTL draws each frame on the CPU into a
 256×144 buffer of 8-bit grey and hands it to the kernel through DRM/KMS, whose display
 driver sends it over SPI (to the MCU, which drives the panel). Flipper OS's Basic

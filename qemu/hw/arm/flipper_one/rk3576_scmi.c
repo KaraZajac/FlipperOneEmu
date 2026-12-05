@@ -240,11 +240,6 @@ static uint32_t cluster_uv(RK3576State *s, int c)
     return cluster_top(c)->uv;
 }
 
-int rk3576_cluster_mv(RK3576State *s, int c)
-{
-    return cluster_uv(s, c) / 1000;
-}
-
 double rk3576_cluster_current(RK3576State *s, int c)
 {
     return s->scmi.clk_hz[c] / (cluster_top(c)->mhz * 1e6) *

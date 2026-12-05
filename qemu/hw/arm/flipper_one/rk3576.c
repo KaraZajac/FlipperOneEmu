@@ -556,13 +556,19 @@ static void otp_wrote(RkBlock *b, hwaddr off, uint32_t old, uint32_t v)
 }
 
 /* what the OTP's non-secure part holds, as the device tree's cells name
- * it (rk3576.dtsi) */
+ * it (rk3576.dtsi), and as a real RK3576's starts (the sbc-bench run of a
+ * rev. F0B0C1: 52 4b 35 76 22 00 ff 00 01 01, then its own ID): Rockchip's
+ * "RK", whose line sbc-bench looks for to name the chip, the cpu-code, a
+ * cpu-version of 0, the rest as that chip has them. The ID is this
+ * emulator's, not a real chip's */
 static void otp_init(RK3576State *s)
 {
+    static const uint8_t head[10] = {
+        'R', 'K', 0x35, 0x76, 0x22, 0x00, 0xff, 0x00, 0x01, 0x01,
+    };
     static const char id[16] = "FlipperOneEmu";
 
-    s->otp_ns[0x02] = 0x35;                         /* cpu-code: 3576 */
-    s->otp_ns[0x03] = 0x76;
+    memcpy(s->otp_ns, head, sizeof(head));          /* ... cpu-code at 2 */
     memcpy(s->otp_ns + 0x0a, id, sizeof(id));       /* id */
     rk_tsadc_otp_trims(s->otp_ns);
 }
@@ -1103,6 +1109,11 @@ static void rk3576_realize(DeviceState *dev, Error **errp)
            U-Boot's KASLR as on the device */
         object_property_set_bool(cpu, "x-kpti-asid-pairs", true,
                                  &error_abort);
+        /* the A72s are r1p0 on the RK3576 (the sbc-bench run of a rev.
+           F0B0C1), where QEMU's are r0p3; its A53s are r0p4, as QEMU's */
+        if (i >= 4) {
+            object_property_set_uint(cpu, "midr", 0x411fd080, &error_abort);
+        }
         object_property_set_bool(cpu, "start-powered-off",
                                  i || !s->start_on, &error_abort);
         if (!qdev_realize(DEVICE(cpu), NULL, errp)) {

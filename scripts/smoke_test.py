@@ -504,9 +504,9 @@ def body(check, name, d, out, port):
     check("power consumption: five INA4230s answer",
           len(set(re.findall(r"INA4230 (\d)", text))) == 5 and
           "Failed to initialize" not in text, text[-300:])
-    check("... the control board's 3.3 V at 60 mA",
-          control is not None and abs(control[0] - 3.3) < 0.01 and
-          abs(control[1] - 0.06) < 0.002, str(control))
+    check("... the control board's 3.3 V: 3.33 V at 41 mA, as a real one's",
+          control is not None and abs(control[0] - 3.33) < 0.01 and
+          abs(control[1] - 0.041) < 0.002, str(control))
     check("... the RK3576's rails off without it", big == (0.0, 0.0),
           str(big))
 

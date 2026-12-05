@@ -4929,3 +4929,60 @@ register headers.
        change, no QEMU rebuild. **M1 is done**: the emulator carries POMEGRANATE — a populated,
        reactive shared air, the device as an access point, injection, and two Flippers meeting
        on it, red against blue.
+
+154. **As a real one reads: the A72s' revision, the OTP's first bytes, the PMIC's rails and
+     the power monitors on them.** The sbc-bench run of a rev. F0B0C1 (log 149; RESEARCH.md,
+     "A real Flipper One, measured") is a real Flipper One's own readings. Where the
+     emulator's differed, they are now that unit's.
+     - **The A72s are r1p0** (MIDR 0x411fd080), as the RK3576's, where QEMU's cortex-a72 is
+       r0p3; the A53s are r0p4, as QEMU's already were (the CPUs' `midr` property). `lscpu`
+       says "Stepping: r1p0" as the run does. No erratum of Linux's tells an A72 r0p3 from
+       an r1p0.
+     - **The OTP's first bytes** are a real RK3576's: Rockchip's "RK", the cpu-code 35 76,
+       then 22 00 ff 00 01 01 (a cpu-version of 0). The ID after them stays the emulator's
+       own ("FlipperOneEmu"), not a real chip's. sbc-bench finds the chip by that "RK" line:
+       "Rockchip RK3576 / 35 76 22 00 ff 00  01 01 46 6c 69 70 70 65", where the real one
+       gives "... 01 01 4e 59 31 37 48 00". Before, the first two bytes were 0, and sbc-bench
+       found no line.
+     - **The RK806 at power-on** is as its own sequence leaves it on the Flipper One: on, every
+       regulator its device tree has on at boot (all but PLDO4, `vcca_3v3_s0`), at the
+       voltage the tree fixes, or that the real one's Linux reads where the tree sets none
+       (`vdd2_ddr_s3` and `vddq_ddr_s0` 750 mV, `vdd_ddr_s0` 850 mV, `vdd_npu_s0` 750 mV);
+       the CPU, GPU and logic rails at 750 mV until cpufreq and devfreq set them. Before,
+       every regulator started off and at its lowest voltage: Linux turned them on, brought
+       the NPU's and the GPU's up from 500 to 550 mV (`vdd_npu_s0: Bringing 500000uV into
+       550000-550000uV`, which a real one never logs), and left the logic and DDR rails at
+       550 mV, where the device has 750 and 850. The PMIC is powered by the RK3576's rail,
+       so it starts again with it (it is reset with I2C1). `rk806_output_uv()` gives what
+       a regulator puts out (its enable bit and ON_VSEL, by the driver's ranges).
+     - **The power monitors follow their regulators.** An INA4230 channel's rail is up while
+       the RK3576 runs and its RK806 regulator is on. The CPU rails, the NPU's and the card's
+       I/O rail read their regulator's voltage (cpufreq's for the clock; 3.3 V, or 1.8 V for
+       a card at UHS); the others read the run's voltages: 748 mV for `vdd_0v75_s3`, 857 for
+       DDR, 507 for VDDQ, 758 for the logic, 833 for HDMI (its tree's 837.5 mV, on a rail
+       named 0v75), 1.05 V for VDD2, 1.78 V for the 1.8 V rail, 3.29 V for the 3.3 V ones,
+       3.33 V for the control board's. Their currents at rest are the run's, and eight read
+       negative, as on that board in both of its readings (their shunts the other way round
+       to the monitor's inputs): `vdd_0v75_s3`, DDR (-250 mA), the GPU, the logic (-140 mA),
+       the little cores (-95 mA), `vdda_0v75`, `vdda_0v85` (-241 mA) and `vcca_3v3`. The MCU
+       firmware's `power consumption` reads them as such, negative shunt voltages and all.
+     - **The NPU's rail reads 0 V**, as on the device: Linux turns its regulator off once
+       booted, nothing using it. Two rails differ from the device's, from what the emulator
+       does not model: the GPU's reads 0 V, where a real one keeps it at 753 mV (Panfrost
+       lets the GPU's regulator go when the GPU does not answer its reset); and the card's
+       I/O rail stays at 3.3 V, where the device's is at 1.8 V (the emulated card does not
+       run at UHS, so its `vqmmc` stays at 3.3 V).
+     - **The CPU rails under load.** The run's two snapshots differ by only a few mA (118 and
+       127 mA on the big cluster's rail, -95 and -86 mA on the little one's), though the
+       second was taken with all eight cores busy. But its energy counters gained 1.17 W on
+       average on the big rail and 0.38 W on the little one over the benchmarks, against
+       some 0.1 W at rest. So the model keeps its draw for each running core (350 mA an A72,
+       120 mA an A53, at the cluster's top clock), on the run's values at rest: idle, the big
+       rail reads 924 mV and 117 mA (the run: 921 mV, 118 mA).
+     - **Checked.** `smoke_test` PASS (43 s): with the RK3576 off, the control board's
+       3.33 V at 41 mA, as a real one's, and the RK3576's rails at 0. `linux_check` PASS
+       (420 s), four of its checks new: the cores' MIDRs, the OTP's first ten bytes, five of
+       the PMIC's rails as they come up (the NPU's off), and the monitors on them (the NPU's
+       rail at 0 V, the logic's at 758 mV with its current negative, DDR's at -250 mA, the big
+       cores' rail at their regulator's voltage, read between two readings of it).
+       `--uboot` PASS (347 s). `setup_qemu.sh --build` rebuilds the objects; no QEMU patch.

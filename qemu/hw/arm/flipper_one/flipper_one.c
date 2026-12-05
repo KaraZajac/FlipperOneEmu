@@ -107,6 +107,7 @@ struct FlipperOneState {
     I2CSlave *charger;          /* ... the BQ25792 */
     I2CSlave *usb_pd;           /* ... the USB-C port's FUSB302 */
     I2CSlave *usb_mux;          /* ... and its HD3SS3220 */
+    I2CSlave *pmic;             /* the RK3576's RK806, on its I2C1 */
     int usb;                    /* in the port: 0 nothing, 1 a charger, 2 a
                                    computer */
     bool usb20_sel;             /* the USB mux: the RK3576's, not the MCU's */
@@ -600,59 +601,80 @@ static void flipper_one_backlight(void *opaque)
 /*
  * The rails the five INA4230s on the main bus measure, four each, in their
  * order (0x40, 0x41, 0x43, 0x44, 0x46; as the device tree and the MCU
- * firmware name them), with their shunts. A rail is at its voltage while
- * the RK3576 runs, the control board's 3.3 V while the board has its
- * supply. The currents are nominal, not measured: Flipper OS at rest, and
- * on the two CPU rails so much more for each core of the cluster that is
- * running (not waiting for an interrupt) as a channel is read, at the
- * cluster's top clock; at a lower one less, and the rail at the voltage
- * the OPP table gives that clock (rk3576_cluster_*).
+ * firmware name them), with their shunts, and the RK806 regulator that is
+ * each (the control board's 3.3 V is none of its). A rail is up while the
+ * RK3576 runs and its regulator is on, the control board's 3.3 V while the
+ * board has its supply: the NPU's rail is off unless Linux turns it on, as
+ * on the device; here the GPU's too, which Panfrost lets go when the GPU
+ * (not modelled) does not answer, where a real one keeps it up.
+ *
+ * What a rail reads is a real one's: the sbc-bench run of a rev. F0B0C1
+ * (RESEARCH.md), its voltages, and its currents as Flipper OS idles; the
+ * CPU rails and the card's I/O rail at the voltage their regulator puts
+ * out (cpufreq's for the clock; 3.3 V, or 1.8 V for a card at UHS), the
+ * NPU's too. Eight channels read their current negative on that board, the
+ * same in each of its readings (their shunts the other way round to the
+ * monitor's inputs), and so here. On the two CPU rails so much more for
+ * each core of the cluster that is running (not waiting for an interrupt)
+ * as a channel is read, at the cluster's top clock; at a lower one less
+ * (rk3576_cluster_current). (The run's two snapshots of the CPU rails, at
+ * rest and under load, differ by a few mA; but over its benchmarks their
+ * energy counters gained 1.17 W on average on the big cluster's rail and
+ * 0.38 W on the little one's, against some 0.1 W at rest.)
  */
 static const struct {
     const char *name;
     uint32_t shunt_uohm;
-    uint16_t mv, ma;
+    int8_t reg;                         /* its RK806 regulator; -1 none */
+    bool vsel;                          /* at the regulator's voltage, not
+                                           at mv */
+    uint16_t mv;
+    int32_t ua;                         /* at rest; < 0: it reads negative */
     int8_t cluster;                     /* a CPU rail's: 0 the A53s, 1 the
                                            A72s; -1 */
     uint16_t ma_per_core;
 } fo_rails[20] = {
-    { "VDD_0V75_S3",         50000,  750,  40, -1,   0 },
-    { "VCC3V3_CONTROL",      10000, 3300,  60, -1,   0 },
-    { "VDD0V85_DDR_S0",      20000,  850, 120, -1,   0 },
-    { "VCC_3V3_S3",          10000, 3300,  90, -1,   0 },
-    { "VDDQ0V51_DDR_S0",     20000,  510,  90, -1,   0 },
-    { "VDD0V75_NPU_S0",      10000,  750,   5, -1,   0 },
-    { "VDD0V75_GPU_S0",      20000,  750,  40, -1,   0 },
-    { "VDD0V75_LOGIC_S0",    20000,  750, 280, -1,   0 },
-    { "VDD0V75_CPU_BIG_S0",  10000,  750,  60,  1, 350 },
-    { "VDDA_1V2_S0",         50000, 1200,   8, -1,   0 },
-    { "VCCA_1V8_S0",         20000, 1800,  25, -1,   0 },
-    { "VDD0V75_CPU_LIT_S0",  10000,  750,  40,  0, 120 },
-    { "VDDA_0V75_S0",        50000,  750,  15, -1,   0 },
-    { "VDDA_0V85_S0",        20000,  850,  25, -1,   0 },
-    { "VDDA0V75_HDMI_S0",    20000,  750,   4, -1,   0 },
-    { "VDDA0V85_DDR_PLL_S0", 50000,  850,   3, -1,   0 },
-    { "VCCA_3V3_S0",         20000, 3300,  15, -1,   0 },
-    { "VCCIO_3V3_SD_S0",     50000, 3300,  20, -1,   0 },
-    { "VDD2_1V05_DDR_S3",    20000, 1050, 180, -1,   0 },
-    { "VCC_1V8_S3",          20000, 1800,  70, -1,   0 },
+    { "VDD_0V75_S3",         50000, RK806_NLDO(1),  0,  748,    -2000, -1 },
+    { "VCC3V3_CONTROL",      10000, -1,             0, 3330,    41000, -1 },
+    { "VDD0V85_DDR_S0",      20000, RK806_DCDC(10), 0,  857,  -250000, -1 },
+    { "VCC_3V3_S3",          10000, RK806_DCDC(4),  0, 3290,   274000, -1 },
+    { "VDDQ0V51_DDR_S0",     20000, RK806_DCDC(6),  0,  507,    17000, -1 },
+    { "VDD0V75_NPU_S0",      10000, RK806_DCDC(2),  1,    0,     5000, -1 },
+    { "VDD0V75_GPU_S0",      20000, RK806_DCDC(5),  0,  753,    -9000, -1 },
+    { "VDD0V75_LOGIC_S0",    20000, RK806_DCDC(7),  0,  758,  -140000, -1 },
+    { "VDD0V75_CPU_BIG_S0",  10000, RK806_DCDC(1),  1,    0,   118000,  1,
+      350 },
+    { "VDDA_1V2_S0",         50000, RK806_PLDO(3),  0, 1190,      540, -1 },
+    { "VCCA_1V8_S0",         20000, RK806_PLDO(1),  0, 1800,   109000, -1 },
+    { "VDD0V75_CPU_LIT_S0",  10000, RK806_DCDC(3),  1,    0,   -95000,  0,
+      120 },
+    { "VDDA_0V75_S0",        50000, RK806_NLDO(5),  0,  752,   -13000, -1 },
+    { "VDDA_0V85_S0",        20000, RK806_NLDO(4),  0,  844,  -241000, -1 },
+    { "VDDA0V75_HDMI_S0",    20000, RK806_NLDO(3),  0,  833,     4000, -1 },
+    { "VDDA0V85_DDR_PLL_S0", 50000, RK806_NLDO(2),  0,  848,     6000, -1 },
+    { "VCCA_3V3_S0",         20000, RK806_PLDO(4),  0, 3290,    -2000, -1 },
+    { "VCCIO_3V3_SD_S0",     50000, RK806_PLDO(5),  1,    0,        0, -1 },
+    { "VDD2_1V05_DDR_S3",    20000, RK806_DCDC(9),  0, 1050,    58000, -1 },
+    { "VCC_1V8_S3",          20000, RK806_DCDC(8),  0, 1780,   262000, -1 },
 };
-#define FO_RAIL_CONTROL 1                       /* VCC3V3_CONTROL */
 
 static void flipper_one_rail(void *opaque, int rail, int32_t *mv,
                              int32_t *ua)
 {
     FlipperOneState *s = opaque;
-    int ma = fo_rails[rail].ma;
-
     int c = fo_rails[rail].cluster;
+    int reg = fo_rails[rail].reg;
+    int uv = reg < 0 ? fo_rails[rail].mv * 1000 : 0;
     double core_ma = 0;
 
     *mv = *ua = 0;
-    if (s->off || (rail != FO_RAIL_CONTROL && !s->rk_on)) {
+    if (s->off || (reg >= 0 && !s->rk_on)) {
         return;
     }
-    *mv = fo_rails[rail].mv;
+    if (reg >= 0 && !(uv = rk806_output_uv(s->pmic, reg))) {
+        return;                                 /* (its regulator is off) */
+    }
+    *mv = fo_rails[rail].vsel ? uv / 1000 : fo_rails[rail].mv;
     if (c >= 0) {
         for (int i = 0; i < 4; i++) {
             if (!qatomic_read(&CPU(&s->rk3576.cpu[c * 4 + i])->halted)) {
@@ -660,9 +682,9 @@ static void flipper_one_rail(void *opaque, int rail, int32_t *mv,
             }
         }
         core_ma *= rk3576_cluster_current(&s->rk3576, c);
-        *mv = rk3576_cluster_mv(&s->rk3576, c);
     }
-    *ua = ma * 1000 + (int32_t)(core_ma * 1000 + 0.5);
+    *ua = fo_rails[rail].ua + (fo_rails[rail].ua < 0 ? -1 : 1) *
+                              (int32_t)(core_ma * 1000 + 0.5);
 }
 
 /* the main board's bus: the MCU's PIO I2C, and the RK3576's I2C2 */
@@ -1900,7 +1922,8 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
                                     qemu_allocate_irq(flipper_one_phy_int,
                                                       s, i));
     }
-    i2c_slave_create_simple(rk3576_i2c_bus(&s->rk3576, 1), "rk806", 0x23);
+    s->pmic = i2c_slave_create_simple(rk3576_i2c_bus(&s->rk3576, 1), "rk806",
+                                      0x23);
     i2c_slave_create_simple(rk3576_i2c_bus(&s->rk3576, 8), "hym8563", 0x51);
     /* the audio codec on I2C6, on SAI2's I2S link: -global
      * nau8822.audiodev=ID for where its sound goes, -global

@@ -16,7 +16,12 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   Flipper's screen (its frames over the display SPI, through the MCU), and
   a key pressed on the panel reaches it, through the MCU and the I2C link;
 - Linux reads the main board's chips over the bus it shares with the MCU:
-  the INA219 on VSYS, the five INA4230s; its root is the microSD card; its
+  the INA219 on VSYS, the five INA4230s; as a real one reads (the sbc-bench
+  run of a rev. F0B0C1): its cores' revisions (the A72s r1p0), its OTP's
+  first bytes, the PMIC's rails as they come up, the NPU's off, and the
+  power monitors on them (the NPU's rail at 0 V, a shunt the other way
+  round reading negative, the big cores' rail at their regulator's
+  voltage); its root is the microSD card; its
   UFS comes as its maker ships it (`run --ufs-factory`: one LU, its boot
   feature off) and is provisioned as the Flipper OS installer does it
   (scripts/ufs_provision.py: the installer's configuration descriptor
@@ -870,6 +875,46 @@ def checks(check, d, out, first_boot, off, net):
     n = con.run("grep -l ina4230 /sys/class/hwmon/hwmon*/name | wc -l")
     check("... and its five INA4230s", n is not None and n[-1:] == ["5"],
           str(n))
+    # as a real one reads (the sbc-bench run of a rev. F0B0C1): its cores'
+    # revisions, its OTP's first bytes, the PMIC's rails where its tree sets
+    # no voltage, and the power monitors on them
+    midr = con.run("cat /sys/devices/system/cpu/cpu[04]/regs/identification/"
+                   "midr_el1")
+    check("its cores as the RK3576's: the A53s r0p4, the A72s r1p0",
+          midr == ["0x00000000410fd034", "0x00000000411fd080"], str(midr))
+    otp = con.run("od -An -tx1 -N10 /sys/bus/nvmem/devices/rockchip-otp0/"
+                  "nvmem")
+    check("its OTP starts as a real RK3576's: RK, 3576, 22 00 ff 00 01 01",
+          bool(otp) and otp[-1].split() == "52 4b 35 76 22 00 ff 00 01 01"
+                                            .split(), str(otp))
+    regs = con.run("cd /sys/class/regulator; for r in regulator.*; do "
+                   "case $(cat $r/name) in vdd_logic_s0|vdd_ddr_s0|"
+                   "vddq_ddr_s0|vdd2_ddr_s3|vdd_npu_s0) echo $(cat $r/name "
+                   "$r/microvolts $r/state);; esac; done | sort")
+    check("the PMIC's rails as a real one's at power-on (logic 750 mV, DDR "
+          "850, VDDQ and VDD2 750, the NPU's 750 and off)",
+          regs == ["vdd2_ddr_s3 750000 enabled", "vdd_ddr_s0 850000 enabled",
+                   "vdd_logic_s0 750000 enabled",
+                   "vdd_npu_s0 750000 disabled",
+                   "vddq_ddr_s0 750000 enabled"], str(regs))
+    # (the big cores' regulator read before and after their monitor, as
+    # cpufreq may move it between)
+    mon = con.run("m() { cat /sys/bus/i2c/devices/2-00$1/hwmon/hwmon*/$2; }; "
+                  "b=$(grep -l '^vdd_cpu_big_s0$' /sys/class/regulator/*/"
+                  "name); b=${b%/name}/microvolts; "
+                  "echo $(m 41 in1_input) $(m 41 in3_input) "
+                  "$(m 41 curr4_input) $(m 40 curr3_input) $(cat $b) "
+                  "$(m 43 in0_input) $(cat $b)")
+    w = [int(x) for x in mon[-1].split()
+         if x.lstrip("-").isdigit()] if mon else []
+    check("... and its power monitors on them: the NPU's rail off (0 V), "
+          "the logic's at 758 mV and its current negative, as on the device "
+          "(its shunt the other way round), DDR's -250 mA, the big cores' "
+          "rail at their regulator's voltage",
+          len(w) == 7 and w[0] == 0 and abs(w[1] - 758) <= 2 and w[2] < 0
+          and abs(w[3] + 250) <= 5 and
+          min(abs(w[5] - w[4] // 1000), abs(w[5] - w[6] // 1000)) <= 2,
+          str(mon))
     root = con.run("findmnt -no SOURCE /")
     check("its root is the microSD card",
           bool(root) and "mmcblk0" in root[-1], str(root))

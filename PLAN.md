@@ -68,7 +68,9 @@ screen and its CLI.
       plugged in) (2026-11-24): the self-check finds every chip; a charger to plug in
       (the window's Ctrl+U): the charger's flow, the battery charging over time, the
       USB-C chips' partner (2026-11-24); INA4230 ×5, the RK3576's rails and the control
-      board's 3.3 V (`power consumption`, 2026-11-24)
+      board's 3.3 V (`power consumption`, 2026-11-24); each rail up while its RK806
+      regulator is, and as a real one reads them: its voltages, its currents at rest,
+      eight of them negative (their shunts the other way round) (2026-12-04, log 154)
 - ☑ The backlight's PWM (2026-11-23); the WS2812 LEDs (17 on three chains, their
       supplies on the control expander, 2026-11-24); the headphone jack: its switch,
       and a headset's mic and buttons on the ADC (2026-11-24)
@@ -98,7 +100,8 @@ screen and its CLI.
 
 ## M3: the RK3576 to a shell ◐
 - ☑ The cluster: 4× Cortex-A53 and 4× Cortex-A72, GIC-400, the generic timer at 24 MHz,
-      PSCI (QEMU's, over SMC) (2026-11-24); the timer at exactly 24 MHz, where QEMU's
+      PSCI (QEMU's, over SMC) (2026-11-24); the A72s r1p0, as the RK3576's (2026-12-04,
+      log 154); the timer at exactly 24 MHz, where QEMU's
       ran 1.6 % fast (patch 0027, 2026-11-27, log 112)
 - ◐ CRU (its registers, the PLLs locked, the clocks the timer counts at), the PMU's
       power domains, the TRNG, the Rockchip timer (the broadcast clockevent), the
@@ -113,7 +116,8 @@ screen and its CLI.
       OS's initramfs, to its shell (`scripts/fetch_os.py`, `run --linux`, `console`)
       (2026-11-24)
 - ☑ The rk3x I2C (2026-11-24): the MCU's link (i2c0), the RK806 PMIC (i2c1, whose
-      regulators most of the SoC waits for), the main board's chips (i2c2, the MCU's
+      regulators most of the SoC waits for; as its power-on sequence leaves them on the
+      Flipper One, 2026-12-04, log 154), the main board's chips (i2c2, the MCU's
       main bus: HD3SS3220, INA219, INA4230 ×5, the expander, the charger and gauge),
       the HYM8563 RTC (i2c8); the GPIO banks (v2, interrupts); the main bus's
       two masters take turns, as on a busy bus (2026-11-24); the MCU's link at about
@@ -122,7 +126,8 @@ screen and its CLI.
 - ☑ SCMI (TF-A's clocks): the kernel's memory after TF-A's 2 MiB, SMCCC 1.1, the base and
       clock protocols: cpufreq on both clusters (2026-11-24)
 - ☑ Temperatures: the TSADC's six channels, warmed by the cores that run, its alarm and
-      TSHUT, and the OTP it takes its trims from (the CPU's code and ID too); what the
+      TSHUT, and the OTP it takes its trims from (the CPU's code and ID too; its first
+      bytes as a real RK3576's, log 154); what the
       cores draw follows their clocks and the OPP tables' voltages, so cpufreq's
       cooling cools; the temperature around the device from the panel link and the
       window, the battery's too (2026-11-24)

@@ -435,13 +435,11 @@ void rk_scmi_reset(RkScmi *s);
 /* SMC 0x82000010: the message in the shared memory, answered there */
 void rk_scmi_call(RkScmi *s);
 /*
- * Cluster @c (0: the A53s, 1: the A72s) at its clock now: the voltage the
- * kernel gives its rail with that clock (the OPP table's, in mV), and what
- * a running core draws against what it draws at the cluster's top clock:
- * its current, (f / f_top)(V / V_top), and its power, (f / f_top)(V /
- * V_top)^2, as for any CMOS logic
+ * Cluster @c (0: the A53s, 1: the A72s) at its clock now (the OPP table's
+ * voltage for it): what a running core draws against what it draws at the
+ * cluster's top clock: its current, (f / f_top)(V / V_top), and its power,
+ * (f / f_top)(V / V_top)^2, as for any CMOS logic
  */
-int rk3576_cluster_mv(struct RK3576State *s, int c);
 double rk3576_cluster_current(struct RK3576State *s, int c);
 double rk3576_cluster_power(struct RK3576State *s, int c);
 
@@ -596,6 +594,16 @@ void rk3576_ddr_words(RK3576State *s, uint64_t size);
 bool rk3576_ddr_geometry(uint64_t size, int *ranks, int *row, bool *row_3_4);
 /* the bus of I2C@n, for what the board has on it */
 I2CBus *rk3576_i2c_bus(RK3576State *s, int n);
+/*
+ * rk806.c, the PMIC on I2C1: what regulator @id puts out now, in µV (0
+ * while it is off). The ids are Linux's RK806_ID_*: DCDC1-10, NLDO1-5,
+ * PLDO1-6.
+ */
+#define RK806_DCDC(n)   ((n) - 1)
+#define RK806_NLDO(n)   (9 + (n))
+#define RK806_PLDO(n)   (14 + (n))
+#define RK806_NREG      21
+int rk806_output_uv(I2CSlave *pmic, int id);
 /* SAI @n (0, 2 or 6) */
 RkSaiState *rk3576_sai(RK3576State *s, int n);
 /* the UFS host's bus, for the device's logical units (ufs-lu) */
