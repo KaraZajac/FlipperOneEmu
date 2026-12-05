@@ -5464,3 +5464,19 @@ register headers.
        with a key); `led 4 0` to `3` light the Power LED red, green, blue and yellow
        through its PWMs; the chains' LEDs where the firmware puts them (BatteryWatt1
        on the panel's LED 7, UsbCharging on 11).
+
+164. **BirriaSDR's levels read at fixed gain: the Linux check's flake of log 162.** Log
+     162's first Linux check had BirriaSDR's reads at 10 and 80 MSps 6.0 and 5.0 dB
+     high, the 40 MSps one right. Those are one LNA step each in the model's table: code 1 to 2
+     is 6.0 dB at 2.4 GHz and 5.0 dB at 5 GHz, and the check's levels (-40 and -46
+     dBFS for carriers of -62 and -68 dBm) are the model's at code 1. libbirriasdr
+     runs an AGC of its own while it reads, on by default (`birriasdr_set_agc_mode`,
+     the release's header): this far below its target (an RMS of -30 to -12 dBFS) it
+     steps 6 dB every 20 ms. The check took each level from a read's first 4,096
+     samples, so whether they came before the AGC's first step was the host's timing.
+     The emulator was right and the check was not. `sdr_read.py` now sets manual mode
+     and those codes (LNA 1, filter 0, digital 0) before its reads, as an app that
+     wants calibrated levels would, and the levels no longer depend on when the samples
+     come.
+     - **Checked:** `linux_check` PASS with it on both boards (log 163's runs, 416 and
+       424 s), the three reads at their levels.

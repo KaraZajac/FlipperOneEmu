@@ -13,6 +13,11 @@ A line for each thing it finds (scripts/linux_check.py reads them):
                                     patch, and 0x84's bMaxBurst
     read MSPS MHZ STATE PACKETS DBFS...   a finite read: the firmware's state,
                                     the packets, the level at each offset asked
+                                    (at fixed gain codes, LNA 1: the library's
+                                    AGC, its default, moves them while a read
+                                    runs, 6 dB every 20 ms this far below its
+                                    target, so a level read from the first
+                                    samples would depend on when they came)
     async SAMPLES GAPS RESULT       a recovering read, cancelled
     released DRIVER NET             the Wi-Fi's driver and interface, once
                                     given back
@@ -103,6 +108,11 @@ def level(buf, n, rate, off):
     return 20 * math.log10(math.hypot(re, im) / n / 8191 + 1e-12)
 
 
+class Gain(ctypes.Structure):
+    _fields_ = [("lna", ctypes.c_uint8), ("lpf", ctypes.c_uint8),
+                ("digital", ctypes.c_uint8)]
+
+
 class Stats(ctypes.Structure):
     _fields_ = [("samples", ctypes.c_uint64), ("packets", ctypes.c_uint64),
                 ("usb_bytes", ctypes.c_uint64),
@@ -124,6 +134,12 @@ def reads(lib):
         return
     n = 65536
     buf = (ctypes.c_int16 * (2 * n))()
+    # (manual gain: the codes the library's AGC starts from, held)
+    r = lib.birriasdr_set_tuner_gain_mode(dev, 1)
+    if r == 0:
+        r = lib.birriasdr_set_gain_codes(dev, ctypes.byref(Gain(1, 0, 0)))
+    if r < 0:
+        say("gain", r, lib.birriasdr_strerror(r).decode())
     for rate, centre, offsets in READS:
         lib.birriasdr_set_sample_rate(dev, int(rate))
         lib.birriasdr_set_center_freq(dev, int(centre))
