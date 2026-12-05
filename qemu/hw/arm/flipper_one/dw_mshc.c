@@ -19,6 +19,16 @@
  * addresses. CDETECT says a card is in; the board's card-detect GPIO is
  * what the kernel looks at. The bus's timing is not modelled.
  *
+ * UHS-I, the switch to 1.8 V: a CMD11 sent with VOLT_SWITCH gives
+ * VOLT_SWITCH (RINTSTS bit 10, HTO's) with its CMD_DONE, and the card holds
+ * DAT[3:0] low, which STATUS's data_busy shows, until the card's clock
+ * starts again (an "update clock" command with CLKENA on) at 1.8 V: the
+ * board's I/O rail, as its io_mv says (or UHS_REG's VOLT_REG without one).
+ * Linux sets both the rail and VOLT_REG, U-Boot the rail alone. The phases
+ * of the RK3576's own tuning (TIMING_CON0/1 at 0x130 and 0x134, with write
+ * masks) are kept as written. PWREN let go is the card's power off: it
+ * starts again as from a power-on, at 3.3 V.
+ *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -72,6 +82,7 @@
 #define CTRL_USE_IDMAC  (1 << 25)
 
 #define CMD_START       (1u << 31)
+#define CMD_VOLT_SWITCH (1 << 28)
 #define CMD_UPD_CLK     (1 << 21)
 #define CMD_SEND_STOP   (1 << 12)
 #define CMD_DAT_WR      (1 << 10)
@@ -80,6 +91,7 @@
 #define CMD_RESP_EXP    (1 << 6)
 
 #define INT_ACD         (1 << 14)
+#define INT_VOLT_SWITCH (1 << 10)               /* (HTO's bit) */
 #define INT_RTO         (1 << 8)
 #define INT_RXDR        (1 << 5)
 #define INT_TXDR        (1 << 4)
@@ -98,6 +110,8 @@
 #define DES0_ER         (1 << 5)
 #define DES0_LD         (1 << 2)
 #define DES0_OWN        (1u << 31)
+
+#define STATUS_DATA_BUSY (1 << 9)              /* DAT0 low */
 
 #define VERID           0x5342270a
 #define HCON            (1 << 7)                /* a 32-bit FIFO, IDMAC */
@@ -220,6 +234,17 @@ static void dw_data(DwMshcState *s, bool write)
     dw_data_done(s, len);
 }
 
+/* the card's signalling as the host has it now: the board's I/O rail, or
+ * UHS_REG's VOLT_REG */
+static void dw_signal_voltage(DwMshcState *s)
+{
+    int mv = s->io_mv ? s->io_mv(s->io_opaque) : s->uhs & 1 ? 1800 : 3300;
+
+    if (mv) {
+        sdbus_set_voltage(&s->sdbus, mv);
+    }
+}
+
 static void dw_command(DwMshcState *s)
 {
     SDRequest req = { .cmd = s->cmd & 0x3f, .arg = s->cmdarg };
@@ -229,6 +254,10 @@ static void dw_command(DwMshcState *s)
     if (s->cmd & CMD_UPD_CLK) {                 /* the card's clock: no
                                                    command goes out */
         s->cmd &= ~CMD_START;
+        if (s->clkena & 1) {                    /* (it runs: the card sees
+                                                   its signalling) */
+            dw_signal_voltage(s);
+        }
         return;
     }
     n = sdbus_do_command(&s->sdbus, &req, resp, sizeof(resp));
@@ -248,6 +277,10 @@ static void dw_command(DwMshcState *s)
         }
     }
     s->rintsts |= INT_CMD_DONE;
+    if ((s->cmd & CMD_VOLT_SWITCH) && req.cmd == 11) {
+        s->rintsts |= INT_VOLT_SWITCH;          /* (the card holds its
+                                                   lines low now) */
+    }
     if (s->cmd & CMD_DAT_EXP) {
         dw_data(s, s->cmd & CMD_DAT_WR);
     }
@@ -304,7 +337,8 @@ static uint64_t dw_read(void *opaque, hwaddr off, unsigned size)
     case R_RINTSTS: return s->rintsts;
     case R_STATUS:
         words = (s->fifo_len - s->fifo_pos + 3) / 4;
-        return words << 17 | (words ? 0 : 1 << 2);
+        return words << 17 | (words ? 0 : 1 << 2) |
+               (sdbus_get_dat_lines(&s->sdbus) & 1 ? 0 : STATUS_DATA_BUSY);
     case R_FIFOTH: return s->fifoth;
     case R_CDETECT: return sdbus_get_inserted(&s->sdbus) ? 0 : 1;
     case R_WRTPRT: return 0;
@@ -341,7 +375,12 @@ static void dw_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         }
         s->ctrl = v & ~(CTRL_RESET | CTRL_FIFO_RESET | CTRL_DMA_RESET);
         break;
-    case R_PWREN: s->pwren = v; break;
+    case R_PWREN:
+        if ((s->pwren & 1) && !(v & 1)) {       /* the card's power off */
+            bus_cold_reset(BUS(&s->sdbus));
+        }
+        s->pwren = v;
+        break;
     case R_CLKDIV: s->clkdiv = v; break;
     case R_CLKSRC: s->clksrc = v; break;
     case R_CLKENA: s->clkena = v; break;
@@ -360,9 +399,9 @@ static void dw_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case R_RINTSTS: s->rintsts &= ~v; break;
     case R_FIFOTH: s->fifoth = v; break;
     case R_USRID: s->usrid = v; break;
-    case R_UHS_REG:
+    case R_UHS_REG:                             /* (the card sees it when
+                                                   its clock next starts) */
         s->uhs = v;
-        sdbus_set_voltage(&s->sdbus, v & 1 ? 1800 : 3300);
         break;
     case R_BMOD:
         if (v & BMOD_SWRESET) {

@@ -1,0 +1,186 @@
+From: FlipperOneEmu
+Subject: [PATCH] hw/sd/sd: a UHS-I card: 1.8 V signalling (CMD11) and its bus speed modes
+
+A UHS-I card switches its signalling to 1.8 V when the host asks: ACMD41
+with S18R set gets S18A in its response, then CMD11 (VOLTAGE_SWITCH),
+after which the card holds CMD and DAT[3:0] low until the host signals at
+1.8 V too. At 1.8 V it offers the bus speed modes of function group 1 a
+card at 3.3 V does not (SDR50, SDR104, DDR50), and it stays there until it
+is powered off. The tuning block (CMD19) was there, but two bytes of its
+4-bit pattern were wrong (0x0f, 0xfc at 4 and 5, where the Physical Layer
+Specification's table 4-2 and the hosts have 0xff, 0xcc: those of its
+fifth row), so a host's tuning never matched it: they are right now.
+
+A card has it with the new property "uhs" (off by default, so no card
+changes unasked): ACMD41's S18A when S18R is set and the card is not at
+1.8 V already; CMD11 in the ready state, the lines held low (dat_lines,
+cmd_line) until sd_set_voltage() is given 1.7 to 1.95 V, which a host
+calls when its signalling changes (the lines then let go, which a host
+reads as the switch done); CMD6's group 1 with SDR50, SDR104 and DDR50
+while at 1.8 V, which is also how a host tells a card still at 1.8 V from
+before (Linux's mmc_sd_card_using_v18()). A reset is a power-on: back at
+3.3 V. The state goes with a vmstate subsection while it is at 1.8 V.
+
+---
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -163,6 +163,7 @@
+     /* Static properties */
+ 
+     uint8_t spec_version;
++    bool uhs;               /* UHS-I: it can signal at 1.8 V (CMD11) */
+     uint64_t boot_part_size;
+     uint64_t rpmb_part_size;
+     BlockBackend *blk;
+@@ -222,6 +223,8 @@
+     QEMUTimer *ocr_power_timer;
+     uint8_t dat_lines;
+     bool cmd_line;
++    /* at 1.8 V since a CMD11, until it is powered off */
++    bool signal_1v8;
+     char *preset_auth_key;
+ };
+ 
+@@ -363,6 +366,17 @@
+     case 3001 ... 3600: /* SD_VOLTAGE_3_3V */
+     case 2001 ... 3000: /* SD_VOLTAGE_3_0V */
+         break;
++    case 1700 ... 1950: /* SD_VOLTAGE_1_8V: a UHS-I card's signalling */
++        if (sd->uhs) {
++            if (sd->signal_1v8) {
++                /* the host at 1.8 V too: its CMD11's switch done, CMD and
++                 * DAT[3:0] let go */
++                sd->dat_lines = 0xf;
++                sd->cmd_line = true;
++            }
++            break;
++        }
++        /* fall through */
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "SD card voltage not supported: %.3fV",
+                       millivolts / 1000.f);
+@@ -761,7 +775,7 @@
+      * See: Physical Layer Simplified Specification Version 3.01,
+      * Table 4-2.
+      */
+-    0xff, 0x0f, 0xff, 0x00,     0x0f, 0xfc, 0xc3, 0xcc,
++    0xff, 0x0f, 0xff, 0x00,     0xff, 0xcc, 0xc3, 0xcc,
+     0xc3, 0x3c, 0xcc, 0xff,     0xfe, 0xff, 0xfe, 0xef,
+     0xff, 0xdf, 0xff, 0xdd,     0xff, 0xfb, 0xff, 0xfb,
+     0xbf, 0xff, 0x7f, 0xff,     0x77, 0xf7, 0xbd, 0xef,
+@@ -982,6 +996,7 @@
+     sd->expecting_acmd = false;
+     sd->dat_lines = 0xf;
+     sd->cmd_line = true;
++    sd->signal_1v8 = false;
+     sd->multi_blk_cnt = 0;
+ }
+ 
+@@ -1043,6 +1058,26 @@
+     },
+ };
+ 
++static bool sd_uhs_vmstate_needed(void *opaque)
++{
++    SDState *sd = opaque;
++
++    return sd->signal_1v8;
++}
++
++static const VMStateDescription sd_uhs_vmstate = {
++    .name = "sd-card/uhs-state",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = sd_uhs_vmstate_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(signal_1v8, SDState),
++        VMSTATE_UINT8(dat_lines, SDState),
++        VMSTATE_BOOL(cmd_line, SDState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static bool vmstate_needed_for_rpmb(void *opaque)
+ {
+     SDState *sd = opaque;
+@@ -1152,6 +1187,7 @@
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &sd_ocr_vmstate,
++        &sd_uhs_vmstate,
+         &emmc_extcsd_vmstate,
+         &emmc_rpmb_vmstate,
+         NULL
+@@ -1562,7 +1598,12 @@
+     sd->data[10] = 0x80;    /* Supported group 2 functions */
+     sd->data[11] = 0x43;
+     sd->data[12] = 0x80;    /* Supported group 1 functions */
+-    sd->data[13] = 0x03;
++    /*
++     * SDR12 and SDR25 (high speed); SDR50, SDR104 and DDR50 too at 1.8 V,
++     * which a card at 3.3 V leaves out: by that a host tells a card still
++     * at 1.8 V from before (not powered off since)
++     */
++    sd->data[13] = sd->signal_1v8 ? 0x1f : 0x03;
+ 
+     memset(&sd->data[14], 0, 3);
+     for (i = 0; i < 6; i ++) {
+@@ -2099,6 +2140,26 @@
+                                  sizeof(sd_tuning_block_pattern4));
+ }
+ 
++/* CMD11 */
++static sd_rsp_type_t sd_cmd_VOLTAGE_SWITCH(SDState *sd, SDRequest req)
++{
++    if (!sd->uhs) {
++        return sd_cmd_optional(sd, req);
++    }
++    if (sd->state != sd_ready_state) {
++        return sd_invalid_state_for_cmd(sd, req);
++    }
++    /*
++     * At 1.8 V from now until the card is powered off. It holds CMD and
++     * DAT[3:0] low until the host signals at 1.8 V too (sd_set_voltage),
++     * which a host reads as the switch done
++     */
++    sd->signal_1v8 = true;
++    sd->dat_lines = 0;
++    sd->cmd_line = false;
++    return sd_r1;
++}
++
+ /* CMD23 */
+ static sd_rsp_type_t sd_cmd_SET_BLOCK_COUNT(SDState *sd, SDRequest req)
+ {
+@@ -2394,6 +2455,14 @@
+         }
+     }
+ 
++    /*
++     * UHS-I: the switch to 1.8 V accepted (S18A) when the host asks for it
++     * (S18R), and the card is not at 1.8 V already
++     */
++    sd->ocr = FIELD_DP32(sd->ocr, OCR, ACCEPT_SWITCH_1V8,
++                         sd->uhs && !sd->signal_1v8 &&
++                         FIELD_EX32(req.arg, OCR, ACCEPT_SWITCH_1V8));
++
+     if (sd_is_spi(sd)) {
+         sd->state = sd_ready_state;
+         return sd_r1;
+@@ -3068,7 +3137,7 @@
+         [8]  = {0,  sd_bcr,  "SEND_IF_COND", sd_cmd_SEND_IF_COND},
+         [9]  = {0,  sd_ac,   "SEND_CSD", sd_cmd_SEND_CSD},
+         [10] = {0,  sd_ac,   "SEND_CID", sd_cmd_SEND_CID},
+-        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_optional},
++        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_VOLTAGE_SWITCH},
+         [12] = {0,  sd_ac,   "STOP_TRANSMISSION", sd_cmd_STOP_TRANSMISSION},
+         [13] = {0,  sd_ac,   "SEND_STATUS", sd_cmd_SEND_STATUS},
+         [15] = {0,  sd_ac,   "GO_INACTIVE_STATE", sd_cmd_GO_INACTIVE_STATE},
+@@ -3318,6 +3387,7 @@
+ static const Property sd_properties[] = {
+     DEFINE_PROP_UINT8("spec_version", SDState,
+                       spec_version, SD_PHY_SPECv3_01_VERS),
++    DEFINE_PROP_BOOL("uhs", SDState, uhs, false),
+ };
+ 
+ static const Property emmc_properties[] = {

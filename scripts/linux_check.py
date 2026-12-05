@@ -21,7 +21,8 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   first bytes, the PMIC's rails as they come up, the NPU's off, and the
   power monitors on them (the NPU's rail at 0 V, a shunt the other way
   round reading negative, the big cores' rail at their regulator's
-  voltage); its root is the microSD card; its
+  voltage); its root is the microSD card, a UHS-I card at SDR104 and 1.8 V
+  as a real one's runs (its I/O rail at 1.8 V on its monitor); its
   UFS comes as its maker ships it (`run --ufs-factory`: one LU, its boot
   feature off) and is provisioned as the Flipper OS installer does it
   (scripts/ufs_provision.py: the installer's configuration descriptor
@@ -920,6 +921,17 @@ def checks(check, d, out, first_boot, off, net):
     root = con.run("findmnt -no SOURCE /")
     check("its root is the microSD card",
           bool(root) and "mmcblk0" in root[-1], str(root))
+    # ... a UHS-I card, as a real one's runs: switched to 1.8 V (CMD11),
+    # SDR104, tuned (the RK3576's own phases), its I/O rail, the RK806's
+    # PLDO5, at 1.8 V on its power monitor (QEMU patch 0031)
+    uhs = con.run("sudo cat /sys/kernel/debug/mmc0/ios | grep -E "
+                  "'^(timing spec|signal voltage)'; cat /sys/bus/i2c/devices/"
+                  "2-0046/hwmon/hwmon*/in1_input", 60) or []
+    check("... at UHS-I's SDR104 and 1.8 V, as a real one's card runs: "
+          "its I/O rail (vccio_3v3_sd_s0) at 1.8 V",
+          len(uhs) == 3 and "sd uhs SDR104" in uhs[0] and
+          "1.80 V" in uhs[1] and uhs[2].strip().isdigit() and
+          abs(int(uhs[2]) - 1800) <= 2, str(uhs))
     # its UFS: by LUN (the disks' names follow the SCSI scan), its 512-byte
     # sectors and its unit descriptor's boot LU; the device's bBootEnable,
     # and its bBootLunEn. As its maker ships it (run --ufs-factory): one LU,

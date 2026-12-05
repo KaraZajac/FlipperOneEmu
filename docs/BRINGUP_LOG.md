@@ -5044,3 +5044,45 @@ register headers.
        (419 s) on build 2512 with it; `--uboot` PASS (346 s), its boot menu noted as
        OS-12's, entry 7 booted from U-Boot's shell, and again after the reboot. No model
        change, no QEMU rebuild.
+
+156. **The microSD card at UHS-I: SDR104 at 1.8 V, as a real one's runs.** The real unit's
+     card I/O rail reads 1.80 V (`vccio_3v3_sd_s0`, sbc-bench; log 154): its card runs at
+     UHS-I, and Flipper's device tree asks for it (`sd-uhs-sdr104`, max 200 MHz). The
+     emulated card stayed at high speed and 3.3 V: QEMU's card had no CMD11 and never said
+     it could switch, so Linux never tried.
+     - **The card (QEMU patch 0031, `hw/sd/sd.c`)**, with a property of its own, `uhs`
+       (off by default: no other card changes): ACMD41 with S18R set answers S18A, then
+       CMD11 (VOLTAGE_SWITCH) in the ready state switches its signalling to 1.8 V, and it
+       holds CMD and DAT[3:0] low until the host signals at 1.8 V too (the switch done).
+       At 1.8 V its CMD6 offers what a card at 3.3 V leaves out (SDR50, SDR104, DDR50),
+       which is also how a host tells a card still at 1.8 V from before; it stays there
+       until it is powered off. Its state goes into a vmstate subsection while at 1.8 V.
+     - **A bug of QEMU's, found on the way:** its tuning block (CMD19) had two bytes of
+       its 4-bit pattern wrong (0x0f, 0xfc at 4 and 5, the fifth row's, where the
+       Physical Layer Specification's table 4-2 and Linux have 0xff, 0xcc). Every tuning
+       failed ("All phases bad!", "tuning execution failed: -5"), and so did the card's
+       start at SDR104: Linux tries four times and gives up, so the root never came.
+       Corrected in the patch.
+     - **The host (`dw_mshc.c`):** a CMD11 sent with VOLT_SWITCH gives VOLT_SWITCH
+       (RINTSTS bit 10, HTO's) with its CMD_DONE, as Linux's dw_mmc and U-Boot's wait for;
+       STATUS's data_busy is the card's DAT0, low while it holds it; and when the card's
+       clock starts again (an "update clock" command with CLKENA on) it sees the board's
+       I/O rail: the RK806's PLDO5 (`vccio_3v3_sd_s0`), through `io_mv` from the board.
+       Linux sets the rail and UHS_REG's VOLT_REG, U-Boot the rail alone, so the rail is
+       what the card answers. PWREN let go is the card's power off: it starts again at
+       3.3 V. The RK3576's own tuning phases (TIMING_CON0/1) were kept already.
+     - **In Linux:** "new UHS-I speed SDR104 SDHC card", tuned ("All phases work, using
+       default phase 0"), at 198 MHz (the CRU's 200 MHz request), `ios` timing 6 (sd uhs
+       SDR104) and signal voltage 1.80 V; the regulator at 1.8 V, and its power monitor
+       (0x46's second channel) at 1800 mV, as the real unit's 1.80 V. So the power
+       monitors' one difference from the real unit's readings left is the GPU's rail
+       (the GPU is not modelled).
+     - **U-Boot** (2027.01-rc3) stays at high speed and 3.3 V, as before (`mmc info`:
+       "SD High Speed (50MHz)", the rail 3.3 V): it is built with UHS's modes, but its
+       Rockchip DesignWare driver gives its host high speed alone (it does not read the
+       tree's `sd-uhs-sdr104`). A reboot (the RK3576 restarted, its card with it) comes
+       back at 3.3 V for U-Boot, and Linux switches again.
+     - **Checked.** `linux_check` PASS (413 s), a check of the card new: `ios`'s SDR104 and
+       1.80 V, the rail's monitor at 1800 mV; `--uboot` PASS (316 s), `--maskrom` PASS
+       (15 s), `smoke_test` PASS (42 s). QEMU patch 0031 (existing checkouts re-run
+       `scripts/setup_qemu.sh`); next patch 0032.

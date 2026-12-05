@@ -160,6 +160,10 @@ struct DwMshcState {
     uint8_t fifo[4096];                 /* the driver's few bytes */
     uint32_t fifo_len, fifo_pos;
     uint32_t writing;                   /* ... a write's, to come */
+    /* the board's I/O rail for the card, in mV (0: off); without it,
+     * UHS_REG's VOLT_REG says */
+    int (*io_mv)(void *opaque);
+    void *io_opaque;
 };
 
 SDBus *dw_mshc_bus(DwMshcState *s);

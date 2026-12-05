@@ -152,7 +152,9 @@ screen and its CLI.
       its boot feature off) that the installer provisions, its own "Reprovision UFS":
       the configuration descriptor written, applied at fDeviceInit, its LUs carved anew
       (each LU's drive sized to its allocation units), kept in the device's own state
-      (patch 0030, 2026-11-28, log 124)
+      (patch 0030, 2026-11-28, log 124); the card a UHS-I one, as a real one's runs:
+      switched to 1.8 V (CMD11), SDR104, tuned with the RK3576's own phases, its I/O
+      rail at 1.8 V (patch 0031, 2026-12-04, log 156)
 - ☑ The models as the campaign sells them (its update of 2026-11-30): 4 GB of LPDDR5
       and a 64 GB UFS, 8 GB, or 16 GB and a 128 GB UFS (`run --memory 8|16`, a device's
       own, `devices/NAME/model.json`); the DDR blob's words LPDDR5 on two 16-bit

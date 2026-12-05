@@ -112,9 +112,9 @@ shows of the hardware:
 
 The emulator reads as this unit does (BRINGUP_LOG 154): the cores' revisions, the OTP's
 first bytes (its ID is the emulator's own), the PMIC's rails, and the power monitors'
-voltages and currents at rest, the negative ones too. Two rails differ, from what the
-emulator does not model: the GPU's is off (Panfrost lets it go when the GPU does not
-answer), and the card's I/O rail stays at 3.3 V (the emulated card does not run at UHS).
+voltages and currents at rest, the negative ones too; the microSD card at UHS-I's SDR104,
+its I/O rail at 1.8 V (log 156). One rail differs, from what the emulator does not model:
+the GPU's is off (Panfrost lets it go when the GPU does not answer).
 
 The same update describes the software: FlipCTL draws each frame on the CPU into a
 256×144 buffer of 8-bit grey and hands it to the kernel through DRM/KMS, whose display

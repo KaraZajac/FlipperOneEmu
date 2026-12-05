@@ -687,6 +687,15 @@ static void flipper_one_rail(void *opaque, int rail, int32_t *mv,
                               (int32_t)(core_ma * 1000 + 0.5);
 }
 
+/* the microSD card's I/O rail: the RK806's PLDO5 (vccio_3v3_sd_s0), 3.3 V
+ * or, for a card at UHS, 1.8 V */
+static int flipper_one_sd_io_mv(void *opaque)
+{
+    FlipperOneState *s = opaque;
+
+    return s->rk_on ? rk806_output_uv(s->pmic, RK806_PLDO(5)) / 1000 : 0;
+}
+
 /* the main board's bus: the MCU's PIO I2C, and the RK3576's I2C2 */
 static bool flipper_one_main_bus_claim(void *opaque, bool claim)
 {
@@ -1748,7 +1757,9 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
     rk3576_i2c_target(&s->rk3576, 0, &s->link);
     rp2350_i2c_target_on_release(&s->mcu, 1, flipper_one_link_release, s);
     rk3576_i2c_arbiter(&s->rk3576, 2, flipper_one_main_bus_claim, s);
-    /* a microSD card (-drive if=sd): its detect switch, GPIO0_A7, low */
+    /* a microSD card (-drive if=sd): its detect switch, GPIO0_A7, low; a
+     * UHS-I card, as a real one's runs (SDR104 at 1.8 V), its I/O rail the
+     * RK806's PLDO5 */
     {
         DriveInfo *di = drive_get(IF_SD, 0, 0);
 
@@ -1757,6 +1768,9 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
 
             qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
                                     &error_fatal);
+            qdev_prop_set_bit(card, "uhs", true);
+            s->rk3576.sdmmc.io_mv = flipper_one_sd_io_mv;
+            s->rk3576.sdmmc.io_opaque = s;
             qdev_realize_and_unref(card,
                                    BUS(dw_mshc_bus(&s->rk3576.sdmmc)),
                                    &error_fatal);
