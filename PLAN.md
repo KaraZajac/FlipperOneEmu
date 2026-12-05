@@ -398,8 +398,9 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       interfaces (DIAG, NMEA, two AT, QMI on 4: `wwu1u4i4`); Quectel's AT commands,
       as ModemManager and an app use them; GNSS: started by ModemManager's
       gps-unmanaged, its NMEA on `ttyUSB1`, a fix where `--gnss` puts it
-      (2026-11-28, log 134). Not yet: SMS (QMI's WMS, AT's +CMGS ...), W_DISABLE1#'s
-      airplane mode
+      (2026-11-28, log 134); W_DISABLE1#'s airplane mode, as Linux's rfkill drives
+      it and Quectel's "airplanecontrol" has it (2026-12-05, log 167). Not yet:
+      SMS (QMI's WMS, AT's +CMGS ...)
 - ◐ A detector of cell-site simulators, as EFF's Rayhunter is, with what the Flipper
       has of its modem besides (research: 2026-11-29). Its DIAG (`ttyUSB0`) as the
       module's firmware serves it: Qualcomm's framing, its version, build, log masks,

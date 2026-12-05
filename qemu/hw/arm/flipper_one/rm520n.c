@@ -26,7 +26,8 @@
  *
  * The M.2 slot's power and reset are the board's (FULL_CARD_POWER_OFF#
  * and RESET#, which Linux's tree holds released): the modem is on USB
- * while both are.
+ * while both are. So are W_DISABLE1#, airplane mode while low (Linux's
+ * rfkill "M.2 WWAN"), and W_DISABLE2#, its GNSS off while low.
  *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
@@ -86,6 +87,7 @@ enum {
 #define QMI_ERR_SIM_FILE_NOT_FOUND 0x0050
 #define QMI_ERR_CALL_FAILED     0x000e
 #define QMI_ERR_OUT_OF_CALL     0x000f
+#define QMI_ERR_HW_RESTRICTED   0x0053
 #define DOWN_MAX        256             /* packets for the host, at most */
 #define CALL_MTU        1500
 
@@ -161,7 +163,10 @@ struct RM520NState {
     int notify;                         /* RESPONSE_AVAILABLE owed */
     uint8_t next_cid[256];              /* each service's last client ID */
     uint8_t nas_ind[256];               /* each NAS client's NAS_IND_* */
+    bool dms_mode_ind[256];             /* each DMS client told its mode */
     uint8_t opmode;                     /* DMS's operating mode */
+    bool w_disable1;                    /* W_DISABLE1# active (low) */
+    uint8_t airplane_ctl;               /* AT+QCFG="airplanecontrol" */
     uint32_t link_layer;                /* WDA's: 1 802.3, 2 raw IP */
 
     /* its data */
@@ -480,6 +485,9 @@ static void qmi_ctl(RM520NState *s, uint8_t tid, uint16_t msg,
         if (v[0] == SVC_NAS) {
             s->nas_ind[b[1]] = 0;
         }
+        if (v[0] == SVC_DMS) {
+            s->dms_mode_ind[b[1]] = false;
+        }
         tlv(&q, 0x01, b, 2);
         qmi_answer(s, SVC_CTL, 0, tid, msg, QMI_ERR_NONE, &q);
         break;
@@ -494,6 +502,9 @@ static void qmi_ctl(RM520NState *s, uint8_t tid, uint16_t msg,
         }
         if (v[0] == SVC_NAS) {
             s->nas_ind[v[1]] = 0;
+        }
+        if (v[0] == SVC_DMS) {
+            s->dms_mode_ind[v[1]] = false;
         }
         tlv(&q, 0x01, v, 2);
         qmi_answer(s, SVC_CTL, 0, tid, msg, QMI_ERR_NONE, &q);
@@ -526,6 +537,65 @@ static void wds_drop(RM520NState *s, uint16_t why)
     tlv(&q, 0x01, st, 2);
     tlv_u16(&q, 0x10, why);
     qmi_send(s, SVC_WDS, s->call_cid, 0, 0x0022, true, &q);
+}
+
+/*
+ * Airplane mode by W_DISABLE1# (the M.2 slot's pin 8, active low: the
+ * RM520N-GL's hardware design has it take the module into airplane mode as
+ * AT+CFUN=4 does), as Quectel's AT+QCFG="airplanecontrol" has it: with that
+ * on (1 or 2; 1 here unless told, as the RM520N's design has the pin work
+ * without a word of it, where the LTE modules' manual starts them at 0),
+ * the pin going active enters airplane mode and its going inactive leaves
+ * it, a "+QIND: airplanestatus" URC before each; while it is active
+ * AT+CFUN=1 cannot leave it, nor (with 2) QMI's Set Operating Mode. At
+ * each change of the operating mode, whatever made it: a call ends, NAS's
+ * clients that asked hear of the service gone or back, DMS's of the mode
+ * (its Event Report), after the answer to what changed it.
+ */
+static void nas_indicate(RM520NState *s);
+
+static bool rm_pin_held(RM520NState *s)
+{
+    return s->w_disable1 && s->airplane_ctl;
+}
+
+static void rm_mode_changed(RM520NState *s, uint8_t was)
+{
+    if (s->opmode == was) {
+        return;
+    }
+    if (s->opmode != 0) {                       /* (no service: no call) */
+        wds_drop(s, 3);
+    }
+    for (int cid = 1; cid < ARRAY_SIZE(s->dms_mode_ind); cid++) {
+        if (s->dms_mode_ind[cid]) {
+            QBuf q = { .n = 0 };
+
+            tlv_u8(&q, 0x14, s->opmode);        /* Operating Mode */
+            qmi_send(s, SVC_DMS, cid, 0, 0x0001, true, &q);
+        }
+    }
+    nas_indicate(s);
+}
+
+static void at_urc(RM520NState *s, const char *urc);
+
+/* W_DISABLE1#'s level (the board's: Linux's rfkill "M.2 WWAN") */
+void rm520n_w_disable1(USBDevice *dev, bool active)
+{
+    RM520NState *s = RM520N(dev);
+    uint8_t was = s->opmode;
+
+    if (s->w_disable1 == active) {
+        return;
+    }
+    s->w_disable1 = active;
+    if (!s->airplane_ctl || !dev->attached) {
+        return;
+    }
+    at_urc(s, active ? "+QIND: airplanestatus,1" : "+QIND: airplanestatus,0");
+    s->opmode = active ? 1 : 0;                 /* low power (CFUN 4), on */
+    rm_mode_changed(s, was);
 }
 
 /* DMS: the device */
@@ -568,21 +638,37 @@ static void qmi_dms(RM520NState *s, uint8_t cid, uint16_t tid, uint16_t msg,
         tlv_str(&q, 0x11, "866758040612340");
         tlv_str(&q, 0x13, "01");
         break;
+    case 0x0001:                                /* Set Event Report: its
+                                                   operating mode's, kept;
+                                                   the rest taken */
+        v = tlv_find(t, n, 0x14, &len);
+        if (v && len >= 1) {
+            s->dms_mode_ind[cid] = v[0];
+        }
+        break;
     case 0x002d:                                /* Get Operating Mode */
         tlv_u8(&q, 0x01, s->opmode);
-        tlv_u8(&q, 0x11, 0);                    /* (not restricted) */
+        tlv_u8(&q, 0x11, rm_pin_held(s) && s->opmode != 0);    /* (the
+                                                   pin's: hardware's) */
         break;
-    case 0x002e:                                /* Set Operating Mode */
+    case 0x002e: {                              /* Set Operating Mode */
+        uint8_t was = s->opmode;
+
         v = tlv_find(t, n, 0x01, &len);
         if (!v || len < 1) {
             qmi_answer(s, SVC_DMS, cid, tid, msg, QMI_ERR_INVALID_ARG, NULL);
             return;
         }
-        s->opmode = v[0];
-        if (s->opmode != 0) {                   /* (no service: no call) */
-            wds_drop(s, 3);
+        if (v[0] == 0 && rm_pin_held(s) && s->airplane_ctl == 2) {
+            qmi_answer(s, SVC_DMS, cid, tid, msg, QMI_ERR_HW_RESTRICTED,
+                       NULL);
+            return;
         }
-        break;
+        s->opmode = v[0];
+        qmi_answer(s, SVC_DMS, cid, tid, msg, QMI_ERR_NONE, NULL);
+        rm_mode_changed(s, was);                /* (its answer first) */
+        return;
+    }
     case 0x0040:                                /* UIM Get CK Status */
         b[0] = 0;                               /* (no lock on the SIM) */
         b[1] = 0;
@@ -1464,7 +1550,8 @@ static void qmi_rx(RM520NState *s, const uint8_t *b, int n)
  * +QGMR, +CGSN, +CIMI, +QCCID), the SIM (+CPIN, +QSIMSTAT, +QSIMDET), the
  * network (+CSQ, +CREG/+CGREG/+CEREG/+C5GREG, +COPS, +QNWINFO, +QSPN,
  * +QENG="servingcell", +QRSRP, +QRSRQ, +QSINR), the radio (+CFUN, as DMS's
- * operating mode), the PDP context (+CGDCONT, +CGACT, +CGPADDR), the
+ * operating mode; +QCFG="airplanecontrol", W_DISABLE1#'s, its URC
+ * +QIND: airplanestatus), the PDP context (+CGDCONT, +CGACT, +CGPADDR), the
  * clock (+CCLK, +CTZU), the module's temperatures (+QTEMP), and GNSS
  * (+QGPS, +QGPSEND, +QGPSLOC, +QGPSCFG, +QGPSXTRA); echo as typed until
  * ATE0, ERROR or +CME ERROR (+CMEE) for the rest, each logged (no SMS over
@@ -1495,6 +1582,14 @@ static void tty_out(RM520NState *s, int port, const char *str)
         g_byte_array_remove_range(t, 0, t->len - TTY_MAX);
     }
     usb_wakeup(usb_ep_get(USB_DEVICE(s), USB_TOKEN_IN, tty_ep(port)), 0);
+}
+
+/* an unsolicited result, on the first AT port (Quectel's "usbat") */
+static void at_urc(RM520NState *s, const char *urc)
+{
+    g_autofree char *line = g_strdup_printf("\r\n%s\r\n", urc);
+
+    tty_out(s, TTY_AT1, line);
 }
 
 static void G_GNUC_PRINTF(3, 4) at_info(RM520NState *s, int port,
@@ -1615,6 +1710,7 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
     int k = port - TTY_AT1;
     char hms[16], dmy[16], plmn[16];
     const char *arg;
+    uint8_t was;
 
     *cme = -1;
     snprintf(plmn, sizeof(plmn), c->mnc_digits == 3 ? "%03u%03u" : "%03u%02u",
@@ -1656,6 +1752,21 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
         at_info(s, port, "+QSIMSTAT: 1,1");
     } else if (IS("+QSIMDET?")) {
         at_info(s, port, "+QSIMDET: 1,0");
+    } else if (IS("+QCFG=\"airplanecontrol\"")) {
+        at_info(s, port, "+QCFG: \"airplanecontrol\",%d,%d", s->airplane_ctl,
+                rm_pin_held(s));
+    } else if (PREFIX("+QCFG=\"airplanecontrol\",")) {
+        arg = cmd + strlen("+QCFG=\"airplanecontrol\",");
+        if (arg[0] < '0' || arg[0] > '2' || arg[1]) {
+            return false;
+        }
+        was = s->opmode;
+        s->airplane_ctl = arg[0] - '0';
+        if (rm_pin_held(s) && s->opmode == 0) {  /* (the pin low already) */
+            at_urc(s, "+QIND: airplanestatus,1");
+            s->opmode = 1;
+            rm_mode_changed(s, was);
+        }
     } else if (PREFIX("+QSIMSTAT=") || PREFIX("+QSIMDET=") ||
                PREFIX("+CREG=") || PREFIX("+CGREG=") || PREFIX("+CEREG=") ||
                PREFIX("+C5GREG=") || PREFIX("+CSCS=") || PREFIX("+CMGF=") ||
@@ -1677,10 +1788,14 @@ static bool at_command(RM520NState *s, int port, const char *cmd, int *cme)
         if (*arg != '0' && *arg != '1' && *arg != '4') {
             return false;
         }
-        s->opmode = *arg == '1' ? 0 : 1;        /* (DMS's: online, low power) */
-        if (s->opmode != 0) {                   /* (no service: no call) */
-            wds_drop(s, 3);
+        if (*arg == '1' && rm_pin_held(s)) {
+            *cme = 3;                           /* (the pin holds it: "not
+                                                   allowed") */
+            return false;
         }
+        was = s->opmode;
+        s->opmode = *arg == '1' ? 0 : 1;        /* (DMS's: online, low power) */
+        rm_mode_changed(s, was);
     } else if (IS("+CSQ")) {
         at_info(s, port, "+CSQ: %d,99", online ?
                 MAX(MIN((c->rssi + 113) / 2, 31), 0) : 99);
@@ -2361,8 +2476,9 @@ static void air_log(RM520NState *s, QDict *d)
     int n = hex ? strlen(hex) / 2 : 0;
     g_autofree uint8_t *body = NULL;
 
-    if (code < 0 || code > 0xffff || !hex || n > DIAG_FRAME_MAX - 16) {
-        return;
+    if (code < 0 || code > 0xffff || !hex || n > DIAG_FRAME_MAX - 16 ||
+        s->opmode != 0) {
+        return;                                 /* (its radio off: none) */
     }
     body = g_malloc(n + 1);
     for (int i = 0; i < n; i++) {
@@ -2616,7 +2732,9 @@ static void rm520n_handle_reset(USBDevice *dev)
     rm520n_flush(s);
     memset(s->next_cid, 0, sizeof(s->next_cid));
     memset(s->nas_ind, 0, sizeof(s->nas_ind));
-    s->opmode = 0;                              /* online */
+    memset(s->dms_mode_ind, 0, sizeof(s->dms_mode_ind));
+    s->opmode = rm_pin_held(s) ? 1 : 0;         /* online, unless W_DISABLE1#
+                                                   holds it in airplane mode */
     s->link_layer = 1;                          /* 802.3, until told */
     s->connected = false;
     s->at_len[0] = s->at_len[1] = 0;
@@ -2658,6 +2776,8 @@ static void rm520n_realize(USBDevice *dev, Error **errp)
 {
     RM520NState *s = RM520N(dev);
 
+    s->airplane_ctl = 1;                        /* (kept, as Quectel's
+                                                   configuration is) */
     s->lat = 51.47794;                          /* (Greenwich, unless told) */
     s->lon = -0.00146;
     s->alt = 46.0;

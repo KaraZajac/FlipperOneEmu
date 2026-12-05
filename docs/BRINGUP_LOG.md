@@ -5567,3 +5567,39 @@ register headers.
        at -38.3 and the cu8 one's at 5789.7 MHz at -34.4. Where the built-in 2425
        MHz carrier was is quiet (-105.1): PASS (79 s). No regression: `linux_check`
        PASS (86, 423 s), the built-in scene's reads as before.
+
+167. **The 5G module's airplane mode: W_DISABLE1#.** Flipper's tree has the M.2 slot's
+     W_DISABLE1# on the RK3576's GPIO2_B4, an rfkill of Linux's ("M.2 WWAN", not
+     blocked by default), beside W_DISABLE2# (GNSS, log 134). The model left it
+     unconnected: blocking the rfkill did nothing to the modem.
+     - **What the module does.** The RM520N-GL's hardware design (pin 8, "Airplane
+       mode control", active low) says "AT+CFUN=4 command or driving W_DISABLE1# pin
+       LOW will set the module to airplane mode". Quectel's QCFG manual (its LTE
+       modules') describes `AT+QCFG="airplanecontrol"[,<enable>]`, which answers
+       `+QCFG: "airplanecontrol",<enable>,<status>`. With it at 1 the pin's edges
+       enter and leave airplane mode, a `+QIND: airplanestatus,<status>` URC before
+       each, and AT+CFUN=1 cannot leave while the pin is active; at 2, nor can QMI.
+       That manual starts its modules at 0; the RM520N's design has the pin work
+       without a word of the setting, so 1 here unless told. The setting is kept
+       across the module's power cycles, as Quectel's configuration is.
+     - **The model** (`rm520n.c`): the pin's level (the board's GPIO2_B4) does that,
+       the mode being DMS's operating mode, AT+CFUN's. While the pin holds it, DMS's
+       Get Operating Mode answers low power with Hardware Restricted set, and Set
+       Operating Mode online is refused at 2 (libqmi's HardwareRestricted, 0x53).
+       At each change of the mode, whatever made it: a call ends, NAS's clients
+       that asked hear of the service gone or back, and DMS's clients that asked
+       get an Event Report with the mode (DMS's Set Event Report, Operating Mode
+       Reporting, now answered), after the answer to what changed it.
+       ModemManager's current code waits for that indication and treats a refused
+       Set Event Report as fatal; Flipper OS's 1.24.0 does neither. With the radio
+       off, the air's packets no longer reach DIAG.
+     - **On the device:** `rfkill block` on "M.2 WWAN" puts the module in airplane
+       mode (`+QIND: airplanestatus,1` on the AT port, `+CFUN: 4`, AT+CFUN=1 answered
+       `+CME ERROR: 3`). The modem is disabled with it (ModemManager's log:
+       disabling, disabled, power low; its signal 0), and `qmicli
+       --dms-get-operating-mode` says low-power, HW restricted yes. Unblocked, it is online and registered again in
+       2 s.
+     - **Checked.** `linux_check --uboot`, which runs the modem, has a new check
+       (the rfkill blocked: DMS's low power, hardware restricted, the modem off the
+       network; unblocked: online, registered): PASS on both boards (27; F0B0C1
+       327 s, F0B1C2 329 s), its DIAG checks (Rayhunter's) among them.

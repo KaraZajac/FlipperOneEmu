@@ -1035,6 +1035,14 @@ static void flipper_one_rk_gpio(void *opaque, int bank, int pin, bool level)
         }
         return;
     }
+    if (bank == 2 && pin == 12) {               /* GPIO2_B4: W_DISABLE1#
+                                                   (rfkill's "M.2 WWAN"):
+                                                   airplane mode, low */
+        if (s->rm520n) {
+            rm520n_w_disable1(s->rm520n, !level);
+        }
+        return;
+    }
     if ((bank == 0 && pin == 9) || (bank == 2 && pin == 11) ||
         (bank == 3 && pin == 16)) {
         /* GPIO0_B1, GPIO2_B3, GPIO3_C0: the M.2 slot's 3.3 V (vcc3v3_m2),

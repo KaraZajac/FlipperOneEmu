@@ -292,6 +292,8 @@ void mt7921_power(struct USBDevice *dev, bool on);
 #define TYPE_RM520N "rm520n"
 void rm520n_power(struct USBDevice *dev, bool on);
 void rm520n_gnss_line(struct USBDevice *dev, bool high);
+/* ... W_DISABLE1# active (low): airplane mode, as its "airplanecontrol" */
+void rm520n_w_disable1(struct USBDevice *dev, bool active);
 
 /* ------------------------------------------- the battery, as it is */
 

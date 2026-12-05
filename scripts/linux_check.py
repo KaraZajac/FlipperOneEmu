@@ -1986,6 +1986,26 @@ def uboot_checks(check, d, out, port, net):
               data == ["0", "wwu1u4i4", "1", "1", "connected",
                        "registered"],
               str(data))
+    # ... W_DISABLE1#, its airplane mode (Linux's rfkill "M.2 WWAN", the
+    # RK3576's GPIO2_B4): blocked, the module in airplane mode by the pin
+    # (DMS's low power, hardware restricted) and ModemManager's modem off
+    # the network; unblocked, online and registered again
+    mode = ("sudo qmicli -d /dev/cdc-wdm0 -p --dms-get-operating-mode | "
+            "grep -o \"'[a-z-]*'\" | tr -d \"'\" | xargs; mmcli -m 0 -K | "
+            "awk -F': ' '/modem.generic.state /{print $2}'")
+    plane = con.run(
+        "R=$(rfkill list | awk -F: '/: M.2 WWAN:/{print $1; exit}'); "
+        "sudo rfkill block $R; for i in $(seq 30); do mmcli -m 0 -K | "
+        "grep -q 'modem.3gpp.registration-state *: home' || break; sleep 1; "
+        f"done; sleep 2; {mode}; sudo rfkill unblock $R; for i in "
+        "$(seq 60); do mmcli -m 0 2>/dev/null | grep -q 'state: "
+        f".*registered' && break; sleep 1; done; {mode}", 200) or []
+    check("... W_DISABLE1# (Linux's rfkill \"M.2 WWAN\"): blocked, airplane "
+          "mode by the pin (DMS: low power, hardware restricted), off the "
+          "network; unblocked, online and registered again",
+          len(plane) == 4 and plane[0] == "low-power yes" and
+          plane[1] != "registered" and plane[2] == "online no" and
+          plane[3] == "registered", str(plane))
     qmark, lmark = len(text_of(qlog)), len(text_of(linux))
     con.send("systemctl reboot")
     if menuless:                        # (its autoboot would loop: OS-12)
