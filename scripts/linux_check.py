@@ -1478,13 +1478,16 @@ def checks(check, d, out, first_boot, off, net):
               for t in temps), str(temps))
     # the SARADC: the boot strap's divider (UFS, the microSD card, USB:
     # Rockchip's config 8), BOOT1 (the MCU's PWM, its default ID: 0 V) and
-    # the board's revision (f0b0c1: 0); then BOOT1 as the MCU sets it
+    # the board's revision (f0b0c1: 0, f0b1c2: 416); then BOOT1 as the MCU
+    # sets it
     adc = ("d=$(dirname $(grep -l 2ae00000.adc /sys/bus/iio/devices/*/name))"
            "; for c in 0 1 2; do cat $d/in_voltage${c}_raw; done")
     codes = [c.strip() for c in con.run(adc) or []]
+    rev = st.board_of(d)
+    rev_code = "416" if rev == "f0b1c2" else "0"
     check("the SARADC: the boot strap (2862: UFS, SD, USB), BOOT1 (0) and "
-          "the board's revision (0: f0b0c1)", codes == ["2862", "0", "0"],
-          str(codes))
+          f"the board's revision ({rev_code}: {rev})",
+          codes == ["2862", "0", rev_code], str(codes))
     st.cli(d, "saradc set_id 6", r"SARADC ID set to", 10)
     codes = [c.strip() for c in con.run(adc) or []]
     check("... BOOT1 as the MCU sets it (saradc set_id 6: 2048)",
@@ -1789,7 +1792,8 @@ def uboot_checks(check, d, out, port, net):
           wait_text(qlog, r"the RK3576 starts", 20), text_of(qlog)[-300:])
     check("U-Boot starts on the board's revision, with the DDR blob's word "
           f"on the DRAM ({MEMORY_GB} GiB)",
-          wait_text(linux, r"Model: Flipper One rev\. F0B0C1", 120) and
+          wait_text(linux, r"Model: Flipper One rev\. " +
+                    st.board_of(d).upper(), 120) and
           wait_text(linux, rf"DRAM:\s+{MEMORY_GB} GiB", 30))
     before = panel.screen()
     seq = uboot_listed(linux, want, 0)
@@ -2327,6 +2331,10 @@ def main():
                     help="the device's model (run --memory): 4 GB of DRAM "
                     "and a 64 GB UFS unless told, 8 GB, or 16 GB and a "
                     "128 GB UFS")
+    ap.add_argument("--board", choices=("f1", "f2"),
+                    help="the board (run --board): f1, rev. F0B0C1 (the "
+                    "default), or f2, rev. F0B1C2, each with the newest MCU "
+                    "firmware for it")
     args = ap.parse_args()
     global MEMORY_GB, UFS_GB
     MEMORY_GB, UFS_GB = args.memory, MODELS[args.memory]
@@ -2386,6 +2394,8 @@ def main():
         run = [sys.executable, str(st.LAUNCHER), "run", "-n", name,
                "--detach", "--uboot", "--usbip", str(port)]
     run += ["--memory", str(args.memory)]
+    if args.board:
+        run += ["--board", args.board]
     if subprocess.run(run).returncode:
         sys.exit("the device did not start")
     lan_host = web = air = None

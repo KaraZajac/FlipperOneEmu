@@ -63,7 +63,8 @@ screen and its CLI.
 - ◐ The main bus (PIO I2C, decoded from GPIO22/23's levels, 2026-11-24): PCAL6416 (rails,
       `MASKROM_EN`; the firmware powers the Linux side and shows "CPU not responding",
       2026-11-24), BQ28Z620 (the gauge: a battery at 80 %, `battery=N`; 3100 mAh,
-      the tree's, 2026-11-27), BQ25792 (the charger, no USB input yet), INA219
+      the tree's, 2026-11-27), BQ25792 (the charger, no USB input yet; F0B1C2's
+      a BQ25798), INA219
       (VSYS), FUSB302 and HD3SS3220 (USB-C, nothing
       plugged in) (2026-11-24): the self-check finds every chip; a charger to plug in
       (the window's Ctrl+U): the charger's flow, the battery charging over time, the
@@ -99,6 +100,13 @@ screen and its CLI.
       buttons and the touchpad, the headset, the Flipper OS menu and its Stop, a
       charger, a computer (the CLI over USB and USB/IP), an update through PICOBOOT
       and a reboot into it, `power reboot` and ship mode, BOOTSEL
+- ☑ The newer board, rev. F0B1C2, which the MCU firmware's f2 target (its default
+      build) is for: its MCU lines (CPU_INT, the jack, the log UART), its backlight (an
+      STI9287CA on GPIO13), its RGB Power LED and the WS2812s' boost, its trackpad
+      turned half round, a BQ25798, the INA219's 10 mΩ shunt, the FUSB302's interrupt
+      to the RK3576, the Wi-Fi's switched 3.3 V; the main expander's interrupt to the
+      RK3576 on both boards; `run --board f2` (2026-12-05, log 163). Not yet: its SIM
+      card's detect and select
 
 ## M3: the RK3576 to a shell ◐
 - ☑ The cluster: 4× Cortex-A53 and 4× Cortex-A72, GIC-400, the generic timer at 24 MHz,

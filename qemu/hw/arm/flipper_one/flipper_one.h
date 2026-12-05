@@ -211,12 +211,14 @@ typedef struct FoLedChain {
 
 typedef struct FoLeds {
     FlipperOnePanelState *panel;
+    bool c2;                            /* the F0B1C2 board's chains */
     FoLedChain chain[FO_LED_CHAINS];
 } FoLeds;
 
-/* ws2812.c: the chains on GPIO29-31; a chain's supply, on or off */
+/* ws2812.c: the chains on GPIO29-31 (@c2: the F0B1C2 board's); a chain's
+ * supply, on or off */
 void fo_leds_init(FoLeds *l, struct RP2350State *soc,
-                  FlipperOnePanelState *panel);
+                  FlipperOnePanelState *panel, bool c2);
 void fo_leds_power(FoLeds *l, int chain, bool on);
 
 /* ------------------------------------------------- the control bus */

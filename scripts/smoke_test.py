@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Headless smoke test: does the MCU firmware boot and work in FlipperOneEmu?
 
-    scripts/smoke_test.py [--keep] [--out DIR] [--uf2 FILE]
+    scripts/smoke_test.py [--keep] [--out DIR] [--uf2 FILE | --board f2]
 
 Boots a throwaway device, devices/smoke-PID (removed at the end unless
 --keep), and checks it through its sockets, as a program would:
@@ -81,7 +81,7 @@ KNOWN_ERRORS = re.compile(r"USB white label is not valid|"
                           r"Failed to read \w+ from NVM, defaulting|"
                           r"but self_check is already running")
 CHIPS = {
-    "charger (BQ25792)": "BQ2579X device ready at address 0x6B",
+    "charger (BQ2579x)": "BQ2579X device ready at address 0x6B",
     "USB-C PD (FUSB302)": "FUSB302 device ready at address 0x22",
     "touchpad (IQS7211E)": "IQS7211E device ready at address 0x56",
     "current meter (INA219)": "INA219 device ready at address 0x45",
@@ -326,6 +326,10 @@ def main():
                     "(default: a new folder in the system's temp)")
     ap.add_argument("--uf2", help="the MCU firmware (default: the newest "
                     "recovery .uf2 fetched)")
+    ap.add_argument("--board", choices=("f1", "f2"),
+                    help="the board (run --board): f1, rev. F0B0C1 (the "
+                    "default), or f2, rev. F0B1C2, each with the newest MCU "
+                    "firmware for it")
     ap.add_argument("--gdb", type=int, metavar="PORT",
                     help="the device's gdb stub, for `./flipperoneemu gdb "
                     "-n smoke-PID` (the first start only)")
@@ -343,6 +347,8 @@ def main():
            "--usbip", str(port)]
     if args.uf2:
         run += ["--uf2", args.uf2]
+    elif args.board:
+        run += ["--board", args.board]
     if args.gdb:
         run += ["--gdb", str(args.gdb)]
     t0 = time.time()
@@ -407,12 +413,23 @@ def usbip_cli(port, command):
         c.close()
 
 
+def board_of(d):
+    """the device's board: the one its MCU firmware is built for (f1's
+    F0B0C1, f2's F0B1C2; the launcher's board_rev())"""
+    uf2 = json.loads((d / "firmware.json").read_text())["uf2"]
+    return "f0b1c2" if "-f2-" in pathlib.Path(uf2).name else "f0b0c1"
+
+
 def body(check, name, d, out, port):
     # -------------------------------------------------------- the log
     check("the firmware starts", wait_log(d, r"Startup complete", 30))
-    text = log_text(d)
+    # (each in its time: the USB mux's comes after "Startup complete")
     for chip, line in CHIPS.items():
-        check(f"the {chip} is found", line in text)
+        check(f"the {chip} is found", wait_log(d, re.escape(line), 5))
+    part = "BQ25798" if board_of(d) == "f0b1c2" else "BQ25792"
+    check(f"... the charger's part number: a {part}, as the board "
+          f"(rev. {board_of(d).upper()}) has it",
+          wait_log(d, f"Detected {part}, revision 1", 5))
     check("the intercom's slave mode is set up",
           wait_log(d, r"enabling I2C slave mode", 10))
     check("the CPU app starts (the Linux side is powered)",

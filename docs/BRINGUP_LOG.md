@@ -5393,3 +5393,74 @@ register headers.
        of its program's own calibration, by the look of it, which the BT air does not
        touch (the model without the chardev only keeps what the host sets). Not seen
        before in the log, not again on the re-run: open, to look at with item 3.
+
+163. **The newer board, rev. F0B1C2: the one the MCU firmware is built for by
+     default.** The firmware has two targets, f1 and f2 (`targets/`, f2 its default
+     build), and Flipper OS two trees, rev. F0B0C1 and rev. F0B1C2. The machine knew
+     the second only by its SARADC code (log 86) and U-Boot's configuration; its MCU
+     wiring was f1's, so the f2 build's log went unread (its log UART had moved) and its
+     backlight stayed dark. What differs, from the firmware's pin files and its f2
+     board code, the two device trees (`rk3576-flipper-one-rev-f0b0c1/-f0b1c2.dts`)
+     and Flipper's own emulator of the MCU's board (flipperdevices'
+     flipper-one-mcu-emulator, an m33mu fork of 28 November, AGPL; its board file is
+     written from the Control A.4 and Main A.4 schematics; facts read, no code taken):
+     - **The MCU's lines:** CPU_INT on GPIO42 (was 35), the jack's switch on 45 (42),
+       the firmware's log UART on 44 (41). The screen's VCI supply is gone (the
+       TPS62868 at 0x47 on the control bus, its enable on GPIO24; the f2 build drops
+       its driver).
+     - **The backlight:** an STI9287CA, its EN/PWM on GPIO13 (100 kΩ down), on while
+       high, a PWM's share its brightness. GPIO6, which was the PWM, feeds its FB
+       (analog dimming); the firmware leaves it an input.
+     - **The Power LED, an RGB LED of its own** (common anode on 3.3 V): red through an
+       NMOS whose gate GPIO10 pulls up (27 kΩ), so lit while the pin is high or let go;
+       green on GPIO24 and blue on GPIO35, lit low; each a PWM's share. On F0B0C1 it is
+       the second WS2812 chain's first LED; on F0B1C2 that chain has six, and the
+       panel's LED 4 is the RGB LED, so the window draws both boards alike. The
+       WS2812s get a boost the MCU enables on GPIO11 (100 kΩ down), besides each
+       chain's switch on the control expander.
+     - **The trackpad** is turned half round: the f2 build sets the IQS7211E's Flip X
+       and Flip Y (TP_RX_SETTINGS 0x2B), so the board hands the chip the finger turned
+       half round and the chip's flips (modelled since log 25) turn it back.
+     - **The main board:** a BQ25798 charger (was a BQ25792; part number 011, and at
+       power-on VAC_OVP 7 V, VBUS_BACKUP 80 % and EN_IBUS_OCP as TI's datasheet
+       SLUSDV2C has them; the firmware logs "Detected BQ25798, revision 1"), the
+       INA219's shunt 10 mΩ (4 mΩ; the firmware's `furi_power_config.h` and the tree's
+       `shunt-resistor` agree), the main expander's P0_7 an output (nMUX_EN, high as
+       the firmware starts it: the upper USB-C port's VBUS off). The USB-C port's
+       FUSB302 INT_N goes to the RK3576's GPIO0_B5 (the tree's `usbc0` interrupt) and
+       the MCU's GPIO34 (47 kΩ up) besides the expander's P0_3. The MT7921's 3.3 V is
+       switched by the RK3576's GPIO2_B5 (`vcc3v3_wifi`, always on once Linux is up;
+       off until then here, its pull assumed down): the chip is on with it and PMU_EN.
+     - **Both boards:** the main expander's INT_N reaches the RK3576's GPIO2_A7 too
+       (the trees' `gpio_expander` interrupt), as it does the MCU's GPIO39: Linux's
+       expander driver had never had an interrupt. F0B0C1's tree calls its main
+       expander a TI TCA6416; the firmware's driver uses a PCAL6416's registers on
+       both boards (its latch and interrupt mask), so it stays a PCAL6416 here.
+     - **Not modelled:** F0B1C2's SIM card detect (GPIO2_B2) and select (GPIO1_C0),
+       whose sense the tree does not give; its UART1 (m1), whose other end is not
+       known.
+     - **The launcher:** the machine gets the board's revision on every start
+       (`rev=`, from the firmware the device runs: an f2 build's name says f2), where
+       only a U-Boot or installer start had it, so a direct kernel boot of an f2 device
+       had F0B1C2's tree on an F0B0C1 machine. `run --board f1|f2` makes the flash anew
+       from the newest build for that board; `status` shows the board.
+       `smoke_test.py` and `linux_check.py` take `--board`; the smoke test checks the
+       charger's part number against the board, the Linux check the SARADC's revision
+       code and U-Boot's model.
+     - **Found with it:** the HD3SS3220, which the model has on the USB-C port's plug,
+       is USB-C2's in both trees (the upper port: a host's, its SuperSpeed lanes
+       through the mux to the hub's port 3, VDD5 from `vcc5v0_device_s0`); and the
+       upper ports' power is switched on the main expander (USB-A's VBUS on P1_2, the
+       hub's 1.1 V on P1_1, F0B1C2's USB-C2 on P0_7 with the mux seeing a sink), which
+       the model does not follow yet: next.
+     - **Checked**, on each board: the smoke test PASS (68 checks, 42 s each; the
+       charger's part number now among them, and each chip's line awaited in its own
+       time: the USB mux's comes after "Startup complete", which the check had raced
+       and lost once here); `linux_check` PASS (83 checks; F0B1C2 424 s, F0B0C1 416 s)
+       and `--uboot` PASS (26; U-Boot's "Model: Flipper One rev. F0B1C2", 326 s, and
+       328 s); `wifi_air_check` PASS (126 s). By hand on F0B1C2: its log read from
+       GPIO44 ("Detected BQ25798, revision 1"); the backlight at 26 of 255 from
+       GPIO13's PWM (the firmware's default level; dark after its 10 s timeout, back
+       with a key); `led 4 0` to `3` light the Power LED red, green, blue and yellow
+       through its PWMs; the chains' LEDs where the firmware puts them (BatteryWatt1
+       on the panel's LED 7, UsbCharging on 11).

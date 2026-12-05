@@ -1,13 +1,19 @@
 /*
- * TI BQ25792: the battery's charger, on I2C
+ * TI BQ25792 and BQ25798: the battery's charger, on I2C
  *
- * The Flipper One's main bus has it at 0x6B (the firmware's driver takes a
- * BQ25792 or a BQ25798; this is a BQ25792, revision 1). Registers are a
+ * The Flipper One's main bus has it at 0x6B: a BQ25792 on the F0B0C1 board,
+ * a BQ25798 on F0B1C2 (their device trees; "bq25798"), revision 1 (the
+ * firmware's driver takes either, by its part number). Registers are a
  * byte map, read and written from the address a transfer starts at; the
  * 16-bit ones (the limits, the ADC) most significant byte first. The
  * settings start as the datasheet has them for two cells and keep what is
  * written; REG_RST puts them back, WD_RST clears itself. The status, flag
- * and ADC registers are read-only, the flags cleared by reading them.
+ * and ADC registers are read-only, the flags cleared by reading them. The
+ * BQ25798 differs where its datasheet (SLUSDV2C) has it: at power-on its
+ * VAC_OVP is 7 V (26 V after a REG_RST, the BQ25792's always), its
+ * VBUS_BACKUP 80 % of VINDPM, EN_IBUS_OCP set (PWM_FREQ, which PROG
+ * straps, 1.5 MHz as assumed); its MPPT and backup mode are kept as
+ * written and not modelled.
  *
  * Its input is VBUS (VAC1 tied to it, no ACFET): a source plugged in
  * (bq2579x_input()) is present at once, good 30 ms later, when its D+/D-
@@ -52,6 +58,7 @@
 #include "qemu/timer.h"
 #include "hw/core/irq.h"
 #include "hw/i2c/i2c.h"
+#include "hw/core/qdev-properties.h"
 #include "flipper_one.h"
 
 #define TYPE_BQ2579X "bq2579x"
@@ -60,7 +67,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Bq2579xState, BQ2579X)
 enum {
     R_VSYSMIN = 0x00, R_VREG = 0x01, R_ICHG = 0x03, R_IINDPM = 0x06,
     R_PRECHG = 0x08, R_TERMINATION = 0x09, R_RECHG = 0x0a,
-    R_CTRL0 = 0x0f, R_CTRL1 = 0x10, R_CTRL2 = 0x11, R_ICO_LIMIT = 0x19,
+    R_CTRL0 = 0x0f, R_CTRL1 = 0x10, R_CTRL2 = 0x11, R_CTRL4 = 0x13,
+    R_ICO_LIMIT = 0x19,
     R_STATUS0 = 0x1b, R_FLAG0 = 0x22, R_FLAG_END = 0x28, R_MASK0 = 0x28,
     R_IBUS = 0x31, R_IBAT = 0x33, R_VBUS = 0x35, R_VAC1 = 0x37, R_VAC2 = 0x39,
     R_VBAT = 0x3b, R_VSYS = 0x3d, R_TS = 0x3f, R_TDIE = 0x41,
@@ -114,6 +122,7 @@ struct Bq2579xState {
     I2CSlave parent_obj;
 
     FoBattery *bat;
+    bool bq25798;                   /* (property): not a BQ25792 */
     uint8_t r[R_NUM];
     uint8_t ptr;
     bool have_ptr;
@@ -132,6 +141,18 @@ struct Bq2579xState {
     void (*supply)(void *opaque, int what);
     void *supply_opaque;
 };
+
+/* the settings as at power-on (@por), or after REG_RST */
+static void bq_defaults(Bq2579xState *s, bool por)
+{
+    memcpy(s->r, bq_reset_values, sizeof(s->r));
+    if (s->bq25798) {
+        s->r[R_CTRL1] = por ? 0xb5 : 0x85;      /* VBUS_BACKUP 80 %, VAC_OVP
+                                                   7 V (26 V), WATCHDOG 40 s */
+        s->r[R_CTRL4] = 0x01;                   /* EN_IBUS_OCP */
+        s->r[R_PART] = 0x19;                    /* BQ25798, revision 1 */
+    }
+}
 
 static int bq_reg16(Bq2579xState *s, uint8_t a)
 {
@@ -355,7 +376,7 @@ static void bq_write(Bq2579xState *s, uint8_t a, uint8_t v)
         return;                                 /* ADC, part */
     }
     if (a == R_TERMINATION && (v & TERM_REG_RST)) {
-        memcpy(s->r, bq_reset_values, sizeof(s->r));
+        bq_defaults(s, false);
         timer_del(s->sdrv_timer);               /* SDRV_CTRL: 0 again */
         return;
     }
@@ -462,7 +483,7 @@ static void bq_reset(DeviceState *dev)
 {
     Bq2579xState *s = BQ2579X(dev);
 
-    memcpy(s->r, bq_reset_values, sizeof(s->r));
+    bq_defaults(s, true);
     s->ptr = 0;
     s->have_ptr = false;
     s->chg = CHG_NONE;
@@ -484,6 +505,10 @@ static void bq_init(Object *obj)
     s->sdrv_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bq_sdrv, s);
 }
 
+static const Property bq_properties[] = {
+    DEFINE_PROP_BOOL("bq25798", Bq2579xState, bq25798, false),
+};
+
 static void bq_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -493,6 +518,7 @@ static void bq_class_init(ObjectClass *klass, const void *data)
     k->recv = bq_recv;
     k->send = bq_send;
     device_class_set_legacy_reset(dc, bq_reset);
+    device_class_set_props(dc, bq_properties);
 }
 
 static const TypeInfo bq_info = {

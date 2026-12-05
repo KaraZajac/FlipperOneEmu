@@ -66,6 +66,8 @@ struct FlipperOneState {
     bool deep_idle;             /* the kernel's tree keeps its CPUs' power-
                                    down idle states (property) */
     char *rev;                  /* the board's revision (property) */
+    bool c2;                    /* ... F0B1C2 (the f2 firmware's board),
+                                   not F0B0C1 */
     char *falcon;               /* ... or a FIT for SPL's Falcon mode, as
                                    the Flipper OS installer is (property) */
     uint8_t *falcon_fit;        /* ... its bytes, read once */
@@ -104,7 +106,7 @@ struct FlipperOneState {
     FoI2cPins main_bus;         /* the main bus: a PIO program's, GPIO22/23 */
     I2CSlave *main_expander;    /* ... its PCAL6416 */
     uint16_t main_inputs;       /* ... the levels at its inputs */
-    I2CSlave *charger;          /* ... the BQ25792 */
+    I2CSlave *charger;          /* ... the BQ25792 (F0B1C2: a BQ25798) */
     I2CSlave *usb_pd;           /* ... the USB-C port's FUSB302 */
     I2CSlave *usb_mux;          /* ... and its HD3SS3220 */
     I2CSlave *pmic;             /* the RK3576's RK806, on its I2C1 */
@@ -148,6 +150,10 @@ struct FlipperOneState {
     DeviceState *usb_host;      /* the computer, for the MCU's USB */
     FoBattery battery;
     FoLeds leds;                /* the WS2812s, GPIO29-31 */
+    bool led_switch[FO_LED_CHAINS]; /* ... each chain's supply switch */
+    bool led_boost;             /* ... and their boost (F0B1C2: GPIO11) */
+    bool wifi_pmu, wifi_3v3;    /* the MT7921's PMU_EN, and its 3.3 V
+                                   (F0B1C2: switched by GPIO2_B5) */
     FoHost *host;               /* a program in the RK3576's place */
     CharFrontend log;
     CharFrontend uart4_tap;     /* (linux4.sock: UART4's line, watched) */
@@ -160,6 +166,50 @@ struct FlipperOneState {
 };
 
 #define FO_REV_DEFAULT  "f0b0c1"
+
+/*
+ * The board's two revisions: F0B0C1, and F0B1C2, whose control board the
+ * MCU firmware's f2 target is for (its default build). What differs, as
+ * the firmware's pins (targets/f1, targets/f2), Flipper OS's device trees
+ * (rk3576-flipper-one-rev-f0b0c1, -f0b1c2) and Flipper's own emulator of
+ * the MCU's board (flipper-one-mcu-emulator: its board file, from the
+ * Control A.4 and Main A.4 schematics) have it, on F0B1C2:
+ *  - the MCU's lines: CPU_INT on GPIO42 (was 35), the jack's switch on 45
+ *    (42), the firmware's log UART on 44 (41); no VCI supply for the screen
+ *    (the TPS62868 at 0x47 on the control bus, its enable on GPIO24);
+ *  - the screen's backlight: an STI9287CA, its EN/PWM on GPIO13 (100 kΩ
+ *    down): on while high, a PWM's share its brightness; GPIO6, which was
+ *    its PWM, feeds its FB (analog dimming), and the firmware leaves it an
+ *    input;
+ *  - the Power LED, an RGB LED of its own (common anode on 3.3 V): red
+ *    through an NMOS whose gate GPIO10 pulls up (27 kΩ), lit while the pin
+ *    is high or let go; green on GPIO24 and blue on GPIO35, lit low; each a
+ *    PWM's share. It was the first WS2812 of the second chain, which has
+ *    six now (the panel's LED 4 either way);
+ *  - the WS2812s' supply: a boost the MCU enables on GPIO11 (100 kΩ down),
+ *    besides each chain's switch on the control expander;
+ *  - the trackpad turned half round (the firmware flips its X and Y);
+ *  - on the main board: a BQ25798 charger (was a BQ25792), the INA219's
+ *    shunt 10 mΩ (4 mΩ), the main expander an NXP PCAL6416 (a TI TCA6416
+ *    in F0B0C1's tree; the firmware's driver uses a PCAL6416's registers
+ *    on both, and it is one here on both), its P0_7 an output (nMUX_EN:
+ *    low, the upper USB-C port's VBUS on); the USB-C port's FUSB302 INT_N
+ *    on the RK3576's GPIO0_B5 and the MCU's GPIO34 (47 kΩ up) besides the
+ *    main expander's P0_3; the MT7921's 3.3 V switched by the RK3576's
+ *    GPIO2_B5 (the tree's vcc3v3_wifi, always on once Linux is up).
+ * Not modelled: its SIM card's detect (GPIO2_B2) and select (GPIO1_C0),
+ * whose sense its tree does not give.
+ */
+#define FO_CPU_INT(s)   ((s)->c2 ? 42 : 35)
+#define FO_HP_DETECT(s) ((s)->c2 ? 45 : 42)
+#define FO_LOG_TX(s)    ((s)->c2 ? 44 : 41)
+#define FO_BL_PIN(s)    ((s)->c2 ? 13 : 6)
+#define C2_LED_RED      10
+#define C2_LED_BOOST    11
+#define C2_LED_GREEN    24
+#define C2_LED_BLUE     35
+#define C2_PD_INT       34
+#define FO_POWER_LED    4               /* the panel's LED: Power */
 
 /* its UFS: 64 GB (128 on the 16 GB model), in whole allocation units of
  * 4 MiB (15258, 30517) */
@@ -180,8 +230,10 @@ static void flipper_one_input(void *opaque)
     FlipperOnePanelState *p = s->panel;
 
     pcal6416_set_pins(s->buttons, ~p->keys & 0xffff);
-    iqs7211e_touch(s->touchpad, p->touching, p->touch_x, p->touch_y,
-                   p->touch_p);
+    /* (F0B1C2's pad is turned half round: its chip has the finger so) */
+    iqs7211e_touch(s->touchpad, p->touching,
+                   s->c2 ? 1000 - p->touch_x : p->touch_x,
+                   s->c2 ? 1000 - p->touch_y : p->touch_y, p->touch_p);
     if (p->usb != s->usb) {
         flipper_one_usb(s, p->usb);
     }
@@ -211,10 +263,11 @@ static void flipper_one_ambient(FlipperOneState *s, int dc)
 }
 
 /*
- * The 3.5 mm jack: its switch on GPIO42 (pulled high with a plug in), the
- * mic line on GPIO47 (ADC input 7). A four-pole headset's mic is biased at
- * 2.2 V through 2.2 kΩ (the firmware's figures) and loads it as 6.8 kΩ
- * (assumed): 1.66 V, above the 1.5 V the firmware takes for a mic present.
+ * The 3.5 mm jack: its switch on GPIO42 (F0B1C2: GPIO45; pulled high with a
+ * plug in), the mic line on GPIO47 (ADC input 7). A four-pole headset's mic
+ * is biased at 2.2 V through 2.2 kΩ (the firmware's figures) and loads it as
+ * 6.8 kΩ (assumed): 1.66 V, above the 1.5 V the firmware takes for a mic
+ * present.
  * A button on its cable puts its resistor across the mic, as the standard
  * has them: play 0 Ω (10, its switch and the cable's wires: the firmware
  * takes exactly nothing for no button), assistant 135 Ω, volume up 240 Ω,
@@ -238,7 +291,7 @@ static void flipper_one_headset(FlipperOneState *s, int what)
         nau8822_headset_mic(s->codec, what == FO_HEADSET_IN);
     }
     /* the switch pulls the line up, through the MCU's resets */
-    s->mcu.ext_pullup = deposit64(s->mcu.ext_pullup, 42, 1,
+    s->mcu.ext_pullup = deposit64(s->mcu.ext_pullup, FO_HP_DETECT(s), 1,
                                   what != FO_HEADSET_NONE);
     rp2350_pins_update(&s->mcu, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
@@ -270,6 +323,7 @@ static void flipper_one_usb_data(FlipperOneState *s)
  * (its PD is not written yet), so 5 V is what there is.
  */
 static void flipper_one_power(FlipperOneState *s, bool on);
+static void flipper_one_power_led(FlipperOneState *s);
 
 static void flipper_one_usb(FlipperOneState *s, int what)
 {
@@ -316,6 +370,7 @@ static void flipper_one_power(FlipperOneState *s, bool on)
             fo_leds_power(&s->leds, c, false);
         }
     }
+    flipper_one_power_led(s);
     fo_panel_power(s->panel, on);
     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 }
@@ -361,6 +416,10 @@ static void flipper_one_maskrom(void *opaque, int n, int level)
 #define MAIN_INPUTS     0x00ff      /* the main expander's pins 0-7 */
 #define MAIN_HOST_ON    ((1 << 8) | (1 << 11) | (1 << 12))  /* USB20_SEL,
                                        VCC5V0_DEV_S0_EN, VCC5V0_SYS_S5_EN */
+/* F0B1C2's: P0_7 is an output, nMUX_EN, its pull-up not fitted; high (the
+ * upper USB-C port's VBUS off) as the firmware starts it */
+#define C2_MAIN_INPUTS  0x007f
+#define C2_NMUX_EN      (1 << 7)
 
 /*
  * What the RK3576's SARADC reads, on Rockchip's ladder of eleven codes
@@ -429,8 +488,22 @@ static void flipper_one_main_input(void *opaque, int n, int level)
     pcal6416_set_pins(s->main_expander, s->main_inputs);
 }
 
+/* the FUSB302's INT_N: the main expander's P0_3; on F0B1C2 the RK3576's
+ * GPIO0_B5 (the tree's usbc0 interrupt) and the MCU's GPIO34 too */
+static void flipper_one_pd_int(void *opaque, int n, int level)
+{
+    FlipperOneState *s = opaque;
+
+    flipper_one_main_input(s, 3, level);
+    if (s->c2) {
+        rp2350_pin_drive(&s->mcu, C2_PD_INT, level ? -1 : 0);
+        rk3576_gpio_in(&s->rk3576, 0, 13, level);
+    }
+}
+
 /* the expanders' INT and the touchpad's RDY: open drain, the board's
- * pull-ups on GPIO46, GPIO39 and GPIO9 */
+ * pull-ups on GPIO46, GPIO39 and GPIO9; the main expander's goes to the
+ * RK3576's GPIO2_A7 as well (the tree's gpio_expander interrupt) */
 static void flipper_one_buttons_int(void *opaque, int n, int level)
 {
     FlipperOneState *s = opaque;
@@ -443,10 +516,9 @@ static void flipper_one_main_int(void *opaque, int n, int level)
     FlipperOneState *s = opaque;
 
     rp2350_pin_drive(&s->mcu, 39, level ? -1 : 0);
+    rk3576_gpio_in(&s->rk3576, 2, 7, level);
 }
 
-/* CPU_INT (GPIO35, open drain, the board's pull-up): the RK3576's GPIO2_A6,
- * and the host link */
 /* the LoRa module's RP2350 and its SX1262: NSS (GP3) and NRESET (GP15)
  * the radio's inputs, BUSY (GP2) and DIO1 (GP20) the RP2350's */
 static void lora_nss(void *opaque, int pin, bool level, int64_t when_ns)
@@ -478,6 +550,8 @@ static void lora_dio1(void *opaque, int n, int level)
     rp2350_pin_drive(&s->lora_mcu, 20, level);
 }
 
+/* CPU_INT (GPIO35, F0B1C2's GPIO42; open drain, the board's pull-up): the
+ * RK3576's GPIO2_A6, and the host link */
 static void flipper_one_cpu_int(void *opaque, int pin, bool level,
                                 int64_t when_ns)
 {
@@ -487,12 +561,67 @@ static void flipper_one_cpu_int(void *opaque, int pin, bool level,
     fo_host_int(s->host, level);
 }
 
-/* the LED chains' supplies: the control expander's pins 15, 14, 13 */
+/* the LED chains' supplies: the control expander's pins 15, 14, 13; on
+ * F0B1C2 through the boost GPIO11 enables */
+static void flipper_one_leds_supply(FlipperOneState *s)
+{
+    for (int c = 0; c < FO_LED_CHAINS; c++) {
+        fo_leds_power(&s->leds, c,
+                      s->led_switch[c] && (s->led_boost || !s->c2));
+    }
+}
+
 static void flipper_one_led_power(void *opaque, int chain, int level)
 {
     FlipperOneState *s = opaque;
 
-    fo_leds_power(&s->leds, chain, level);
+    s->led_switch[chain] = level;
+    flipper_one_leds_supply(s);
+}
+
+static void flipper_one_led_boost(void *opaque, int pin, bool level,
+                                  int64_t when_ns)
+{
+    FlipperOneState *s = opaque;
+
+    s->led_boost = level;
+    flipper_one_leds_supply(s);
+}
+
+/* a pin's share of the time high, 0 ... 65535: its PWM's, or its level */
+static int flipper_one_pin_share(FlipperOneState *s, int pin)
+{
+    int duty = rp2350_pwm_duty(&s->mcu, pin);
+
+    return duty >= 0 ? duty : (s->mcu.pin_level >> pin) & 1 ? 65535 : 0;
+}
+
+/* F0B1C2's Power LED (the panel's LED 4): red while GPIO10 is high or let
+ * go (its gate's pull-up), green while GPIO24 is low, blue while GPIO35 is,
+ * each its share of the time; dark without the board's supply */
+static void flipper_one_power_led(FlipperOneState *s)
+{
+    int r, g, b;
+
+    if (!s->c2) {
+        return;
+    }
+    if (s->off) {
+        fo_panel_led(s->panel, FO_POWER_LED, 0);
+        return;
+    }
+    r = flipper_one_pin_share(s, C2_LED_RED);
+    g = 65535 - flipper_one_pin_share(s, C2_LED_GREEN);
+    b = 65535 - flipper_one_pin_share(s, C2_LED_BLUE);
+    fo_panel_led(s->panel, FO_POWER_LED,
+                 (r * 255 + 32767) / 65535 << 16 |
+                 (g * 255 + 32767) / 65535 << 8 | (b * 255 + 32767) / 65535);
+}
+
+static void flipper_one_power_led_pin(void *opaque, int pin, bool level,
+                                      int64_t when_ns)
+{
+    flipper_one_power_led(opaque);
 }
 
 /*
@@ -586,16 +715,23 @@ static void flipper_one_haptic(void *opaque, int n, int level)
     fo_panel_haptic(s->panel, level);
 }
 
-/* the screen's backlight: GPIO6's PWM (or its level, as a plain pin) */
-static void flipper_one_backlight(void *opaque)
+/* the screen's backlight: GPIO6's PWM, or its level as a plain pin (F0B1C2:
+ * the STI9287CA's EN/PWM, GPIO13: on while high, a PWM's share its
+ * brightness, its 100 kΩ pull-down keeping it off); and F0B1C2's Power
+ * LED, on PWMs too */
+static void flipper_one_pwm(void *opaque)
 {
     FlipperOneState *s = opaque;
-    int duty = rp2350_pwm_duty(&s->mcu, 6);
+    int duty = s->off ? 0 : flipper_one_pin_share(s, FO_BL_PIN(s));
 
-    if (duty < 0) {
-        duty = (s->mcu.pin_level >> 6) & 1 ? 65535 : 0;
-    }
     fo_panel_backlight(s->panel, (duty * 255 + 32767) / 65535);
+    flipper_one_power_led(s);
+}
+
+static void flipper_one_backlight_pin(void *opaque, int pin, bool level,
+                                      int64_t when_ns)
+{
+    flipper_one_pwm(opaque);
 }
 
 /*
@@ -780,10 +916,17 @@ static void flipper_one_rk_gpio(void *opaque, int bank, int pin, bool level)
 {
     FlipperOneState *s = opaque;
 
-    if (bank == 1 && pin == 29) {               /* GPIO1_D5: the MT7921's
+    if ((bank == 1 && pin == 29) ||             /* GPIO1_D5: the MT7921's
                                                    PMU_EN (rfkill's) */
+        (s->c2 && bank == 2 && pin == 13)) {    /* GPIO2_B5: its 3.3 V
+                                                   (F0B1C2) */
+        if (bank == 1) {
+            s->wifi_pmu = level;
+        } else {
+            s->wifi_3v3 = level;
+        }
         if (s->mt7921) {
-            mt7921_power(s->mt7921, level);
+            mt7921_power(s->mt7921, s->wifi_pmu && s->wifi_3v3);
         }
         return;
     }
@@ -1923,6 +2066,12 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
         rk3576_gpio_in(&s->rk3576, 1, 29, false);
         rk3576_gpio_in(&s->rk3576, 1, 22, true);
         rk3576_gpio_in(&s->rk3576, 1, 23, true);
+        /* F0B1C2: the MT7921's 3.3 V off until Linux drives its enable (its
+         * pull assumed down: the tree's pinctrl has none); F0B0C1's is on */
+        s->wifi_3v3 = !s->c2;
+        if (s->c2) {
+            rk3576_gpio_in(&s->rk3576, 2, 13, false);
+        }
         /* the M.2 slot's supply, power and reset, pulled down: the card off
          * until Linux drives them */
         rk3576_gpio_in(&s->rk3576, 0, 9, false);
@@ -1990,7 +2139,9 @@ static void flipper_one_init(MachineState *ms)
 {
     FlipperOneState *s = FLIPPER_ONE(ms);
     DeviceState *mcu;
+    I2CSlave *dev;
 
+    s->c2 = !strcmp(s->rev ?: FO_REV_DEFAULT, "f0b1c2");
     if (!ms->firmware) {
         error_report("flipper-one: -bios FILE is the RP2350's boot ROM "
                      "(bootrom-combined.bin, 32 KiB)");
@@ -2029,7 +2180,8 @@ static void flipper_one_init(MachineState *ms)
     qdev_connect_clock_in(mcu, "sysclk", s->mcu_clk);
     sysbus_realize(SYS_BUS_DEVICE(mcu), &error_fatal);
 
-    /* the firmware's log UART: a PIO program's, on GPIO41 at 1.5 Mbaud */
+    /* the firmware's log UART: a PIO program's, on GPIO41 (F0B1C2: GPIO44)
+     * at 1.5 Mbaud */
     if (s->log_id) {
         Chardev *chr = qemu_chr_find(s->log_id);
 
@@ -2038,7 +2190,7 @@ static void flipper_one_init(MachineState *ms)
             exit(1);
         }
         qemu_chr_fe_init(&s->log, chr, &error_fatal);
-        rp2350_pin_uart(&s->mcu, 41, 1500000, &s->log);
+        rp2350_pin_uart(&s->mcu, FO_LOG_TX(s), 1500000, &s->log);
     }
 
     /* the front panel: -global flipper-one-panel.link=CHARDEV for a window */
@@ -2049,26 +2201,40 @@ static void flipper_one_init(MachineState *ms)
 
     /* the RK3576's side of its link to the MCU, for a program until it is
      * emulated: -global flipper-one-host.link=CHARDEV (I2C1 at 0x69, CPU_INT
-     * on GPIO35) */
+     * on GPIO35, F0B1C2's GPIO42) */
     s->host = FLIPPER_ONE_HOST(qdev_new(TYPE_FLIPPER_ONE_HOST));
     s->host->soc = &s->mcu;
     s->host->i2c = 1;
     s->host->addr = 0x69;
     object_property_add_child(OBJECT(ms), "host", OBJECT(s->host));
     qdev_realize_and_unref(DEVICE(s->host), NULL, &error_fatal);
-    s->mcu.ext_pullup |= 1ull << 35;
-    rp2350_pin_listen(&s->mcu, 35, flipper_one_cpu_int, s);
+    s->mcu.ext_pullup |= 1ull << FO_CPU_INT(s);
+    rp2350_pin_listen(&s->mcu, FO_CPU_INT(s), flipper_one_cpu_int, s);
 
-    /* the screen: its controller on HSTX, its backlight on GPIO6's PWM */
+    /* the screen: its controller on HSTX, its backlight on GPIO6's PWM
+     * (F0B1C2: GPIO13's); F0B1C2's Power LED on GPIO10, 24 and 35 */
     fo_jd9853_init(&s->display, &s->mcu, s->panel);
     s->mcu.adc_mv[7] = 0;                       /* the jack: empty */
-    s->mcu.pwm_fn = flipper_one_backlight;
+    s->mcu.pwm_fn = flipper_one_pwm;
+    rp2350_pin_listen(&s->mcu, FO_BL_PIN(s), flipper_one_backlight_pin, s);
+    if (s->c2) {
+        static const int led[3] = { C2_LED_RED, C2_LED_GREEN, C2_LED_BLUE };
+
+        s->mcu.ext_pullup |= 1ull << C2_LED_RED;
+        for (int i = 0; i < 3; i++) {
+            rp2350_pin_listen(&s->mcu, led[i], flipper_one_power_led_pin, s);
+        }
+        rp2350_pin_listen(&s->mcu, C2_LED_BOOST, flipper_one_led_boost, s);
+    }
 
     /* the control bus (I2C0, GPIO20/21): the buttons' expander at 0x20,
-     * the screen's supply at 0x47, the touchpad's controller at 0x56, the
-     * haptic driver at 0x5A */
+     * the screen's supply at 0x47 (not on F0B1C2), the touchpad's
+     * controller at 0x56, the haptic driver at 0x5A */
     s->mcu.ext_pullup |= (1ull << 46) | (1ull << 9);
-    i2c_slave_create_simple(rp2350_i2c_bus(&s->mcu, 0), "tps62868x", 0x47);
+    if (!s->c2) {
+        i2c_slave_create_simple(rp2350_i2c_bus(&s->mcu, 0), "tps62868x",
+                                0x47);
+    }
     s->haptic = i2c_slave_create_simple(rp2350_i2c_bus(&s->mcu, 0),
                                         "drv2605l", 0x5a);
     qdev_connect_gpio_out(DEVICE(s->haptic), 0,
@@ -2078,7 +2244,7 @@ static void flipper_one_init(MachineState *ms)
                                          "pcal6416", 0x20);
     qdev_connect_gpio_out(DEVICE(s->buttons), 0,
                           qemu_allocate_irq(flipper_one_buttons_int, s, 0));
-    fo_leds_init(&s->leds, &s->mcu, s->panel);
+    fo_leds_init(&s->leds, &s->mcu, s->panel, s->c2);
     for (int chain = 0; chain < FO_LED_CHAINS; chain++) {
         qdev_connect_gpio_out_named(DEVICE(s->buttons), "pins", 15 - chain,
             qemu_allocate_irq(flipper_one_led_power, s, chain));
@@ -2113,22 +2279,27 @@ static void flipper_one_init(MachineState *ms)
      * pins are inputs. The firmware's init reads them back and keeps what
      * it finds: across an MCU restart the levels the expander still drives
      * (Linux runs on); from a cold start, nothing on */
-    s->main_inputs = MAIN_INPUTS;
+    s->main_inputs = s->c2 ? C2_MAIN_INPUTS : MAIN_INPUTS;
     if (!s->bootsel) {
-        pcal6416_preset(s->main_expander, MAIN_INPUTS, MAIN_HOST_ON);
+        pcal6416_preset(s->main_expander, s->main_inputs,
+                        MAIN_HOST_ON | (s->c2 ? C2_NMUX_EN : 0));
     }
     s->battery.load_ma = 40;
     bq28z620_attach(i2c_slave_create_simple(s->main_bus.bus, "bq28z620",
                                             0x55), &s->battery);
-    s->charger = i2c_slave_create_simple(s->main_bus.bus, "bq2579x", 0x6b);
+    s->charger = i2c_slave_new("bq2579x", 0x6b);
+    qdev_prop_set_bit(DEVICE(s->charger), "bq25798", s->c2);
+    i2c_slave_realize_and_unref(s->charger, s->main_bus.bus, &error_fatal);
     bq2579x_attach(s->charger, &s->battery);
     bq2579x_on_supply(s->charger, flipper_one_supply, s);
     s->power_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, flipper_one_power_back,
                                   s);
     qdev_connect_gpio_out(DEVICE(s->charger), 0,
                           qemu_allocate_irq(flipper_one_main_input, s, 2));
-    ina219_attach(i2c_slave_create_simple(s->main_bus.bus, "ina219", 0x45),
-                  &s->battery);
+    dev = i2c_slave_new("ina219", 0x45);        /* (its shunt: 4 or 10 mΩ) */
+    qdev_prop_set_uint32(DEVICE(dev), "shunt-uohm", s->c2 ? 10000 : 4000);
+    i2c_slave_realize_and_unref(dev, s->main_bus.bus, &error_fatal);
+    ina219_attach(dev, &s->battery);
     for (int i = 0; i < 5; i++) {
         static const uint8_t addr[5] = { 0x40, 0x41, 0x43, 0x44, 0x46 };
         int rail[4];
@@ -2143,8 +2314,11 @@ static void flipper_one_init(MachineState *ms)
                        flipper_one_rail, s, rail, shunt);
     }
     s->usb_pd = i2c_slave_create_simple(s->main_bus.bus, "fusb302", 0x22);
+    if (s->c2) {
+        s->mcu.ext_pullup |= 1ull << C2_PD_INT;
+    }
     qdev_connect_gpio_out(DEVICE(s->usb_pd), 0,
-                          qemu_allocate_irq(flipper_one_main_input, s, 3));
+                          qemu_allocate_irq(flipper_one_pd_int, s, 0));
     s->usb_mux = i2c_slave_create_simple(s->main_bus.bus, "hd3ss3220", 0x47);
     fo_battery_start(&s->battery);
 

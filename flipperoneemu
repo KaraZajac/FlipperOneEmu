@@ -5,6 +5,9 @@
 (the RK3576).
 
     ./flipperoneemu run [-n NAME] [--uf2 FILE] [--detach] [--gdb PORT]
+    ./flipperoneemu run --board f2 ...   the newer board, rev. F0B1C2, and the
+                                         MCU firmware's build for it (f1:
+                                         rev. F0B0C1, the default)
     ./flipperoneemu run --linux [BUILD] ...  Flipper OS's kernel on the RK3576
                                          (scripts/fetch_os.py fetches a build)
     ./flipperoneemu run --memory 8|16 ...  a device of the model with 8 GB of
@@ -168,6 +171,15 @@ def cmd_run(args):
     if getattr(args, "ufs_factory", False) and (d / "ufs-nv.img").exists():
         die(f"--ufs-factory: for a new device ({args.name}'s UFS has its own "
             "state: its ufs-nv.img)")
+    board = getattr(args, "board", None)
+    if board:                   # (the newest build of the firmware for it)
+        if args.uf2:
+            die("--board or --uf2: the firmware's build says the board")
+        args.uf2 = newest(f"firmware/mcu/*/flipper-one-mcu-{board}-recovery-"
+                          "*.uf2")
+        if not args.uf2:
+            die(f"no {board} build of the MCU firmware: run "
+                "scripts/fetch_firmware.py")
     d.mkdir(parents=True, exist_ok=True)
     model = device_model(d, getattr(args, "memory", None))
     if args.uf2 or not (d / "flash.bin").exists():
@@ -186,8 +198,10 @@ def cmd_run(args):
     if not otp.exists():
         with open(otp, "wb") as f:
             f.truncate(16 << 10)
+    # (the board's revision: the one the MCU firmware is built for, f1's
+    # F0B0C1 or f2's F0B1C2; its wiring, and the device tree that goes)
     machine = (f"flipper-one,flash={d / 'flash.bin'},otp={otp},"
-               f"log=mculog,ufs-gb={model['ufs']}")
+               f"log=mculog,ufs-gb={model['ufs']},rev={board_rev(d)}")
     if args.bootsel:
         machine += ",bootsel=on"
     if getattr(args, "hdmi", False):            # a monitor from the start
@@ -248,7 +262,7 @@ def cmd_run(args):
         fit = pathlib.Path(args.installer).resolve()
         if not fit.is_file() or "," in str(fit):
             die(f"--installer: no {args.installer} (or a comma in its path)")
-        cmd += ["-machine", f"falcon={fit},rev={board_rev(d)}"] + \
+        cmd += ["-machine", f"falcon={fit}"] + \
             device_disks(d, None)
     if args.linux is not None:
         cmd += linux_args(d, args.linux, args.kernel_args,
@@ -256,7 +270,7 @@ def cmd_run(args):
     elif getattr(args, "uboot", False):
         # the device's own storage, as its boot ROM boots it: the UFS's boot
         # LU (Flipper OS installed there), or else the microSD card
-        cmd += ["-machine", f"uboot=on,rev={board_rev(d)}"] + \
+        cmd += ["-machine", "uboot=on"] + \
             device_disks(d, None)
     if getattr(args, "deep_idle", False):
         # the kernel's tree as it is: its CPUs' power-down idle state kept
@@ -464,6 +478,7 @@ def cmd_status(args):
     if fw.exists():
         info = json.loads(fw.read_text())
         print(f"  firmware: {pathlib.Path(info['uf2']).name}")
+        print(f"  board: rev. {board_rev(d).upper()}")
     model = d / "model.json"
     if model.exists():
         m = json.loads(model.read_text())
@@ -911,7 +926,7 @@ def linux_args(d, build, more="", uboot=False):
         die(f"no {dtb.relative_to(ROOT)}")
     disks = device_disks(d, info)
     if uboot:                   # (SPL's, TF-A's and the DDR blob's parts:
-        return ["-machine", f"uboot=on,rev={rev[4:]}"] + disks  # the machine)
+        return ["-machine", "uboot=on"] + disks     # the machine)
     return ["-kernel", str(ROOT / info["kernel"]), "-dtb", str(dtb),
             "-initrd", str(ROOT / info["initrd"]),
             # rw: the boot entries leave it out (Debian's initramfs then
@@ -1021,6 +1036,11 @@ def main():
         p.add_argument("-n", "--name", default="one", help="the device (devices/NAME)")
         if name == "run":
             p.add_argument("--uf2", help="make the flash anew from this recovery .uf2")
+            p.add_argument("--board", choices=("f1", "f2"),
+                           help="the board, and the flash made anew from the "
+                                "newest MCU firmware for it: f1 (rev. F0B0C1, "
+                                "the default) or f2 (rev. F0B1C2, the "
+                                "firmware's own default)")
             p.add_argument("--detach", action="store_true", help="run in the background")
             p.add_argument("--gdb", type=int, metavar="PORT", help="QEMU's gdb stub")
             p.add_argument("--usbip", type=int, metavar="PORT",
