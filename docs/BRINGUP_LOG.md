@@ -5529,3 +5529,41 @@ register headers.
 
        Also: the smoke test PASS on both (68); `--uboot` PASS on both (26;
        F0B1C2 323 s, F0B0C1 324 s).
+
+166. **A scene of one's own for the SDR, recordings replayed in it.** What the MT7921
+     heard as BirriaSDR's receiver was fixed (log 135): carriers at 2425, 2452.5 and
+     5500 MHz, the Wi-Fi model's networks, the FPV transmitter on F4. An app's
+     developer wants their own signals there: a drone's link, a beacon, a recording
+     they made.
+     - **The scene** (`run --sdr-scene FILE`, the chip's `sdr-scene`): a text file, a
+       line per emitter, its centre in MHz and its level at the antenna in dBm, `#`
+       to the line's end a comment. It takes the place of the built-in carriers and
+       FPV transmitter; the access point's networks (`run --wifi`) stay:
+       - `tone MHZ DBM`: a carrier;
+       - `wifi MHZ DBM`: an 802.11 transmitter, 20 MHz wide, with a network's frames
+         (a beacon every 102.4 ms, other traffic), as the access point's networks
+         have them;
+       - `fpv MHZ DBM`: an analog FPV transmitter, FM with PAL colour bars, as F4's;
+       - `iq MHZ DBM FILE RATE [FORMAT]`: a recording at RATE samples a second, I and
+         Q interleaved, little-endian: cs16 (the default, BirriaSDR's own), cs8 (a
+         HackRF's), cu8 (an RTL-SDR's) or cf32 (GNU Radio's). Its path is relative to
+         the scene's file. It is replayed over and over from each capture's start, its
+         middle at MHZ and its power DBM on average. Up to 32 emitters.
+     - **The replay** (`mt7921_sdr.c`): the file is mapped, its average power taken
+       once and scaled to the level asked. Each capture's sample takes the
+       recording's at that time, linearly between its samples, at the recording's
+       rate whatever the capture's, moved by its centre's offset from the receiver's.
+       The receiver's filter acts on it as on the other emitters. Not modelled:
+       what a recording has beyond the capture's span folds in, since no filter takes
+       it out first, and linear interpolation costs a tone a little (0.3 dB at a
+       tenth of the recording's rate).
+     - **Checked.** `scripts/sdr_scene_check.py` (new): it writes a scene of a carrier
+       at 2430 MHz (-50 dBm) and two recordings it makes, each a tone. One is cs16 at
+       10 MSps with its tone 1 MHz above its middle, put at 2445 MHz (-60 dBm); the
+       other an RTL-SDR's cu8 at 2.4 MSps with its tone 300 kHz below, at 5790 MHz
+       (-56 dBm). It boots a device from the Linux check's kept card with the scene,
+       and BirriaSDR's reads on it (`sdr_read.py --read`, at fixed gain: dBFS = dBm
+       + 22) find the carrier at -28.0 dBFS, the cs16 recording's tone at 2446 MHz
+       at -38.3 and the cu8 one's at 5789.7 MHz at -34.4. Where the built-in 2425
+       MHz carrier was is quiet (-105.1): PASS (79 s). No regression: `linux_check`
+       PASS (86, 423 s), the built-in scene's reads as before.

@@ -374,6 +374,13 @@ def cmd_run(args):
         if not ok:
             die("--sdr-speed: more than 0, at most 1")
         cmd += ["-global", f"mt7921.sdr-speed={args.sdr_speed}"]
+    # ... and what it hears: a scene of one's own (mt7921_sdr.c says how one
+    # is written), in place of the built-in one's carriers and FPV
+    if getattr(args, "sdr_scene", None):
+        scene = pathlib.Path(args.sdr_scene).resolve()
+        if not scene.is_file() or "," in str(scene):
+            die(f"--sdr-scene: no {args.sdr_scene} (or a comma in its path)")
+        cmd += ["-global", f"mt7921.sdr-scene={scene}"]
     # an NVMe SSD in the M.2 slot (PCIe0's root port, bus dw-pcie): its disk
     # a raw image, the device's own nvme.img unless told (a blank 256 GB,
     # sparse, the first time)
@@ -1163,6 +1170,13 @@ def main():
                                 "time (0.05: a twentieth), for an app whose "
                                 "DSP this PC's emulated CPU cannot keep up "
                                 "with; 1, real time, unless told")
+            p.add_argument("--sdr-scene", metavar="FILE",
+                           help="what the Wi-Fi chip hears as an SDR: a "
+                                "scene of one's own, a line an emitter "
+                                "(tone|wifi|fpv MHZ DBM, or iq MHZ DBM "
+                                "FILE RATE [cs16|cs8|cu8|cf32]: a "
+                                "recording replayed at MHZ), in place of the "
+                                "built-in carriers and FPV transmitter")
             p.add_argument("--nvme", metavar="FILE.img", nargs="?", const="",
                            help="an NVMe SSD in the M.2 slot, its disk a raw "
                                 "image (default devices/NAME/nvme.img: a "

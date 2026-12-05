@@ -60,6 +60,7 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "hw/usb/usb.h"
+#include "qapi/error.h"
 #include "mt7921_sdr.h"
 
 #define SDR_PROG        0x00915000u     /* the program's load and entry */
@@ -102,7 +103,10 @@ static const SdrImage sdr_images[] = {
 
 enum { PROG_OFF, PROG_READY, PROG_RUN, PROG_DONE };
 
-typedef enum { EM_TONE, EM_WIFI, EM_FPV } EmKind;
+typedef enum { EM_TONE, EM_WIFI, EM_FPV, EM_IQ } EmKind;
+
+/* an I/Q recording's sample format */
+typedef enum { IQ_CS16, IQ_CS8, IQ_CU8, IQ_CF32 } IqFormat;
 
 typedef struct Emitter {
     EmKind kind;
@@ -114,9 +118,14 @@ typedef struct Emitter {
     int64_t on, off, beacon;            /* Wi-Fi: its frame, its next beacon
                                            (stream time, ps) */
     uint32_t sc;                        /* FPV: its colour subcarrier */
+    GMappedFile *rec;                   /* IQ: its recording */
+    IqFormat fmt;                       /* ... its samples' format */
+    size_t len;                         /* ... how many */
+    float scale;                        /* ... to a power of 1 */
+    double pos;                         /* ... where it is, in samples */
 } Emitter;
 
-#define EMITTERS_MAX    16
+#define EMITTERS_MAX    32
 
 struct MT7921Sdr {
     USBDevice *dev;
@@ -354,6 +363,63 @@ static float amp(double dbm, double gain)
 static uint32_t phase_step(double hz, double rate)
 {
     return (uint32_t)(int64_t)llround(hz / rate * 4294967296.0);
+}
+
+/* an I/Q recording's sample @k, as it is in its file */
+static void iq_at(const Emitter *e, size_t k, float *i, float *q)
+{
+    const uint8_t *b = (const uint8_t *)g_mapped_file_get_contents(e->rec);
+
+    switch (e->fmt) {
+    case IQ_CS16:
+        *i = (int16_t)lduw_le_p(b + 4 * k);
+        *q = (int16_t)lduw_le_p(b + 4 * k + 2);
+        break;
+    case IQ_CS8:
+        *i = (int8_t)b[2 * k];
+        *q = (int8_t)b[2 * k + 1];
+        break;
+    case IQ_CU8:
+        *i = b[2 * k] - 127.5f;
+        *q = b[2 * k + 1] - 127.5f;
+        break;
+    case IQ_CF32: {
+        uint32_t x = ldl_le_p(b + 8 * k), y = ldl_le_p(b + 8 * k + 4);
+
+        memcpy(i, &x, 4);
+        memcpy(q, &y, 4);
+        break;
+    }
+    }
+}
+
+/* a recording, played on at its rate (linearly between its samples) and
+ * moved by its offset from the centre (@d); over and over */
+static void em_iq(MT7921Sdr *s, Emitter *e, float *iq, unsigned n, float a,
+                  uint32_t d)
+{
+    double step = e->bw / s->rate, pos = e->pos;
+    uint32_t ph = e->ph;
+    float g = a * e->scale;
+
+    for (unsigned k = 0; k < n; k++, ph += d) {
+        size_t j = (size_t)pos;
+        float f = pos - j, i0, q0, i1, q1, x, y;
+        float c = lut[ph >> 20][0], sn = lut[ph >> 20][1];
+
+        iq_at(e, j, &i0, &q0);
+        iq_at(e, j + 1 < e->len ? j + 1 : 0, &i1, &q1);
+        x = g * (i0 + f * (i1 - i0));
+        y = g * (q0 + f * (q1 - q0));
+        iq[2 * k] += x * c - y * sn;
+        iq[2 * k + 1] += x * sn + y * c;
+        pos += step;
+        if (pos >= e->len) {
+            pos -= e->len;
+        }
+    }
+    e->pos = pos;
+    e->ph = ph;
 }
 
 static void em_tone(Emitter *e, float *iq, unsigned n, float a, uint32_t d)
@@ -608,6 +674,11 @@ static void scene(MT7921Sdr *s, float *iq, unsigned n)
         case EM_FPV:
             em_fpv(s, e, iq, n, a, off, t0, step);
             break;
+        case EM_IQ:
+            if (a) {
+                em_iq(s, e, iq, n, a, d);
+            }
+            break;
         }
     }
     s->t += n;
@@ -627,6 +698,9 @@ static void scene_start(MT7921Sdr *s)
             e->on = e->off = t;
             e->beacon = t + (xs(&e->rng) % 102400) * PS_US;
         }
+        if (e->kind == EM_IQ) {
+            e->pos = 0;                         /* (from its start) */
+        }
     }
 }
 
@@ -645,6 +719,173 @@ static void scene_add(MT7921Sdr *s, EmKind kind, double hz, double dbm,
     e->dbm = dbm;
     e->bw = bw;
     e->rng = 0x51ed27 + 977 * s->n_em;
+}
+
+/*
+ * A scene of one's own (the chip's "sdr-scene": run --sdr-scene FILE), in
+ * place of the built-in one's carriers and FPV transmitter; the Wi-Fi
+ * model's networks stay. A line an emitter, its centre in MHz and its level
+ * at the antenna in dBm, "#" to the line's end a comment:
+ *
+ *     tone MHZ DBM                     a carrier
+ *     wifi MHZ DBM                     an 802.11 transmitter, 20 MHz wide:
+ *                                      a network's frames (a beacon every
+ *                                      102.4 ms, other traffic)
+ *     fpv MHZ DBM                      an analog FPV transmitter: FM, PAL
+ *                                      colour bars
+ *     iq MHZ DBM FILE RATE [FORMAT]    a recording at RATE samples a second,
+ *                                      I and Q interleaved (cs16 unless
+ *                                      told: cs8, cu8, cf32; little-endian),
+ *                                      its file relative to the scene's;
+ *                                      played over and over from each start
+ *                                      of a capture, its power DBM on
+ *                                      average, its middle at MHZ
+ *
+ * A recording is taken as it comes, linearly between its samples: what it
+ * has beyond the capture's span folds in, as no filter takes it out first.
+ */
+static bool scene_line(MT7921Sdr *s, const char *dir, char **w, int n,
+                       Error **errp)
+{
+    static const char *const kinds[] = { "tone", "wifi", "fpv", "iq" };
+    static const char *const fmts[] = { "cs16", "cs8", "cu8", "cf32" };
+    static const int sample_bytes[] = { 4, 2, 2, 8 };
+    double mhz, dbm, rate;
+    char *end;
+    int kind = -1, fmt = IQ_CS16;
+    Emitter *e;
+
+    for (int i = 0; i < ARRAY_SIZE(kinds); i++) {
+        if (!strcmp(w[0], kinds[i])) {
+            kind = i;
+        }
+    }
+    if (kind < 0 || n < 3 || (kind != EM_IQ && n != 3) ||
+        (kind == EM_IQ && n != 5 && n != 6)) {
+        error_setg(errp, "tone|wifi|fpv MHZ DBM, or iq MHZ DBM FILE RATE "
+                   "[cs16|cs8|cu8|cf32]");
+        return false;
+    }
+    mhz = g_ascii_strtod(w[1], &end);
+    if (*end || !(mhz > 0)) {
+        error_setg(errp, "%s: not a frequency in MHz", w[1]);
+        return false;
+    }
+    dbm = g_ascii_strtod(w[2], &end);
+    if (*end || !isfinite(dbm)) {
+        error_setg(errp, "%s: not a level in dBm", w[2]);
+        return false;
+    }
+    if (s->n_em == EMITTERS_MAX) {
+        error_setg(errp, "more than %d emitters", EMITTERS_MAX);
+        return false;
+    }
+    if (kind == EM_IQ) {
+        g_autofree char *path = g_path_is_absolute(w[3]) ? g_strdup(w[3]) :
+                                g_build_filename(dir, w[3], NULL);
+        GError *gerr = NULL;
+        GMappedFile *f;
+        Emitter rec = { 0 };
+        double p = 0;
+        size_t len;
+
+        rate = g_ascii_strtod(w[4], &end);
+        if (*end || !(rate >= 1000 && rate <= 1e9)) {
+            error_setg(errp, "%s: not a rate in samples a second", w[4]);
+            return false;
+        }
+        if (n == 6) {
+            fmt = -1;
+            for (int i = 0; i < ARRAY_SIZE(fmts); i++) {
+                if (!strcmp(w[5], fmts[i])) {
+                    fmt = i;
+                }
+            }
+            if (fmt < 0) {
+                error_setg(errp, "%s: cs16, cs8, cu8 or cf32", w[5]);
+                return false;
+            }
+        }
+        f = g_mapped_file_new(path, false, &gerr);
+        if (!f) {
+            error_setg(errp, "%s: %s", path, gerr->message);
+            g_error_free(gerr);
+            return false;
+        }
+        len = g_mapped_file_get_length(f) / sample_bytes[fmt];
+        if (len < 2) {
+            error_setg(errp, "%s: not two samples of %s", path, fmts[fmt]);
+            g_mapped_file_unref(f);
+            return false;
+        }
+        rec.rec = f;
+        rec.fmt = fmt;
+        rec.len = len;
+        for (size_t k = 0; k < len; k++) {      /* (its power, to 1) */
+            float i, q;
+
+            iq_at(&rec, k, &i, &q);
+            p += (double)i * i + (double)q * q;
+        }
+        if (!(p > 0) || !isfinite(p)) {
+            error_setg(errp, "%s: silent, or not %s", path, fmts[fmt]);
+            g_mapped_file_unref(f);
+            return false;
+        }
+        scene_add(s, EM_IQ, mhz * 1e6, dbm, rate);
+        e = &s->em[s->n_em - 1];
+        e->rec = f;
+        e->fmt = fmt;
+        e->len = len;
+        e->scale = 1 / sqrt(p / len);
+        return true;
+    }
+    scene_add(s, kind, mhz * 1e6, dbm, kind == EM_WIFI ? 20e6 :
+              kind == EM_FPV ? 18e6 : 0);
+    return true;
+}
+
+bool mt7921_sdr_scene(MT7921Sdr *s, const char *path, Error **errp)
+{
+    g_autofree char *text = NULL, *dir = g_path_get_dirname(path);
+    g_auto(GStrv) lines = NULL;
+    GError *gerr = NULL;
+    int n_lines = 0;
+
+    if (!g_file_get_contents(path, &text, NULL, &gerr)) {
+        error_setg(errp, "sdr-scene: %s", gerr->message);
+        g_error_free(gerr);
+        return false;
+    }
+    s->n_em = 0;                                /* (the built-in one's off) */
+    lines = g_strsplit(text, "\n", -1);
+    for (char **l = lines; *l; l++) {
+        g_auto(GStrv) w = NULL;
+        char *hash = strchr(*l, '#');
+        int n = 0;
+        Error *err = NULL;
+
+        n_lines++;
+        if (hash) {
+            *hash = 0;
+        }
+        g_strdelimit(*l, "\t\r", ' ');
+        w = g_strsplit(g_strstrip(*l), " ", -1);
+        for (char **x = w; *x; x++) {           /* (the words, no blanks) */
+            if (**x) {
+                w[n++] = *x;
+            } else {
+                g_free(*x);
+            }
+        }
+        w[n] = NULL;
+        if (n && !scene_line(s, dir, w, n, &err)) {
+            error_propagate_prepend(errp, err, "sdr-scene: %s, line %d: ",
+                                    path, n_lines);
+            return false;
+        }
+    }
+    return true;
 }
 
 void mt7921_sdr_set_speed(MT7921Sdr *s, double speed)

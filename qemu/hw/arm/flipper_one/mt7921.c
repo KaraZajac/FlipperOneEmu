@@ -251,6 +251,8 @@ struct MT7921State {
     MT7921Sdr *sdr;                     /* the chip as BirriaSDR has it */
     char *sdr_speed_prop;               /* "sdr-speed": its clock's share of
                                            real time */
+    char *sdr_scene_prop;               /* "sdr-scene": a scene of one's own
+                                           (mt7921_sdr_scene()) */
     uint8_t burst;                      /* 0x84's SuperSpeed burst, as the
                                            descriptor's RAM copy says */
     /* its Wi-Fi */
@@ -5434,6 +5436,10 @@ static void mt7921_realize(USBDevice *dev, Error **errp)
         }
         mt7921_sdr_set_speed(s->sdr, v);
     }
+    if (s->sdr_scene_prop && !mt7921_sdr_scene(s->sdr, s->sdr_scene_prop,
+                                               errp)) {
+        return;
+    }
     g_queue_init(&s->wq[0]);
     g_queue_init(&s->wq[1]);
     /* the AP's BSSID: a locally administered one of MediaTek's OUI */
@@ -5495,6 +5501,7 @@ static const Property mt7921_props[] = {
     DEFINE_PROP_STRING("speaker", MT7921State, speaker_path),
     /* BirriaSDR's sample clock, real time's share (1 unless told) */
     DEFINE_PROP_STRING("sdr-speed", MT7921State, sdr_speed_prop),
+    DEFINE_PROP_STRING("sdr-scene", MT7921State, sdr_scene_prop),
     /* the shared Wi-Fi air (scripts/wifi_air.py; off unless set) */
     DEFINE_PROP_CHR("air", MT7921State, air_chr),
     /* the shared Bluetooth air (scripts/bt_air.py; off unless set) */

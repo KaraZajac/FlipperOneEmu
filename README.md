@@ -414,6 +414,21 @@ keep up with, as the FPV Receiver's video, works with the SDR's clock slowed:
 ./flipperoneemu key view             # its scan: F4 found, its picture shown
 ```
 
+A scene of one's own takes the place of the fixed one's carriers and FPV transmitter
+(the access point's networks stay): a text file, a line an emitter, its centre in MHz
+and its level at the antenna in dBm. An I/Q recording (a HackRF's, an RTL-SDR's,
+GNU Radio's) is replayed at its frequency, over and over:
+
+```sh
+cat > scene.txt <<'END'
+tone 2430 -50                         # a carrier
+wifi 2462 -45                         # an 802.11 transmitter on channel 11
+fpv 5740 -50                          # an analog FPV transmitter (F1)
+iq 2441 -55 drone.cs16 20e6           # a recording at 20 MSps: cs16, cs8, cu8, cf32
+END
+./flipperoneemu run --linux --net --sdr-scene scene.txt --detach
+```
+
 A LoRa app talks to the LoRa module, whose firmware Flipper has not published, and so
 not what Linux will see of it either. The emulated module (`run --lora`) is built of the
 module's parts, an RP2350 and an SX1262, and runs Meshtastic's firmware for the Pico 2:

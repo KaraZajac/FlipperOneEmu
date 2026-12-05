@@ -23,6 +23,10 @@ void mt7921_sdr_set_speed(MT7921Sdr *s, double speed);
 /* a Wi-Fi network in its scene: its channel's centre, MHz, and its level */
 void mt7921_sdr_add_wifi(MT7921Sdr *s, unsigned mhz, double dbm);
 
+/* a scene from a file, in place of the built-in one's emitters (before the
+ * Wi-Fi networks are added) */
+bool mt7921_sdr_scene(MT7921Sdr *s, const char *path, Error **errp);
+
 /* a register it answers for (true), and every one written, once stored */
 bool mt7921_sdr_read(MT7921Sdr *s, uint32_t a, uint32_t *v);
 void mt7921_sdr_write(MT7921Sdr *s, uint32_t a, uint32_t v);

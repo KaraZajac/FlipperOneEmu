@@ -391,8 +391,9 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       (2026-11-28, log 135). Not tried: SoapyBirria; the main branch's older events;
       the program's source faults (8, 9) and their gap markers, which the model never
       has
-- ☐ A scene of one's own for the SDR: emitters placed from a file (carriers, Wi-Fi,
-      FPV), an I/Q recording replayed at its frequency
+- ☑ A scene of one's own for the SDR: emitters placed from a file (carriers, Wi-Fi,
+      FPV), an I/Q recording replayed at its frequency (cs16, cs8, cu8, cf32);
+      `run --sdr-scene FILE` (2026-12-05, log 166)
 - ◐ 5G as the RM520N-GL is: SuperSpeed on the hub's port 4 (`2-1.4`), its five
       interfaces (DIAG, NMEA, two AT, QMI on 4: `wwu1u4i4`); Quectel's AT commands,
       as ModemManager and an app use them; GNSS: started by ModemManager's

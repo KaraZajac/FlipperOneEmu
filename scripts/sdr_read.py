@@ -5,7 +5,10 @@
 the chip borrowed from FlipCTL (its mt7921 claim), BirriaSDR's burst patch,
 libbirriasdr's reads (through ctypes), the chip given back.
 
-    sdr_read.py LIB [--burst BIRRIA_BURST]
+    sdr_read.py LIB [--burst BIRRIA_BURST] [--read MSPS,MHZ,OFF...]...
+
+--read: reads of one's own in place of the check's three (READS): the rate
+in MSps, the centre in MHz, and each offset to give the level at, in MHz.
 
 A line for each thing it finds (scripts/linux_check.py reads them):
     claim STATUS                    FlipCTL's answer to POST /claim/mt7921
@@ -121,7 +124,7 @@ class Stats(ctypes.Structure):
                 ("reset_error", ctypes.c_int)]
 
 
-def reads(lib):
+def reads(lib, todo=READS):
     lib.birriasdr_strerror.restype = ctypes.c_char_p
     lib.birriasdr_set_sample_rate.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.birriasdr_set_center_freq.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
@@ -140,7 +143,7 @@ def reads(lib):
         r = lib.birriasdr_set_gain_codes(dev, ctypes.byref(Gain(1, 0, 0)))
     if r < 0:
         say("gain", r, lib.birriasdr_strerror(r).decode())
-    for rate, centre, offsets in READS:
+    for rate, centre, offsets in todo:
         lib.birriasdr_set_sample_rate(dev, int(rate))
         lib.birriasdr_set_center_freq(dev, int(centre))
         got, st = ctypes.c_uint32(), Stats()
@@ -182,7 +185,11 @@ def main():
     try:
         if "--burst" in args:
             burst(args[args.index("--burst") + 1])
-        reads(ctypes.CDLL(args[0]))
+        mine = [[float(x) for x in args[i + 1].split(",")]
+                for i, a in enumerate(args) if a == "--read"]
+        reads(ctypes.CDLL(args[0]),
+              [(r * 1e6, c * 1e6, tuple(o * 1e6 for o in offs))
+               for r, c, *offs in mine] or READS)
     finally:
         held.close()                    # (the chip given back)
     # the Wi-Fi up again: its driver bound, and its interface registered,
