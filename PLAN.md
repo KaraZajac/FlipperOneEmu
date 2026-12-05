@@ -219,7 +219,12 @@ screen and its CLI.
       and plays: A2DP (AVDTP 1.3, SBC), PipeWire's Bluetooth sink, what it
       plays to a file (`run --speaker`) (2026-11-27, log 115); its remote
       control: AVRCP's target, an amplifier's, its volume PipeWire's to set
-      while it plays (absolute volume), logged (2026-11-28, log 127)
+      while it plays (absolute volume), logged (2026-11-28, log 127); a shared
+      Bluetooth LE air (`run --bt-air`, `scripts/bt_air.py`, 2026-12-05, log 162):
+      what the host advertises goes onto it, its scans hear what is on it — a
+      scene of advertisers (an iPhone, AirPods, an AirTag, an iBeacon, Eddystone,
+      Fast Pair, Swift Pair, a SmartTag, a Tile, a heart-rate strap), another
+      Flipper One's advertising, a BLE spam; `bt_sniff.py` tells each kind
 - ☑ Audio: the SAIs (0, 2, 6) and the NAU8822: Flipper OS's sound card plays, out of
       QEMU's audio (`run --audio`) (2026-11-25); the internal and the headset's
       microphones, from a WAV file (`run --mic`) (2026-11-25); this PC's own

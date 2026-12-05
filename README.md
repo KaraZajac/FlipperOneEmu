@@ -191,6 +191,13 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
                                      # captive-portal checks, a portal's sign-in form
                                      # (--beacon-ip internet|portal; a device's own portal:
                                      # scripts/wifi_portal.py); `wifi_air.py --selftest`
+./flipperoneemu run --linux --bt-air ... # ... a shared Bluetooth LE air at
+                                     # devices/NAME/bt-air.sock: scripts/bt_air.py is the
+                                     # medium — a scene of advertisers (an iPhone, AirPods,
+                                     # an AirTag, iBeacon, Eddystone, Fast Pair, Swift Pair,
+                                     # trackers; --spam a BLE spam) — and what one Flipper
+                                     # advertises the others' scans hear (bt_sniff.py tells
+                                     # each kind; `bt_air.py --selftest`)
 ./flipperoneemu run --linux --lan ... # ... and a cable in its second port, to a LAN at
                                      # devices/NAME/lan.sock (QEMU's stream netdev): a VM
                                      # joins it with -netdev stream,addr.type=unix,

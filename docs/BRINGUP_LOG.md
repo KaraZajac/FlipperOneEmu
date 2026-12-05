@@ -5339,3 +5339,57 @@ register headers.
        `wifi_wpa2_check` PASS (108 s), `wifi_eap_check` PASS (115 s),
        `wifi_redblue_check` PASS (133 s), `wifi_portal_check` PASS (110 s),
        `linux_check` PASS (407 s). No change to the model.
+
+162. **A shared Bluetooth LE air, and a scene of advertisers on it.** The MT7921's
+     Bluetooth heard two LE devices of its own (log 104: the beacon, the sensor) and put
+     nothing it advertised anywhere: the LE advertising commands were answered and
+     dropped. POMEGRANATE's Bluetooth side scans for what is around (phones, earbuds,
+     trackers, beacons), watches for a BLE spam, and advertises itself.
+     - **The chip** (mt7921.c): with the "bt-air" chardev (`run --bt-air`,
+       devices/NAME/bt-air.sock) its LE radio is on a shared medium, JSON lines as the
+       Wi-Fi air's. It keeps what the host sets (LE Set Random Address, Advertising
+       Parameters: the interval, the PDU's type, the own address's type; Advertising
+       and Scan Response Data) and while advertising is enabled puts a PDU on the air
+       each interval (at least 20 ms, with advDelay's 0 to 10 ms), from its public or
+       random address as the host chose. What the air brings an LE scan reports as an
+       LE Advertising Report, of its address's type: once per address, type and data
+       when the host filters duplicates (forgotten when a scan starts), a scannable
+       one's scan response too to an active scan. Without the chardev nothing changes.
+     - **The medium, `scripts/bt_air.py`**: relays what each device advertises to the
+       others (two Flippers: one advertises, the other's scan hears it) and hosts a
+       scene, each at its own interval and signal, its data in each protocol's layout:
+       an iPhone (Apple's Continuity: Nearby Info, from a resolvable private address
+       that rotates, `--rotate`, 900 s as iOS's), AirPods with the case open (Proximity
+       Pairing: the model, the batteries), an AirTag away from its owner (Find My's
+       offline finding: the public key's first bytes its static address, the rest in
+       its data), an iBeacon (a UUID, major, minor, its signal at 1 m), Eddystone's URL
+       and UID beacons, Fast Pair headphones (their model ID), a Swift Pair mouse, a
+       Samsung SmartTag, a Tile, a heart-rate strap (connectable, its service, its
+       name). `--spam apple|android|windows|samsung|all` adds a BLE spam as a Flipper
+       Zero's: every 20 to 50 ms a PDU from a new non-resolvable address, Apple's
+       Nearby Action setup pop-ups and Proximity Pairing ones, Fast Pair model IDs,
+       Swift Pair names, Samsung's buds and watches. `--selftest`, 6 of 6.
+     - **What a scan hears, `scripts/bt_sniff.py`** (on the device, root): the HCI
+       events off a raw socket (as btmon reads them) while BlueZ scans; each address's
+       PDU, signal and count, and what it is from its data (iphone, airpods, airtag,
+       apple-action, ibeacon, eddystone-uid/-url, fastpair, swiftpair, samsung,
+       smarttag, tile, heartrate), its name, manufacturer and service data, an
+       iBeacon's UUID, major and minor, an Eddystone URL, and how many addresses each
+       kind came from (a spam's many). Its HCI filter is the kernel's hci_ufilter, 16
+       octets with its padding: 14 were refused (EINVAL).
+     - **BlueZ's own view, as on a real one:** its discovery lists only LE devices that
+       advertise discoverable flags. The trackers, AirPods and AirTags advertise none, so
+       `bluetoothctl scan on` never shows them; the raw HCI reports have them.
+     - **Checked.** `scripts/bt_air_check.py` (new; two devices, red and blue): blue's
+       scan hears the scene through the air, each advertiser told for what it is, with
+       its data (the iBeacon's UUID, major and minor; https://example.com; the strap's
+       name) and signal (the AirPods' -50 dBm, the AirTag's -74, within 4 dB); BlueZ's
+       discovery lists the strap by name and not the trackers; red advertises (btmgmt's
+       instance) and its PDU is on the air with the data its host set, blue's scan
+       hearing it; a BLE spam's many addresses, each kind, heard by blue: PASS (170 s).
+     - **No regression:** `wifi_air_check` PASS (126 s); `linux_check` PASS (406 s) on
+       its second run. Its first had BirriaSDR's reads at 10 and 80 MSps 6.0 and 5.0 dB
+       high (-34.0 and -41.0 dBFS for -40 and -46), the 40 MSps one right: a gain step
+       of its program's own calibration, by the look of it, which the BT air does not
+       touch (the model without the chardev only keeps what the host sets). Not seen
+       before in the log, not again on the re-run: open, to look at with item 3.

@@ -193,6 +193,22 @@ struct MT7921State {
     bool le_scan_active;                /* ... an active one: the sensor's
                                            scan response too */
     uint8_t le_evmask[8];               /* the host's LE event mask */
+    /* the shared Bluetooth air (scripts/bt_air.py: the "bt-air" chardev,
+     * opt-in). What the host advertises goes onto it, a PDU each
+     * interval; what it brings, an LE scan hears */
+    CharFrontend bt_air_chr;
+    char bt_line[AIR_LINE_MAX];         /* the JSON line being gathered */
+    int bt_line_len;
+    bool le_scan_on;                    /* an LE scan running */
+    GHashTable *le_seen;                /* ... what it reported, the host
+                                           filtering duplicates */
+    QEMUTimer *le_adv;                  /* its own advertising's next PDU */
+    bool le_adv_on;
+    uint8_t le_adv_type, le_own_type;   /* ADV_IND...; public or random */
+    uint16_t le_adv_int;                /* its interval (0.625 ms units) */
+    uint8_t le_rand[6];                 /* its random address (HCI order) */
+    uint8_t le_adv_data[31], le_adv_len;
+    uint8_t le_rsp_data[31], le_rsp_len;
     /* the sensor near it: a connectable LE peripheral, its GATT server */
     bool le_accept_sensor;              /* in the host's accept list */
     QEMUTimer *le_conn_timer;           /* a connection to it, being made */
@@ -633,6 +649,12 @@ static void controller_reset(MT7921State *s)
     le_conn_drop(s);
     s->le_accept_sensor = false;
     s->le_scan_active = false;
+    s->le_scan_on = s->le_adv_on = false;
+    timer_del(s->le_adv);
+    g_hash_table_remove_all(s->le_seen);
+    s->le_adv_type = s->le_own_type = 0;
+    s->le_adv_int = 0x0800;                     /* (1.28 s, its default) */
+    s->le_adv_len = s->le_rsp_len = 0;
     memset(s->le_evmask, 0, sizeof(s->le_evmask));
     s->le_evmask[0] = 0x1f;                     /* (its default) */
     s->scan_enable = 0;
@@ -658,18 +680,157 @@ static void controller_reset(MT7921State *s)
 static const uint8_t beacon_addr[6] = { 0x01, 0x42, 0x4f, 0x46, 0xfe, 0xc0 };
 static const uint8_t sensor_addr[6] = { 0x02, 0x42, 0x4f, 0x46, 0xfe, 0xc0 };
 
-/* an LE Advertising Report: one, of @type (ADV_IND 0, ADV_NONCONN_IND 3,
- * SCAN_RSP 4), from a random address */
-static void adv_report(MT7921State *s, uint8_t type, const uint8_t *addr,
-                       const uint8_t *data, int n, int8_t rssi)
+/* an LE Advertising Report: one, of @type (ADV_IND 0, ADV_SCAN_IND 2,
+ * ADV_NONCONN_IND 3, SCAN_RSP 4), from an address of @atype (0 public, 1
+ * random) */
+static void adv_report_t(MT7921State *s, uint8_t type, uint8_t atype,
+                         const uint8_t *addr, const uint8_t *data, int n,
+                         int8_t rssi)
 {
-    uint8_t e[48] = { 0x02, 1, type, 0x01 };
+    uint8_t e[48] = { 0x02, 1, type, atype };
 
+    n = MIN(n, 31);
     memcpy(e + 4, addr, 6);
     e[10] = n;
     memcpy(e + 11, data, n);
     e[11 + n] = rssi;
     ev_put(s, 0x3e, e, 12 + n);
+}
+
+/* ... from a random address (the devices near it) */
+static void adv_report(MT7921State *s, uint8_t type, const uint8_t *addr,
+                       const uint8_t *data, int n, int8_t rssi)
+{
+    adv_report_t(s, type, 0x01, addr, data, n, rssi);
+}
+
+/* ----------------------------------------- the shared Bluetooth air
+ *
+ * When the "bt-air" chardev is set (scripts/bt_air.py: its scene of
+ * advertisers, and other emulated Flipper Ones through it), the chip's LE
+ * radio is on a shared medium, in JSON lines as the Wi-Fi air's. While the
+ * host advertises, each interval (and its random delay) puts a PDU on it:
+ * {"tx": {"addr", "random", "type", "data", "rsp"}}; what the medium brings,
+ * {"rx": {... "rssi"}}, an LE scan reports: once per address and data when
+ * the host filters duplicates, and to an active scan a scannable one's
+ * scan response too. */
+static void hex_put(GString *j, const uint8_t *b, int n)
+{
+    for (int i = 0; i < n; i++) {
+        g_string_append_printf(j, "%02x", b[i]);
+    }
+}
+
+static void le_adv_tick(void *opaque)
+{
+    MT7921State *s = opaque;
+    const uint8_t *a = s->le_own_type & 1 ? s->le_rand : s->bdaddr;
+    g_autoptr(GString) j = NULL;
+    int64_t ms;
+
+    if (!s->le_adv_on) {
+        return;
+    }
+    if (qemu_chr_fe_backend_connected(&s->bt_air_chr)) {
+        j = g_string_new(NULL);
+        g_string_append_printf(j, "{\"tx\": {\"addr\": \"%02x:%02x:%02x:%02x:"
+                               "%02x:%02x\", \"random\": %u, \"type\": %u, "
+                               "\"data\": \"", a[5], a[4], a[3], a[2], a[1],
+                               a[0], s->le_own_type & 1, s->le_adv_type);
+        hex_put(j, s->le_adv_data, s->le_adv_len);
+        g_string_append(j, "\", \"rsp\": \"");
+        hex_put(j, s->le_rsp_data, s->le_rsp_len);
+        g_string_append(j, "\"}}\n");
+        qemu_chr_fe_write_all(&s->bt_air_chr, (uint8_t *)j->str, j->len);
+    }
+    /* its interval, at least 20 ms (as the standard's legacy minimum
+     * has it), and advDelay's 0 to 10 ms */
+    ms = MAX(s->le_adv_int * 625 / 1000, 20) + g_random_int_range(0, 11);
+    timer_mod(s->le_adv, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              ms * SCALE_MS);
+}
+
+/* an advertisement the air brings: reported if an LE scan runs */
+static void bt_air_heard(MT7921State *s, QDict *rx)
+{
+    const char *addr = qdict_get_try_str(rx, "addr");
+    const char *data = qdict_get_try_str(rx, "data") ?: "";
+    const char *rsp = qdict_get_try_str(rx, "rsp") ?: "";
+    int type = qdict_get_try_int(rx, "type", 3);
+    int atype = qdict_get_try_int(rx, "random", 1) ? 1 : 0;
+    int rssi = MAX(MIN(qdict_get_try_int(rx, "rssi", -60), 20), -127);
+    unsigned m[6];
+    uint8_t a[6], d[31], r[31];
+    int nd = MIN(strlen(data) / 2, sizeof(d));
+    int nr = MIN(strlen(rsp) / 2, sizeof(r));
+
+    if (!s->le_scan_on || !addr || type < 0 || type > 3 ||
+        sscanf(addr, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4],
+               &m[5]) != 6) {
+        return;
+    }
+    for (int i = 0; i < 6; i++) {
+        a[i] = m[5 - i];                        /* (HCI's order) */
+    }
+    for (int i = 0; i < nd; i++) {
+        unsigned v;
+
+        if (sscanf(data + 2 * i, "%2x", &v) != 1) {
+            return;
+        }
+        d[i] = v;
+    }
+    for (int i = 0; i < nr; i++) {
+        unsigned v;
+
+        if (sscanf(rsp + 2 * i, "%2x", &v) != 1) {
+            return;
+        }
+        r[i] = v;
+    }
+    if (s->le_scan_dup) {                       /* once per address, data */
+        g_autofree char *key = g_strdup_printf("%s/%d/%s", addr, type, data);
+
+        if (g_hash_table_contains(s->le_seen, key)) {
+            return;
+        }
+        g_hash_table_add(s->le_seen, g_steal_pointer(&key));
+    }
+    adv_report_t(s, type, atype, a, d, nd, rssi);
+    if (s->le_scan_active && (type == 0 || type == 2) && nr) {
+        adv_report_t(s, 0x04, atype, a, r, nr, rssi);
+    }
+}
+
+static int bt_air_can_receive(void *opaque)
+{
+    return AIR_LINE_MAX;
+}
+
+static void bt_air_receive(void *opaque, const uint8_t *buf, int size)
+{
+    MT7921State *s = opaque;
+
+    for (int i = 0; i < size; i++) {
+        if (buf[i] != '\n') {
+            if (s->bt_line_len < AIR_LINE_MAX - 1) {
+                s->bt_line[s->bt_line_len++] = buf[i];
+            }
+            continue;
+        }
+        s->bt_line[s->bt_line_len] = 0;
+        s->bt_line_len = 0;
+        {
+            QObject *o = qobject_from_json(s->bt_line, NULL);
+            QDict *d = qobject_to(QDict, o);
+            QDict *rx = d ? qdict_get_qdict(d, "rx") : NULL;
+
+            if (rx) {
+                bt_air_heard(s, rx);
+            }
+            qobject_unref(o);
+        }
+    }
 }
 
 /* advertising data: its flags (general discoverable, no BR/EDR), its
@@ -2483,6 +2644,9 @@ static void hci_command(MT7921State *s, const uint8_t *pkt, int len)
         } else {
             timer_del(s->beacon_ble);
         }
+        s->le_scan_on = plen && p[0];           /* (the air's, a new scan's
+                                                   duplicates forgotten) */
+        g_hash_table_remove_all(s->le_seen);
         ev_cc_status(s, op, 0);
         break;
     case 0x200b:                                /* LE Set Scan Parameters */
@@ -2508,11 +2672,44 @@ static void hci_command(MT7921State *s, const uint8_t *pkt, int len)
         ev_cc_status(s, op, 0);
         break;
     case 0x2005:                                /* LE Set Random Address */
+        if (plen >= 6) {
+            memcpy(s->le_rand, p, 6);
+        }
+        ev_cc_status(s, op, 0);
+        break;
     case 0x2006:                                /* LE Set Advertising
-                                                   Parameters */
+                                                   Parameters: its interval
+                                                   (the least), type, own
+                                                   address's type */
+        if (plen >= 6) {
+            s->le_adv_int = lduw_le_p(p);
+            s->le_adv_type = p[4];
+            s->le_own_type = p[5];
+        }
+        ev_cc_status(s, op, 0);
+        break;
     case 0x2008:                                /* LE Set Advertising Data */
     case 0x2009:                                /* LE Set Scan Response Data */
-    case 0x200a:                                /* LE Set Advertising Enable */
+        if (plen >= 1) {
+            uint8_t n = MIN(MIN(p[0], 31), plen - 1);
+
+            memcpy(op == 0x2008 ? s->le_adv_data : s->le_rsp_data, p + 1, n);
+            *(op == 0x2008 ? &s->le_adv_len : &s->le_rsp_len) = n;
+        }
+        ev_cc_status(s, op, 0);
+        break;
+    case 0x200a:                                /* LE Set Advertising Enable:
+                                                   onto the air, if it is
+                                                   on one */
+        s->le_adv_on = plen && p[0];
+        if (s->le_adv_on) {
+            timer_mod(s->le_adv, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      SCALE_MS);
+        } else {
+            timer_del(s->le_adv);
+        }
+        ev_cc_status(s, op, 0);
+        break;
     case 0x2024:                                /* LE Write Suggested Default
                                                    Data Length */
     case 0x2027:                                /* LE Add Device To
@@ -5206,6 +5403,9 @@ static void mt7921_realize(USBDevice *dev, Error **errp)
     s->br_page = timer_new_ns(QEMU_CLOCK_VIRTUAL, br_page_done, s);
     s->page = timer_new_ns(QEMU_CLOCK_VIRTUAL, page_done, s);
     s->beacon_ble = timer_new_ns(QEMU_CLOCK_VIRTUAL, beacon_ble, s);
+    s->le_adv = timer_new_ns(QEMU_CLOCK_VIRTUAL, le_adv_tick, s);
+    s->le_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                       NULL);
     s->le_conn_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, le_conn_done, s);
     s->hr_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hr_tick, s);
     g_queue_init(&s->aclq);
@@ -5218,6 +5418,9 @@ static void mt7921_realize(USBDevice *dev, Error **errp)
     /* the shared Wi-Fi air, if a chardev is on "air" (scripts/wifi_air.py) */
     qemu_chr_fe_set_handlers(&s->air_chr, wifi_air_can_receive,
                              wifi_air_receive, NULL, NULL, s, NULL, true);
+    /* the shared Bluetooth air, if one is on "bt-air" (scripts/bt_air.py) */
+    qemu_chr_fe_set_handlers(&s->bt_air_chr, bt_air_can_receive,
+                             bt_air_receive, NULL, NULL, s, NULL, true);
     s->ap_pending = g_byte_array_new();
     s->regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->sdr = mt7921_sdr_new(dev, s->regs);
@@ -5294,6 +5497,8 @@ static const Property mt7921_props[] = {
     DEFINE_PROP_STRING("sdr-speed", MT7921State, sdr_speed_prop),
     /* the shared Wi-Fi air (scripts/wifi_air.py; off unless set) */
     DEFINE_PROP_CHR("air", MT7921State, air_chr),
+    /* the shared Bluetooth air (scripts/bt_air.py; off unless set) */
+    DEFINE_PROP_CHR("bt-air", MT7921State, bt_air_chr),
     DEFINE_NIC_PROPERTIES(MT7921State, conf),
 };
 

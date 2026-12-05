@@ -12,6 +12,8 @@
                                          (4 GB and 64 GB unless told)
     ./flipperoneemu run --wifi-air ...   a shared Wi-Fi air (scripts/wifi_air.py
                                          is the medium); other Flipper Ones can join
+    ./flipperoneemu run --bt-air ...     a shared Bluetooth LE air (scripts/bt_air.py
+                                         is the medium, its advertisers a scene)
     ./flipperoneemu gui [-n NAME] [--linux]  the window; it starts the device too
     ./flipperoneemu stop [-n NAME]
     ./flipperoneemu status [-n NAME]
@@ -175,7 +177,8 @@ def cmd_run(args):
         make_lora_flash(d, lora)
     for sock in ("panel.sock", "monitor.sock", "cli.sock", "host.sock",
                  "usb.sock", "linux.sock", "linux4.sock", "lan.sock",
-                 "lora-air.sock", "cell-air.sock", "wifi-air.sock"):
+                 "lora-air.sock", "cell-air.sock", "wifi-air.sock",
+                 "bt-air.sock"):
         (d / sock).unlink(missing_ok=True)
     # the MCU's OTP: blank the first time, which the machine makes as the
     # chip leaves the factory (its IDs), the device's own from then on
@@ -282,6 +285,12 @@ def cmd_run(args):
         # others on it hear (the MT7921's "air" chardev)
         cmd += ["-chardev", f"socket,id=wifi-air,path={d / 'wifi-air.sock'},"
                 "server=on,wait=off", "-global", "mt7921.air=wifi-air"]
+    if getattr(args, "bt_air", False):
+        # the shared Bluetooth LE air: what the MT7921's host advertises goes
+        # onto it, and its LE scans hear what scripts/bt_air.py's scene and
+        # other emulated Flipper Ones advertise (its "bt-air" chardev)
+        cmd += ["-chardev", f"socket,id=bt-air,path={d / 'bt-air.sock'},"
+                "server=on,wait=off", "-global", "mt7921.bt-air=bt-air"]
     if getattr(args, "modem", False):
         # a 5G modem in the M.2 slot (a Quectel RM520N-GL, on the board's
         # hub): ModemManager's; its data through passt, if there; its GNSS
@@ -1077,6 +1086,12 @@ def main():
                                 "join it), so a frame one puts on a channel "
                                 "the others on it hear; needed for the "
                                 "device as an access point and for injection")
+            p.add_argument("--bt-air", action="store_true",
+                           help="a shared Bluetooth LE air at devices/NAME/"
+                                "bt-air.sock: scripts/bt_air.py is the medium "
+                                "(a scene of advertisers, and other emulated "
+                                "Flipper Ones), so what one advertises the "
+                                "others' LE scans hear")
             p.add_argument("--modem", action="store_true",
                            help="a 5G modem in the M.2 slot: a Quectel "
                                 "RM520N-GL (QMI) on the board's USB hub, "
