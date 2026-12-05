@@ -53,7 +53,8 @@ their PHYs, and with `--net` the first is on this PC's network: DHCP, DNS, and t
 internet through NAT. Its USB controllers come up, the second with the board's USB hub
 on it (a CoreChips SL6341: its USB 2.0 and SuperSpeed hubs, the MT7921 at SuperSpeed on
 its port 1; USB devices can be plugged into its USB-A and USB-C2 ports from QEMU's
-monitor), and with them its Type-C port, charger and battery: FlipCTL shows the charge,
+monitor, and connect once the board gives them VBUS: USB-C2's when its mux sees them
+and Linux turns it on), and with them its Type-C port, charger and battery: FlipCTL shows the charge,
 the power flow and both temperatures. A computer plugged into the USB-C port while
 Flipper OS runs reaches the RK3576, as on the device (the MCU switches the port's USB
 to it with its rail), and enumerates Flipper OS's USB gadget at high speed: its serial

@@ -832,6 +832,79 @@ def guest_uptime(con):
         return None
 
 
+def monitor(d, line):
+    """a command to the device's QEMU monitor: its answer"""
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(1)
+    s.connect(str(d / "monitor.sock"))
+
+    def prompt(until):
+        buf = b""
+        while not buf.rstrip().endswith(b"(qemu)") and time.time() < until:
+            try:
+                buf += s.recv(65536)
+            except socket.timeout:
+                pass
+        return buf.decode("latin1")
+    try:
+        prompt(time.time() + 5)
+        s.sendall(line.encode() + b"\n")
+        return prompt(time.time() + 5)
+    finally:
+        s.close()
+
+
+def upper_ports_checks(check, con, d):
+    """the upper ports, USB-A and USB-C2: a keyboard plugged into each (QEMU's
+    monitor), as the board powers them (flipper_one.c's flipper_one_upper)"""
+    c2 = st.board_of(d) == "f0b1c2"
+
+    def on_port(n, there=True):
+        want = "-ge 1" if there else "-eq 0"
+        out = con.run(f"for i in $(seq 40); do [ $(lsusb -t | grep -c "
+                      f"'Port 00{n}:.*usbhid') {want} ] && break; sleep 0.5; "
+                      f"done; lsusb -t | grep -c 'Port 00{n}:.*usbhid'",
+                      60) or []
+        return out[-1:] == (["1"] if there else ["0"])
+
+    def mux():
+        """the mux's interrupts, its port's data role, USB-C2's VBUS
+        regulator's use (F0B1C2's)"""
+        out = con.run("awk '/hd3ss3220/{s=0; for(i=2;i<=9;i++) s+=$i; print "
+                      "\"irqs\", s}' /proc/interrupts; for p in "
+                      "/sys/class/typec/port*; do readlink -f $p/device | "
+                      "grep -q 2-0047 && echo role $(cat $p/data_role); "
+                      "done; sudo cat /sys/kernel/debug/regulator/"
+                      "regulator_summary | awk '$1 == \"vusb_typec_up\" "
+                      "{print \"vbus\", $2}'", 60) or []
+        got = dict(line.split(" ", 1) for line in out if " " in line)
+        return got.get("irqs", ""), got.get("role", ""), got.get("vbus", "")
+
+    monitor(d, "device_add usb-kbd,bus=usb-bus.1,port=1.2,id=up-a")
+    check("the upper ports: a keyboard plugged into USB-A enumerates on the "
+          "hub's port 2 (its VBUS on: Linux's vusb_typea_up, the main "
+          "expander's P1_2)", on_port(2))
+    irqs, _, _ = mux()
+    monitor(d, "device_add usb-kbd,bus=usb-bus.1,port=1.3,id=up-c")
+    there = on_port(3)
+    n, role, vbus = mux()
+    check("... one into USB-C2 on port 3, once the mux has seen it as a sink: "
+          "its interrupt (" + ("through the main expander's P0_4" if c2 else
+                              "the RK3576's GPIO1_C0") +
+          "), the port a host's" +
+          (", its VBUS Linux's vusb_typec_up (nMUX_EN low)" if c2 else ""),
+          there and n.isdigit() and irqs.isdigit() and int(n) > int(irqs) and
+          role.startswith("[host]") and (vbus == "1" or not c2),
+          f"{there} irqs {irqs} -> {n}, role {role!r}, vbus {vbus!r}")
+    monitor(d, "device_del up-c")
+    gone = on_port(3, there=False)
+    _, _, vbus = mux()
+    check("... pulled out, it is gone" +
+          (" and USB-C2's VBUS off again" if c2 else ""),
+          gone and (vbus == "0" or not c2), f"{gone} vbus {vbus!r}")
+    monitor(d, "device_del up-a")
+
+
 def copy_card(src, dst):
     subprocess.run(["cp", "--reflink=auto", "--sparse=always", str(src),
                     str(dst)], check=True)
@@ -1096,6 +1169,7 @@ def checks(check, d, out, first_boot, off, net):
                   "3431:6341 5000 hub@2 onboard-usb-dev"] and
           at.get("0e8d:7961") == at.get("3431:6341", "?") + ".1",
           " / ".join(hubs))
+    upper_ports_checks(check, con, d)
     show = con.run("timeout 20 bluetoothctl show", 60) or []
     check("... BlueZ's controller, powered (MediaTek's, Bluetooth 5.2)",
           any("Controller 00:0C:E7:46:4F:01" in x for x in show) and

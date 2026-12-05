@@ -65,7 +65,7 @@ screen and its CLI.
       2026-11-24), BQ28Z620 (the gauge: a battery at 80 %, `battery=N`; 3100 mAh,
       the tree's, 2026-11-27), BQ25792 (the charger, no USB input yet; F0B1C2's
       a BQ25798), INA219
-      (VSYS), FUSB302 and HD3SS3220 (USB-C, nothing
+      (VSYS), FUSB302 and HD3SS3220 (USB-C and USB-C2, nothing
       plugged in) (2026-11-24): the self-check finds every chip; a charger to plug in
       (the window's Ctrl+U): the charger's flow, the battery charging over time, the
       USB-C chips' partner (2026-11-24); INA4230 ×5, the RK3576's rails and the control
@@ -222,7 +222,9 @@ screen and its CLI.
       and SuperSpeed hubs on USB1's two root ports, numbered as a DWC3 has
       them (QEMU patch 0026), the device tree's nodes; the MT7921 behind it at
       SuperSpeed; USB-A and USB-C2 to plug devices into (2026-11-27, log
-      109); a BR/EDR speaker near it that an inquiry finds, which pairs with
+      109), each with the VBUS the board switches (USB-A's on the main
+      expander, USB-C2's once its mux, the HD3SS3220, sees a sink and Linux
+      turns it on) (2026-12-05, log 165); a BR/EDR speaker near it that an inquiry finds, which pairs with
       SSP (Just Works) and answers SDP (an A2DP sink) (2026-11-27, log 114),
       and plays: A2DP (AVDTP 1.3, SBC), PipeWire's Bluetooth sink, what it
       plays to a file (`run --speaker`) (2026-11-27, log 115); its remote

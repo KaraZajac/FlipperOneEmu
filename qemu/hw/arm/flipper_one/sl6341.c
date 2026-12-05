@@ -18,7 +18,9 @@
  * (the MT7921), "2.2", "2.3" and "2.4" on the SuperSpeed hub.
  *
  * Its ports do what Linux's hub driver asks of them: powered, a
- * connection, a reset that enables, suspend; on the SuperSpeed hub its
+ * connection (a device there with VBUS: the board switches the upper
+ * ports' VBUS, sl6341_vbus(), and hears what is plugged in,
+ * sl6341_on_plug()), a reset that enables, suspend; on the SuperSpeed hub its
  * link states (Rx.Detect with nothing there, U0, U3 suspended), warm
  * reset, the U1 and U2 timeouts, the hub's depth. Its identity past its
  * IDs is not the chip's, which is not published: no strings, its
@@ -105,6 +107,7 @@ typedef struct Sl6341Port {
     USBPort port;
     uint16_t status;
     uint16_t change;
+    bool no_vbus;               /* its connector's VBUS off (the board's) */
 } Sl6341Port;
 
 typedef struct Sl6341State {
@@ -112,6 +115,8 @@ typedef struct Sl6341State {
     bool super;                 /* the SuperSpeed hub, else the USB 2.0 one */
     USBEndpoint *intr;
     Sl6341Port ports[NPORTS];
+    void (*plug)(void *opaque, USBDevice *hub, int port, bool in);
+    void *plug_opaque;
 } Sl6341State;
 
 OBJECT_DECLARE_SIMPLE_TYPE(Sl6341State, SL6341)
@@ -199,9 +204,10 @@ static void port_link(Sl6341Port *p, int state)
     p->status = (p->status & ~ST_SS_LINK) | state << 5;
 }
 
+/* a device there that has VBUS: what the hub sees */
 static bool port_present(Sl6341Port *p)
 {
-    return p->port.dev && p->port.dev->attached;
+    return p->port.dev && p->port.dev->attached && !p->no_vbus;
 }
 
 /* the port as it stands: its device there, or not */
@@ -248,12 +254,19 @@ static void sl6341_attach(USBPort *port)
 
     port_update(s, &s->ports[port->index]);
     notify(s);
+    if (s->plug) {
+        s->plug(s->plug_opaque, &s->dev, port->index + 1, true);
+    }
 }
 
 static void sl6341_detach(USBPort *port)
 {
     Sl6341State *s = port->opaque;
     Sl6341Port *p = &s->ports[port->index];
+
+    if (s->plug) {
+        s->plug(s->plug_opaque, &s->dev, port->index + 1, false);
+    }
 
     /* let the host know the device is gone */
     s->dev.port->ops->child_detach(s->dev.port, port->dev);
@@ -605,6 +618,41 @@ static void sl6341_unrealize(USBDevice *dev)
                                 &s->ports[i].port);
         }
     }
+}
+
+void sl6341_vbus(USBDevice *dev, int port, bool on)
+{
+    Sl6341State *s = SL6341(dev);
+    Sl6341Port *p = &s->ports[port - 1];
+
+    if (p->no_vbus == !on) {
+        return;
+    }
+    p->no_vbus = !on;
+    if (!on && p->port.dev && p->port.dev->attached &&
+        (p->status & ST_CONNECTION)) {
+        /* (its device off: the host forgets it, as when it is pulled) */
+        s->dev.port->ops->child_detach(s->dev.port, p->port.dev);
+    }
+    port_update(s, p);
+    notify(s);
+}
+
+bool sl6341_plugged(USBDevice *dev, int port)
+{
+    Sl6341Port *p = &SL6341(dev)->ports[port - 1];
+
+    return p->port.dev && p->port.dev->attached;
+}
+
+void sl6341_on_plug(USBDevice *dev,
+                    void (*fn)(void *opaque, USBDevice *hub, int port,
+                               bool in), void *opaque)
+{
+    Sl6341State *s = SL6341(dev);
+
+    s->plug = fn;
+    s->plug_opaque = opaque;
 }
 
 static const Property sl6341_properties[] = {

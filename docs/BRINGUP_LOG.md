@@ -5467,16 +5467,65 @@ register headers.
 
 164. **BirriaSDR's levels read at fixed gain: the Linux check's flake of log 162.** Log
      162's first Linux check had BirriaSDR's reads at 10 and 80 MSps 6.0 and 5.0 dB
-     high, the 40 MSps one right. Those are one LNA step each in the model's table: code 1 to 2
-     is 6.0 dB at 2.4 GHz and 5.0 dB at 5 GHz, and the check's levels (-40 and -46
-     dBFS for carriers of -62 and -68 dBm) are the model's at code 1. libbirriasdr
-     runs an AGC of its own while it reads, on by default (`birriasdr_set_agc_mode`,
-     the release's header): this far below its target (an RMS of -30 to -12 dBFS) it
-     steps 6 dB every 20 ms. The check took each level from a read's first 4,096
-     samples, so whether they came before the AGC's first step was the host's timing.
-     The emulator was right and the check was not. `sdr_read.py` now sets manual mode
-     and those codes (LNA 1, filter 0, digital 0) before its reads, as an app that
-     wants calibrated levels would, and the levels no longer depend on when the samples
-     come.
+     high, the 40 MSps one right. Those are one LNA step each in the model's table:
+     code 1 to 2 is 6.0 dB at 2.4 GHz and 5.0 dB at 5 GHz, and the check's levels (-40
+     and -46 dBFS for carriers of -62 and -68 dBm) are the model's at code 1.
+     libbirriasdr runs an AGC of its own while it reads, on by default
+     (`birriasdr_set_agc_mode`, the release's header): this far below its target (an
+     RMS of -30 to -12 dBFS) it steps 6 dB every 20 ms. The check took each level from
+     a read's first 4,096 samples, so whether they came before the AGC's first step
+     was the host's timing. The emulator was right and the check was not.
+     `sdr_read.py` now sets manual mode and those codes (LNA 1, filter 0, digital 0)
+     before its reads, as an app that wants calibrated levels would, and the levels no
+     longer depend on when the samples come.
      - **Checked:** `linux_check` PASS with it on both boards (log 163's runs, 416 and
        424 s), the three reads at their levels.
+
+165. **The upper USB ports as the board powers them, and USB-C2's mux where the trees
+     put it.** The model had the HD3SS3220 at 0x47 as the USB-C port's controller,
+     reacting to its charger. Both device trees put it on USB-C2, the upper port
+     (`typec_up_con`: a host's and a source's, its SuperSpeed lanes through the mux to
+     the hub's port 3), and switch the upper ports' VBUS on the main expander. USB-A's
+     is on P1_2 (`vusb_typea_up`), USB-C2's on F0B1C2 on P0_7 (`vusb_typec_up`, active
+     low), both from VCC5V0_DEVICE_S0 (P1_3). The f2 firmware's power service says the
+     same: "USB-C2's switch turns on when nMUX_EN is low and the mux sees a sink". In
+     the model, a device plugged in through QEMU's monitor connected whatever the board
+     did.
+     - **What Linux does, on F0B1C2** (its regulator summary): `vusb_typea_up` on,
+       held by a consumer; `vcc5v0_device`, `vcc3v3_usb_mux` and `vdd1v1_hub` on;
+       `vusb_typec_up` off until the mux reports a sink and Linux's `hd3ss3220` driver
+       makes the port a host, which turns it on.
+     - **The mux** (`usb_c.c`): its partner is what is plugged into USB-C2, a sink (its
+       Rd), and it attaches to it as a DFP unless set to be a sink only. It sets
+       INTERRUPT_STATUS at each change; its INT_N is low while that is set, its ID low
+       while attached as a DFP. It works while VDD5 (VCC5V0_DEVICE_S0) is up; without
+       it the chip does not answer on the bus and starts again as from reset. Its INT_N
+       goes to the RK3576's GPIO1_C0 on F0B0C1 and to the main expander's P0_4 on
+       F0B1C2.
+     - **The hub** (`sl6341.c`): each port's connector has a VBUS the board switches,
+       and a device there connects only while it is on; if it goes off under a
+       connected device, the host forgets that device, as when one is pulled out. The
+       hub tells the board what is plugged in or pulled out.
+     - **The board:** USB-A's VBUS needs P1_2 and P1_3. USB-C2's needs P1_3 and the
+       mux's ID, and on F0B1C2 P0_7 low too; on F0B0C1, whose P0_7 is an input, the ID
+       alone (assumed). Each switch's power-good goes to the expander (P0_6, P0_5).
+       The expander model now also reports which pins it drives low (`low`), for
+       nMUX_EN. At the emulator's start (Flipper OS in use, the MCU restarting) the
+       main expander's outputs are as Linux leaves them, which now includes USB-A's
+       switch, the hub's 1.1 V and the header's rails.
+     - **Not modelled:** the hub's own 1.1 V (P1_1) and reset (GPIO0_C4): the hub is on
+       regardless. Also F0B0C1's mux holding the bus low without VDD5 (its tree keeps
+       the rail on for that reason), and the switches' faults.
+     - **Checked**, by hand on both boards (keyboards plugged in and pulled out through
+       QEMU's monitor) and in `linux_check`, which has three new checks (PASS, 86 on
+       each board: F0B1C2 420 s, F0B0C1 412 s):
+       - a keyboard in USB-A enumerates on the hub's port 2;
+       - one in USB-C2 enumerates on port 3 once the mux has seen it, with its
+         interrupt counted. On F0B1C2 that interrupt arrives through the expander's
+         P0_4, then the expander's own on GPIO2_A7 (wired in log 163); on F0B0C1 on
+         GPIO1_C0. Its Type-C port becomes a host's (Linux numbers the two ports the
+         other way round on each board), and on F0B1C2 `vusb_typec_up` comes on;
+       - pulled out, it is gone, and on F0B1C2 its VBUS is off again.
+
+       Also: the smoke test PASS on both (68); `--uboot` PASS on both (26;
+       F0B1C2 323 s, F0B0C1 324 s).

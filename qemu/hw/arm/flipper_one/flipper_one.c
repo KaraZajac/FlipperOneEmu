@@ -108,7 +108,13 @@ struct FlipperOneState {
     uint16_t main_inputs;       /* ... the levels at its inputs */
     I2CSlave *charger;          /* ... the BQ25792 (F0B1C2: a BQ25798) */
     I2CSlave *usb_pd;           /* ... the USB-C port's FUSB302 */
-    I2CSlave *usb_mux;          /* ... and its HD3SS3220 */
+    I2CSlave *usb_mux;          /* ... USB-C2's HD3SS3220 */
+    struct USBDevice *hub[2];   /* the USB hub's two halves (USB 2, SS) */
+    bool dev5v;                 /* the upper ports' VCC5V0_DEVICE_S0 */
+    bool usba_en;               /* ... USB-A's switch (the expander's P1_2) */
+    bool nmux_low;              /* ... USB-C2's, nMUX_EN low (F0B1C2) */
+    bool mux_dfp;               /* ... the mux attached to a sink (its ID) */
+    bool c2_in[2];              /* ... a device in USB-C2, on each half */
     I2CSlave *pmic;             /* the RK3576's RK806, on its I2C1 */
     int usb;                    /* in the port: 0 nothing, 1 a charger, 2 a
                                    computer */
@@ -334,7 +340,6 @@ static void flipper_one_usb(FlipperOneState *s, int what)
     bq2579x_input(s->charger, what ? 5000 : 0, what == 1 ? 3000 : 500,
                   what == 1);
     fusb302_attach(s->usb_pd, rp_ma);
-    hd3ss3220_attach(s->usb_mux, rp_ma);
     rp2350_usb_vbus(&s->mcu, what != 0);
     flipper_one_usb_data(s);
     if (plugged && s->off) {
@@ -414,8 +419,11 @@ static void flipper_one_maskrom(void *opaque, int n, int level)
  * USB-C port, which a mux left on the Linux side would keep from it
  */
 #define MAIN_INPUTS     0x00ff      /* the main expander's pins 0-7 */
-#define MAIN_HOST_ON    ((1 << 8) | (1 << 11) | (1 << 12))  /* USB20_SEL,
-                                       VCC5V0_DEV_S0_EN, VCC5V0_SYS_S5_EN */
+#define MAIN_HOST_ON    ((1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | \
+                         (1 << 12) | (1 << 13) | (1 << 14))
+                        /* as Linux leaves them: USB20_SEL, HUB_PWR_EN,
+                         * TYPE_A_UP_SW_EN, VCC5V0_DEV_S0_EN,
+                         * VCC5V0_SYS_S5_EN, the header's 5 V and 3.3 V */
 /* F0B1C2's: P0_7 is an output, nMUX_EN, its pull-up not fitted; high (the
  * upper USB-C port's VBUS off) as the firmware starts it */
 #define C2_MAIN_INPUTS  0x007f
@@ -498,6 +506,94 @@ static void flipper_one_pd_int(void *opaque, int n, int level)
     if (s->c2) {
         rp2350_pin_drive(&s->mcu, C2_PD_INT, level ? -1 : 0);
         rk3576_gpio_in(&s->rk3576, 0, 13, level);
+    }
+}
+
+/*
+ * The upper ports, USB-A and USB-C2 (the hub's ports 2 and 3), as the main
+ * expander powers them (the device trees: vusb_typea_up on its P1_2,
+ * vcc5v0_device_s0 on P1_3, F0B1C2's vusb_typec_up on P0_7, active low): a
+ * device plugged in connects with its connector's VBUS. USB-A's switch
+ * passes VCC5V0_DEVICE_S0 while P1_2 is high; USB-C2's while the mux sees
+ * a sink there (its ID) and, on F0B1C2, nMUX_EN is low ("USB-C2's switch
+ * turns on when nMUX_EN is low and the mux sees a sink", the firmware's
+ * power service); on F0B0C1, whose P0_7 is an input, the mux's ID alone (as
+ * assumed). Each switch's power-good goes to the expander, high while its
+ * VBUS is up (P0_6, P0_5). The mux's VDD5 is VCC5V0_DEVICE_S0; its INT_N
+ * the RK3576's GPIO1_C0 on F0B0C1, the expander's P0_4 on F0B1C2 (their
+ * trees' usbmux interrupt). Not modelled: the hub's own 1.1 V (P1_1) and
+ * reset, F0B0C1's mux holding the bus without VDD5 (its tree keeps the rail
+ * on for that), the switches' faults.
+ */
+static void flipper_one_upper(FlipperOneState *s)
+{
+    bool a, c;
+
+    hd3ss3220_power(s->usb_mux, s->dev5v);      /* (its ID may follow) */
+    a = s->dev5v && s->usba_en;
+    c = s->dev5v && s->mux_dfp && (s->nmux_low || !s->c2);
+    for (int i = 0; i < 2; i++) {
+        if (s->hub[i]) {
+            sl6341_vbus(s->hub[i], 2, a);
+            sl6341_vbus(s->hub[i], 3, c);
+        }
+    }
+    flipper_one_main_input(s, 6, a);
+    flipper_one_main_input(s, 5, c);
+}
+
+static void flipper_one_dev5v(void *opaque, int n, int level)
+{
+    FlipperOneState *s = opaque;
+
+    s->dev5v = level;
+    flipper_one_upper(s);
+}
+
+static void flipper_one_usba_en(void *opaque, int n, int level)
+{
+    FlipperOneState *s = opaque;
+
+    s->usba_en = level;
+    flipper_one_upper(s);
+}
+
+static void flipper_one_nmux(void *opaque, int n, int level)
+{
+    FlipperOneState *s = opaque;
+
+    s->nmux_low = level;                        /* (the "low" output) */
+    flipper_one_upper(s);
+}
+
+static void flipper_one_mux_id(void *opaque, int n, int level)
+{
+    FlipperOneState *s = opaque;
+
+    s->mux_dfp = !level;
+    flipper_one_upper(s);
+}
+
+static void flipper_one_mux_int(void *opaque, int n, int level)
+{
+    FlipperOneState *s = opaque;
+
+    if (s->c2) {
+        flipper_one_main_input(s, 4, level);
+    } else {
+        rk3576_gpio_in(&s->rk3576, 1, 16, level);
+    }
+}
+
+/* a device plugged into USB-C2 or pulled out: the mux sees its Rd */
+static void flipper_one_hub_plug(void *opaque, struct USBDevice *hub,
+                                 int port, bool in)
+{
+    FlipperOneState *s = opaque;
+
+    if (port == 3) {
+        s->c2_in[hub == s->hub[1]] = in;
+        hd3ss3220_sink(s->usb_mux, s->c2_in[0] || s->c2_in[1]);
     }
 }
 
@@ -1992,7 +2088,10 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
             qdev_prop_set_string(hub, "port", i ? "2" : "1");
             qdev_prop_set_bit(hub, "super", i);
             qdev_realize_and_unref(hub, usb1, &error_fatal);
+            s->hub[i] = USB_DEVICE(hub);
+            sl6341_on_plug(s->hub[i], flipper_one_hub_plug, s);
         }
+        flipper_one_upper(s);           /* (its ports' VBUS as it is now) */
         qdev_prop_set_string(bt, "port", "2.1");
         /* (its access point's uplink: a -nic of model mt7921, if any) */
         qemu_configure_nic_device(bt, false, "mt7921");
@@ -2320,6 +2419,21 @@ static void flipper_one_init(MachineState *ms)
     qdev_connect_gpio_out(DEVICE(s->usb_pd), 0,
                           qemu_allocate_irq(flipper_one_pd_int, s, 0));
     s->usb_mux = i2c_slave_create_simple(s->main_bus.bus, "hd3ss3220", 0x47);
+    qdev_connect_gpio_out_named(DEVICE(s->usb_mux), "int", 0,
+                                qemu_allocate_irq(flipper_one_mux_int, s, 0));
+    qdev_connect_gpio_out_named(DEVICE(s->usb_mux), "id", 0,
+                                qemu_allocate_irq(flipper_one_mux_id, s, 0));
+    /* the upper ports' power (flipper_one_upper): P1_2, P1_3, and on
+     * F0B1C2 P0_7 low */
+    qdev_connect_gpio_out_named(DEVICE(s->main_expander), "pins", 10,
+                                qemu_allocate_irq(flipper_one_usba_en, s, 0));
+    qdev_connect_gpio_out_named(DEVICE(s->main_expander), "pins", 11,
+                                qemu_allocate_irq(flipper_one_dev5v, s, 0));
+    if (s->c2) {
+        qdev_connect_gpio_out_named(DEVICE(s->main_expander), "low", 7,
+                                    qemu_allocate_irq(flipper_one_nmux, s,
+                                                      0));
+    }
     fo_battery_start(&s->battery);
 
     /* the USB-C port's USB 2: the mux (the main expander's pin 8), and the

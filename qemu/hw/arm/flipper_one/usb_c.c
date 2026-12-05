@@ -1,25 +1,32 @@
 /*
- * The USB-C port's chips, on I2C
+ * The USB-C ports' chips, on I2C
  *
- * The Flipper One's main bus has its USB-C power delivery PHY, an onsemi
- * FUSB302B, at 0x22, and its port controller and mux, a TI HD3SS3220, at
- * 0x47. Both keep what is written to their settings, the FUSB302 as its
- * datasheet starts them (SW_RES puts them back; its interrupts clear when
- * read; the FIFO address does not advance), the HD3SS3220 likewise
+ * The Flipper One's main bus has its USB-C port's power delivery PHY, an
+ * onsemi FUSB302B, at 0x22, and USB-C2's port controller and mux, a TI
+ * HD3SS3220, at 0x47 (USB-C2, the upper port: a host's, its SuperSpeed
+ * lanes through the mux to the hub's port 3; the device trees'
+ * typec_up_con). Both keep what is written to their settings, the FUSB302
+ * as its datasheet starts them (SW_RES puts them back; its interrupts clear
+ * when read; the FIFO address does not advance), the HD3SS3220 likewise
  * (I2C_SOFT_RESET; INTERRUPT_STATUS is cleared by writing 1).
  *
- * The partner is nothing, or a source on CC1 (fusb302_attach(),
- * hd3ss3220_attach()): a charger, its Rp offering 0.9, 1.5 or 3 A. Then
- * the FUSB302 sees VBUS (VBUSOK), the Rp's level on the CC it measures
- * (BC_LVL, CC1's), and its toggling, if it ran, ends as a sink on CC1
- * (TOGSS, I_TOGDONE); I_VBUSOK and I_BC_LVL come at each change. Its INT_N
- * is low while an interrupt is set that MASK, MASKA, MASKB and CONTROL0's
- * INT_MASK let through, to the main expander. No PD message is sent or
- * received: its FIFOs stay empty. The HD3SS3220 attaches as a sink (UFP)
- * with the cable on CC1, unless it is set to be a source only, and says
- * what current it detected; it raises INTERRUPT_STATUS at each change (its
- * INT_N goes nowhere the MCU reads). Its identification registers are
- * assumed: its name in ASCII from the top address down.
+ * The FUSB302's partner is nothing, or a source on CC1 (fusb302_attach()):
+ * a charger, its Rp offering 0.9, 1.5 or 3 A. Then it sees VBUS (VBUSOK),
+ * the Rp's level on the CC it measures (BC_LVL, CC1's), and its toggling,
+ * if it ran, ends as a sink on CC1 (TOGSS, I_TOGDONE); I_VBUSOK and
+ * I_BC_LVL come at each change. Its INT_N is low while an interrupt is set
+ * that MASK, MASKA, MASKB and CONTROL0's INT_MASK let through. No PD
+ * message is sent or received: its FIFOs stay empty.
+ *
+ * The HD3SS3220's partner is what is plugged into USB-C2 (hd3ss3220_sink()):
+ * a device, a sink (its Rd on CC1). It attaches as a DFP to it unless it is
+ * set to be a sink only, raising INTERRUPT_STATUS at each change, its INT_N
+ * low while that is set and its ID low while attached as a DFP (which the
+ * board's switch takes for VBUS). It works while VDD5 is up
+ * (hd3ss3220_power(): the board's VCC5V0_DEVICE_S0): without it the chip
+ * does not answer on the bus and starts again as from reset. Its
+ * identification registers are assumed: its name in ASCII from the top
+ * address down.
  *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
@@ -239,8 +246,10 @@ enum { H_STATUS = 0x08, H_CONTROL = 0x09, H_GENERAL = 0x0a,
 
 #define H_INTERRUPT_STATUS  0x10
 #define H_SOFT_RESET        0x08
-#define H_ATTACHED_SNK      (2 << 6)    /* CONTROL: attached as a UFP */
-#define H_MODE_DFP          (2 << 4)    /* GENERAL: a source only */
+#define H_ATTACHED          0xc0        /* CONTROL: ATTACHED_STATE */
+#define H_ATTACHED_DFP      (1 << 6)    /* ... as a DFP: a sink there */
+#define H_MODE              0x30        /* GENERAL: MODE_SELECT */
+#define H_MODE_UFP          (1 << 4)    /* ... a sink only */
 
 static const uint8_t hd_id[8] = "0223BSU";      /* "USB3220", reversed */
 
@@ -249,29 +258,52 @@ struct Hd3ss3220State {
     uint8_t status, control, general;
     uint8_t ptr;
     bool have_ptr;
-    int rp_ma;                      /* the partner's Rp: none, 0 */
+    bool sink;                      /* a sink at the cable's end (its Rd) */
+    bool powered;                   /* VDD5 up */
+    qemu_irq int_out;               /* INT_N: 0 asserted */
+    qemu_irq id_out;                /* ID: 0 while attached as a DFP */
 };
+
+static void hd_pins(Hd3ss3220State *s)
+{
+    qemu_set_irq(s->int_out,
+                 !(s->powered && (s->control & H_INTERRUPT_STATUS)));
+    qemu_set_irq(s->id_out, !(s->powered &&
+                              (s->control & H_ATTACHED) == H_ATTACHED_DFP));
+}
 
 /* attached or not, as the partner and its mode have it */
 static void hd_look(Hd3ss3220State *s)
 {
-    bool attached = s->rp_ma && (s->general & 0x30) != H_MODE_DFP;
-    uint8_t detect = !s->rp_ma ? 0 : s->rp_ma >= 3000 ? 3 :
-                     s->rp_ma >= 1500 ? 1 : 0;
+    bool attached = s->powered && s->sink &&
+                    (s->general & H_MODE) != H_MODE_UFP;
 
-    if (attached != !!(s->control & H_ATTACHED_SNK)) {
+    if (attached != ((s->control & H_ATTACHED) == H_ATTACHED_DFP)) {
         s->control = (s->control & ~0xe0) | H_INTERRUPT_STATUS |
-                     (attached ? H_ATTACHED_SNK : 0);   /* CC1: CABLE_DIR 0 */
+                     (attached ? H_ATTACHED_DFP : 0);   /* CC1: CABLE_DIR 0 */
     }
-    s->status = (s->status & ~0x30) | (attached ? detect << 4 : 0);
+    hd_pins(s);
 }
 
-void hd3ss3220_attach(I2CSlave *dev, int rp_ma)
+void hd3ss3220_sink(I2CSlave *dev, bool sink)
 {
     Hd3ss3220State *s = HD3SS3220(dev);
 
-    s->rp_ma = rp_ma;
+    s->sink = sink;
     hd_look(s);
+}
+
+static void hd_reset(DeviceState *dev);
+
+void hd3ss3220_power(I2CSlave *dev, bool on)
+{
+    Hd3ss3220State *s = HD3SS3220(dev);
+
+    if (on == s->powered) {
+        return;
+    }
+    s->powered = on;
+    hd_reset(DEVICE(s));                        /* (as it starts) */
 }
 
 static uint8_t hd_read(Hd3ss3220State *s, uint8_t a)
@@ -288,8 +320,6 @@ static uint8_t hd_read(Hd3ss3220State *s, uint8_t a)
     return 0;
 }
 
-static void hd_reset(DeviceState *dev);
-
 static void hd_write(Hd3ss3220State *s, uint8_t a, uint8_t v)
 {
     switch (a) {
@@ -299,6 +329,7 @@ static void hd_write(Hd3ss3220State *s, uint8_t a, uint8_t v)
     case H_CONTROL:
         s->control = (s->control & ~(0x06 | (v & H_INTERRUPT_STATUS))) |
                      (v & 0x06);                        /* DRP duty cycle */
+        hd_pins(s);
         break;
     case H_GENERAL:
         if (v & H_SOFT_RESET) {
@@ -333,8 +364,15 @@ static int hd_send(I2CSlave *i2c, uint8_t data)
 
 static int hd_event(I2CSlave *i2c, enum i2c_event event)
 {
-    if (event == I2C_START_SEND) {
-        HD3SS3220(i2c)->have_ptr = false;
+    Hd3ss3220State *s = HD3SS3220(i2c);
+
+    if (event == I2C_START_SEND || event == I2C_START_RECV) {
+        if (!s->powered) {
+            return -1;                          /* no ACK */
+        }
+        if (event == I2C_START_SEND) {
+            s->have_ptr = false;
+        }
     }
     return 0;
 }
@@ -345,6 +383,15 @@ static void hd_reset(DeviceState *dev)
 
     s->status = s->control = s->general = 0;
     hd_look(s);
+}
+
+static void hd_init(Object *obj)
+{
+    Hd3ss3220State *s = HD3SS3220(obj);
+
+    s->powered = true;                          /* (until the board says) */
+    qdev_init_gpio_out_named(DEVICE(obj), &s->int_out, "int", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->id_out, "id", 1);
 }
 
 static void hd_class_init(ObjectClass *klass, const void *data)
@@ -368,6 +415,7 @@ static const TypeInfo usb_c_types[] = {
         .name = TYPE_HD3SS3220,
         .parent = TYPE_I2C_SLAVE,
         .instance_size = sizeof(Hd3ss3220State),
+        .instance_init = hd_init,
         .class_init = hd_class_init,
     },
 };

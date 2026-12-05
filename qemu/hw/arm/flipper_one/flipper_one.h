@@ -273,9 +273,17 @@ void iqs7211e_touch(struct I2CSlave *dev, bool touching, int x, int y, int p);
 /* mt7921.c: the MT7921's Bluetooth, a USB device on its bus while @on (its
  * PMU_EN): each power-up a cold chip */
 #define TYPE_MT7921 "mt7921"
-/* the board's USB hub, a CoreChips SL6341: one of its two hubs (sl6341.c) */
+/* the board's USB hub, a CoreChips SL6341: one of its two hubs (sl6341.c);
+ * a port's (1 ... 4) connector's VBUS, on unless told (a device there
+ * connects with it); whether a device is plugged in there, VBUS or not; and
+ * what is plugged in or pulled out, as it happens */
 #define TYPE_SL6341 "sl6341"
 struct USBDevice;
+void sl6341_vbus(struct USBDevice *dev, int port, bool on);
+bool sl6341_plugged(struct USBDevice *dev, int port);
+void sl6341_on_plug(struct USBDevice *dev,
+                    void (*fn)(void *opaque, struct USBDevice *hub, int port,
+                               bool in), void *opaque);
 void mt7921_power(struct USBDevice *dev, bool on);
 
 /* the 5G modem in the M.2 slot (rm520n.c): on the hub's port 4 while the
@@ -339,9 +347,12 @@ void bq2579x_input(struct I2CSlave *dev, int mv, int ma, bool dcp);
 enum { FO_SUPPLY_SHUTDOWN = 1, FO_SUPPLY_SHIP = 2, FO_SUPPLY_RESET = 3 };
 void bq2579x_on_supply(struct I2CSlave *dev,
                        void (*fn)(void *opaque, int what), void *opaque);
-/* usb_c.c: a source on the USB-C port, offering @rp_ma (its Rp), or none */
+/* usb_c.c: a source on the USB-C port, offering @rp_ma (its Rp), or none;
+ * a sink (a device) plugged into USB-C2 or not, and its mux's VDD5 (its
+ * "int" GPIO output INT_N, "id" its ID: low while attached as a DFP) */
 void fusb302_attach(struct I2CSlave *dev, int rp_ma);
-void hd3ss3220_attach(struct I2CSlave *dev, int rp_ma);
+void hd3ss3220_sink(struct I2CSlave *dev, bool sink);
+void hd3ss3220_power(struct I2CSlave *dev, bool on);
 
 /* ---------------------------------------------- the main bus, on pins */
 
