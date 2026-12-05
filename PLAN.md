@@ -105,8 +105,8 @@ screen and its CLI.
       STI9287CA on GPIO13), its RGB Power LED and the WS2812s' boost, its trackpad
       turned half round, a BQ25798, the INA219's 10 mΩ shunt, the FUSB302's interrupt
       to the RK3576, the Wi-Fi's switched 3.3 V; the main expander's interrupt to the
-      RK3576 on both boards; `run --board f2` (2026-12-05, log 163). Not yet: its SIM
-      card's detect and select
+      RK3576 on both boards; `run --board f2` (2026-12-05, log 163), the default since
+      log 168 (`run --board f1` for F0B0C1). Not yet: its SIM card's detect and select
 
 ## M3: the RK3576 to a shell ◐
 - ☑ The cluster: 4× Cortex-A53 and 4× Cortex-A72, GIC-400, the generic timer at 24 MHz,

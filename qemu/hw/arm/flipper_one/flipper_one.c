@@ -171,7 +171,7 @@ struct FlipperOneState {
     bool bootsel;
 };
 
-#define FO_REV_DEFAULT  "f0b0c1"
+#define FO_REV_DEFAULT  "f0b1c2"         /* as the MCU firmware's default */
 
 /*
  * The board's two revisions: F0B0C1, and F0B1C2, whose control board the
@@ -2752,8 +2752,8 @@ static void flipper_one_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "rev", flipper_one_get_rev,
                                   flipper_one_set_rev);
     object_class_property_set_description(oc, "rev",
-        "The board's revision, as its device trees name it (f0b0c1 unless "
-        "told, or f0b1c2): the configuration of u-boot.itb that SPL takes");
+        "The board's revision, as its device trees name it (f0b1c2 unless "
+        "told, or f0b0c1): the configuration of u-boot.itb that SPL takes");
     object_class_property_add_bool(oc, "deep-idle", flipper_one_get_deep_idle,
                                    flipper_one_set_deep_idle);
     object_class_property_set_description(oc, "deep-idle",

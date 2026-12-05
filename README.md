@@ -160,9 +160,9 @@ the MCU switches its power on, and Flipper OS's interface replaces that screen.
 
 ```sh
 ./flipperoneemu run [-n NAME] [--detach] [--gdb PORT]   # a device without the window
-./flipperoneemu run --board f2 ...   # ... the newer board, rev. F0B1C2, and the MCU
-                                     # firmware's build for it (its f2 target, the
-                                     # firmware's default; f1, rev. F0B0C1, unless told)
+./flipperoneemu run --board f1 ...   # ... the older board, rev. F0B0C1, and the MCU
+                                     # firmware's build for it (its f1 target; f2, rev.
+                                     # F0B1C2, the firmware's default, unless told)
 ./flipperoneemu run --bootsel ...    # ... started with BOOTSEL held: the boot ROM's USB boot
 ./flipperoneemu run --usbip 3240 ... # ... its USB given to this PC: sudo scripts/usbip_attach.py
                                      # (with Flipper OS running, its USB gadget's)

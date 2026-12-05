@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Headless smoke test: does the MCU firmware boot and work in FlipperOneEmu?
 
-    scripts/smoke_test.py [--keep] [--out DIR] [--uf2 FILE | --board f2]
+    scripts/smoke_test.py [--keep] [--out DIR] [--uf2 FILE | --board f1|f2]
 
 Boots a throwaway device, devices/smoke-PID (removed at the end unless
 --keep), and checks it through its sockets, as a program would:
@@ -327,8 +327,8 @@ def main():
     ap.add_argument("--uf2", help="the MCU firmware (default: the newest "
                     "recovery .uf2 fetched)")
     ap.add_argument("--board", choices=("f1", "f2"),
-                    help="the board (run --board): f1, rev. F0B0C1 (the "
-                    "default), or f2, rev. F0B1C2, each with the newest MCU "
+                    help="the board (run --board): f2, rev. F0B1C2 (the "
+                    "default), or f1, rev. F0B0C1, each with the newest MCU "
                     "firmware for it")
     ap.add_argument("--gdb", type=int, metavar="PORT",
                     help="the device's gdb stub, for `./flipperoneemu gdb "
@@ -414,10 +414,10 @@ def usbip_cli(port, command):
 
 
 def board_of(d):
-    """the device's board: the one its MCU firmware is built for (f1's
-    F0B0C1, f2's F0B1C2; the launcher's board_rev())"""
+    """the device's board: the one its MCU firmware is built for (f2's
+    F0B1C2, f1's F0B0C1; the launcher's board_rev())"""
     uf2 = json.loads((d / "firmware.json").read_text())["uf2"]
-    return "f0b1c2" if "-f2-" in pathlib.Path(uf2).name else "f0b0c1"
+    return "f0b0c1" if "-f1-" in pathlib.Path(uf2).name else "f0b1c2"
 
 
 def body(check, name, d, out, port):

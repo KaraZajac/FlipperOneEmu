@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """A flash image from .uf2 files, as the RP2350's flash would hold them.
 
-    scripts/uf2.py OUT.bin firmware/mcu/BUILD/flipper-one-mcu-f1-recovery-*.uf2
+    scripts/uf2.py OUT.bin firmware/mcu/BUILD/flipper-one-mcu-f2-recovery-*.uf2
     scripts/uf2.py --place-all OUT.bin APP.uf2
 
 OUT.bin is the 16 MiB flash, erased (0xff), with each block of the UF2 files

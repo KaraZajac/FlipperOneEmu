@@ -5597,9 +5597,31 @@ register headers.
        mode (`+QIND: airplanestatus,1` on the AT port, `+CFUN: 4`, AT+CFUN=1 answered
        `+CME ERROR: 3`). The modem is disabled with it (ModemManager's log:
        disabling, disabled, power low; its signal 0), and `qmicli
-       --dms-get-operating-mode` says low-power, HW restricted yes. Unblocked, it is online and registered again in
-       2 s.
+       --dms-get-operating-mode` says low-power, HW restricted yes. Unblocked, it is
+       online and registered again in 2 s.
      - **Checked.** `linux_check --uboot`, which runs the modem, has a new check
        (the rfkill blocked: DMS's low power, hardware restricted, the modem off the
        network; unblocked: online, registered): PASS on both boards (27; F0B0C1
        327 s, F0B1C2 329 s), its DIAG checks (Rayhunter's) among them.
+
+168. **F0B1C2, the board unless told.** The MCU firmware's default build is its f2
+     target, for the board rev. F0B1C2 (log 163), but the emulator went on making
+     F0B0C1s unless told. Now a new device is an F0B1C2 with the newest f2 build, and
+     `run --board f1` makes an F0B0C1.
+     - **What changes:** a new device's flash (`run` without `--uf2` or `--board`)
+       comes from the newest f2 recovery .uf2 (the launcher's `BOARD`). A device keeps
+       the board its firmware is for (its `firmware.json`), so the ones made before
+       stay F0B0C1s. A build whose name says neither (`-f1-`, `-f2-`: one of one's
+       own) is taken for f2, the firmware's default target. The machine's `rev` is
+       f0b1c2 unless told (QEMU run by hand). The checks make F0B1C2s unless
+       `--board f1` (`smoke_test`, `linux_check`, `sdr_scene_check`); the Wi-Fi and
+       Bluetooth ones F0B1C2s now.
+     - **Checked**, every check on the new default board: the smoke test PASS (68,
+       41 s; `--board f1` the same); `linux_check` PASS (86, 459 s), its first run
+       failing once on the internal microphone's recording (its check showed only the
+       other channel's figures: now both channels'), not since; `--uboot` PASS (27,
+       341 s); `--mcu-update` PASS (9, 169 s); `--lora` PASS (9, 218 s); `--maskrom`
+       PASS (30, 16 s); `sdr_scene_check` PASS (80 s); `wifi_air_check` PASS (126 s),
+       `wifi_ap_check` PASS (92 s), `wifi_wpa2_check` PASS (109 s), `wifi_eap_check`
+       PASS (112 s), `wifi_wpa3_check` PASS (148 s), `wifi_portal_check` PASS (107 s),
+       `wifi_redblue_check` PASS (134 s); `bt_air_check` PASS (169 s).

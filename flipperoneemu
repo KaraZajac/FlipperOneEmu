@@ -5,9 +5,10 @@
 (the RK3576).
 
     ./flipperoneemu run [-n NAME] [--uf2 FILE] [--detach] [--gdb PORT]
-    ./flipperoneemu run --board f2 ...   the newer board, rev. F0B1C2, and the
-                                         MCU firmware's build for it (f1:
-                                         rev. F0B0C1, the default)
+    ./flipperoneemu run --board f1 ...   the older board, rev. F0B0C1, and the
+                                         MCU firmware's build for it (f2:
+                                         rev. F0B1C2, the default, as the
+                                         firmware's)
     ./flipperoneemu run --linux [BUILD] ...  Flipper OS's kernel on the RK3576
                                          (scripts/fetch_os.py fetches a build)
     ./flipperoneemu run --memory 8|16 ...  a device of the model with 8 GB of
@@ -63,6 +64,8 @@ QEMU = ROOT / "build" / "qemu" / "qemu-system-aarch64"
 BOOTROM = ROOT / "firmware" / "bootrom" / "A4" / "bootrom-combined.bin"
 OS_DIR = ROOT / "firmware" / "os"
 SCRIPTS = ROOT / "scripts"
+BOARD = "f2"        # the board unless told: rev. F0B1C2, the MCU firmware's
+                    # default target (f1: rev. F0B0C1)
 
 
 def die(msg):
@@ -91,7 +94,7 @@ def newest(pattern):
 def make_flash(d, uf2):
     """flash.bin from a recovery .uf2, and the firmware's ELF beside it"""
     if not uf2:
-        uf2 = newest("firmware/mcu/*/flipper-one-mcu-f1-recovery-*.uf2")
+        uf2 = newest(f"firmware/mcu/*/flipper-one-mcu-{BOARD}-recovery-*.uf2")
         if not uf2:
             die("no MCU firmware: run scripts/fetch_firmware.py, or give --uf2")
     uf2 = pathlib.Path(uf2).resolve()
@@ -198,8 +201,8 @@ def cmd_run(args):
     if not otp.exists():
         with open(otp, "wb") as f:
             f.truncate(16 << 10)
-    # (the board's revision: the one the MCU firmware is built for, f1's
-    # F0B0C1 or f2's F0B1C2; its wiring, and the device tree that goes)
+    # (the board's revision: the one the MCU firmware is built for, f2's
+    # F0B1C2 or f1's F0B0C1; its wiring, and the device tree that goes)
     machine = (f"flipper-one,flash={d / 'flash.bin'},otp={otp},"
                f"log=mculog,ufs-gb={model['ufs']},rev={board_rev(d)}")
     if args.bootsel:
@@ -854,12 +857,14 @@ def cmd_key(args):
 
 
 def board_rev(d):
-    """the board revision the device's MCU firmware is for (f0b0c1, f0b1c2)"""
+    """the board revision the device's MCU firmware is for (f0b0c1, f0b1c2):
+    its build's name says (Flipper's builds: -f1- or -f2-); a build whose
+    name does not is taken for the firmware's default target, f2"""
     try:
         uf2 = json.loads((d / "firmware.json").read_text())["uf2"]
-        return "f0b1c2" if "-f2-" in pathlib.Path(uf2).name else "f0b0c1"
     except (OSError, ValueError, KeyError):
-        return "f0b0c1"
+        uf2 = ""
+    return "f0b0c1" if "-f1-" in pathlib.Path(uf2).name else "f0b1c2"
 
 
 def device_disks(d, info):
@@ -1045,9 +1050,9 @@ def main():
             p.add_argument("--uf2", help="make the flash anew from this recovery .uf2")
             p.add_argument("--board", choices=("f1", "f2"),
                            help="the board, and the flash made anew from the "
-                                "newest MCU firmware for it: f1 (rev. F0B0C1, "
-                                "the default) or f2 (rev. F0B1C2, the "
-                                "firmware's own default)")
+                                "newest MCU firmware for it: f2 (rev. F0B1C2, "
+                                "the default, as the firmware's) or f1 (rev. "
+                                "F0B0C1)")
             p.add_argument("--detach", action="store_true", help="run in the background")
             p.add_argument("--gdb", type=int, metavar="PORT", help="QEMU's gdb stub")
             p.add_argument("--usbip", type=int, metavar="PORT",

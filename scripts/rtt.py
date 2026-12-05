@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """The MCU firmware's log from its SEGGER RTT buffer, through QEMU's monitor.
 
-    scripts/rtt.py MONITOR.sock firmware/mcu/BUILD/flipper-one-mcu-f1-firmware-*.elf
+    scripts/rtt.py MONITOR.sock firmware/mcu/BUILD/flipper-one-mcu-f2-firmware-*.elf
     scripts/rtt.py MONITOR.sock 0x20005350
 
 The firmware writes its log to RTT (a ring in its RAM, which a debugger

@@ -1616,7 +1616,8 @@ def checks(check, d, out, first_boot, off, net):
           "--mic's file, at its level)",
           len(stat) == 4 and abs(stat[1] - MIC_HZ) <= 5 and
           abs(stat[0] - MIC_PEAK / 32768) < 0.005 and stat[2] < 0.001,
-          str(rec[-12:]))
+          f"left, right: peak, Hz {stat} (want {MIC_PEAK / 32768:.4f}, "
+          f"{MIC_HZ}; 0)" if stat else str(rec[-12:]))
     # a headset in the jack (the panel link): its microphone, on the right
     # channel, hears the file too; pulled out, nothing again
     def right_peak():
@@ -2426,8 +2427,8 @@ def main():
                     "and a 64 GB UFS unless told, 8 GB, or 16 GB and a "
                     "128 GB UFS")
     ap.add_argument("--board", choices=("f1", "f2"),
-                    help="the board (run --board): f1, rev. F0B0C1 (the "
-                    "default), or f2, rev. F0B1C2, each with the newest MCU "
+                    help="the board (run --board): f2, rev. F0B1C2 (the "
+                    "default), or f1, rev. F0B0C1, each with the newest MCU "
                     "firmware for it")
     args = ap.parse_args()
     global MEMORY_GB, UFS_GB
