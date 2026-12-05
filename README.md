@@ -180,7 +180,11 @@ scripts/fetch_os.py                  # a Flipper OS build: its kernel, initrd an
                                      # and other emulated Flipper Ones join too — so a frame one
                                      # puts on a channel the others on it hear. Run an AP on the
                                      # chip (hostapd/wpa_supplicant) and it beacons onto the air
-                                     # and takes clients (toward injection, two Flippers red/blue)
+                                     # and takes clients (toward injection, two Flippers red/blue).
+                                     # Its networks open, WPA2 (--beacon-security wpa2) or
+                                     # WPA2-Enterprise (wpa2-eap: PEAP, EAP-TTLS); its clients
+                                     # join a device's own WPA2 AP too (--client-psk,
+                                     # --client-eap); `wifi_air.py --selftest`
 ./flipperoneemu run --linux --lan ... # ... and a cable in its second port, to a LAN at
                                      # devices/NAME/lan.sock (QEMU's stream netdev): a VM
                                      # joins it with -netdev stream,addr.type=unix,

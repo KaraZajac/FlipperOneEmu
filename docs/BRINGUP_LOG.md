@@ -5104,3 +5104,93 @@ register headers.
        `~/Apps/Test`, the Python Runtime fetched from FlipCTL's catalogue along with it, 31
        MB; installed again with the runtime there already; a wrong SHA-256 in the catalogue
        refused, the file left out and the launcher's exit status 1.
+
+158. **WPA2 on the shared air for real, and the device as a WPA2 access point.** The shared
+     air's medium (`scripts/wifi_air.py`) advertised WPA2 for the air picture only, and its
+     clients joined open networks alone. POMEGRANATE's handshake capture, its downgrade test
+     and an enterprise evil twin all need secured networks with real clients on them.
+     - **The ciphers** (`scripts/air_crypto.py`, standard library only, pure Python): AES
+       (the S-box generated, not typed), its key wrap (RFC 3394) and CCM (RFC 3610, CCMP's),
+       MD4 and DES for MS-CHAPv2 (RFC 2759) and its keys (RFC 3079), 802.11's PRF, PTK and
+       EAPOL-Key MIC. `python3 scripts/air_crypto.py` checks each against its published
+       vectors: FIPS-197, RFC 3394 4.1, RFC 3610 #1, RFC 1320, the classic DES example, RFC
+       2759 9.2 (ChallengeHash, NtPasswordHash, NT-Response, AuthenticatorResponse), RFC
+       3079 3.5.3, 802.11i's PRF test case 1, the PSK of 802.11 J.4: 19 of 19.
+     - **WPA2-Personal in the medium** (`--beacon-security wpa2`, `--beacon-psk`): its AP
+       runs the 4-way handshake after an association (message 1, then 3 with its GTK wrapped
+       under the KEK, each retried four times; a wrong MIC, a wrong passphrase: let go), and
+       its clients, told passphrases (the medium's own; `--client-psk SSID=PASS` for a
+       device's AP), answer it; then their data is CCMP's both ways. A client's payload is
+       an LLC/SNAP frame now (IEEE 802's local experimental ethertype, 0x88b5, its name in
+       it), which an AP's host receives as such.
+     - **The device as a WPA2 AP: its data went nowhere.** On a device running an AP on the
+       air (log 152), mt76 hands the chip its data frames as 802.3 (its encapsulation
+       offload), and the model sent 802.3 frames to the station side's uplink (passt) only:
+       nothing an AP sends its clients reached the air, Linux's EAPOL message 1 among them
+       (the open AP's check had looked at the association alone). Now an 802.3 frame from
+       the host while the chip is an AP goes onto the air as the chip makes it: QoS data
+       from the DS (addr1 its destination, addr2 the BSSID, addr3 its source), LLC/SNAP and
+       its ethertype, EAPOL at TID 7. The keys the host installs (STA_REC_UPDATE's KEY_V2,
+       tag 0x11: CCMP's, by WLAN index; its "add" is Linux's set_key_cmd, SET_KEY 0) are
+       kept, and a frame to an index with a key goes onto the air CCMP-ciphered (its key
+       index in the header: a group frame's the GTK's), as the chip ciphers it.
+     - **Two things a real client does, found against Linux's authenticator:** it leaves its
+       WPS element out of a secured network's association (wpa_supplicant's AP code took it
+       as a WPS enrolment and waited for EAP-WSC, never starting the 4-way handshake), and
+       it carries WMM's element (an AP sends a station without it plain data, a 24-byte
+       header, which the clients had not read). The medium's frames are read by their
+       header's length now, QoS or not.
+     - **Checked.** `wifi_air.py --selftest` (in this process, no device): three clients
+       keyed as their AP, its CCMP data taken; one with another passphrase kept out; a
+       capture of messages 1 and 2 checked with the passphrase, as a cracker would, and not
+       with another. `scripts/wifi_wpa2_check.py` (new; a device): a WPA2-PSK AP on the
+       chip (wpa_supplicant's AP mode) beacons; the medium's client runs the 4-way handshake
+       with Linux's authenticator and is authorized (so Linux took its messages 2 and 4, it
+       Linux's 3, its GTK unwrapped); its CCMP data reaches the AP's interface deciphered by
+       mac80211; and the AP's own frames to it, ciphered by the chip with the key Linux gave
+       it, are deciphered by the client: PASS (109 s). Three CCMPs
+       agree, the medium's (Python), the chip model's (C, QEMU's AES) and mac80211's.
+       No regression: `wifi_air_check` PASS (112 s), `wifi_ap_check` PASS (93 s),
+       `wifi_redblue_check` PASS (135 s), `linux_check` PASS (413 s). The model rebuilt;
+       no QEMU patch.
+
+159. **WPA2-Enterprise on the shared air: 802.1X, and an evil twin.** POMEGRANATE's
+     enterprise evil twin asks whether a client checks the server's certificate, and
+     captures what it gives if not; it needs clients that speak EAP the ways real ones do.
+     - **The tunnel** (`scripts/air_eap.py`): TLS 1.2 through Python's ssl on memory BIOs,
+       either end; its keying material (the MSK, PEAP's label "client EAP encryption",
+       EAP-TTLS's "ttls keying material") from the master secret ssl writes to its key log
+       (Python's ssl has no exporter) and the two hellos' randoms, through TLS 1.2's PRF.
+       Both ends' MSK agree. The medium's test CA and its server's certificate are made once
+       with the openssl command (`build/air-certs/`, kept out of the repository), and an
+       evil twin's, of a CA of its own.
+     - **EAP**, a supplicant's and a server's: EAP-MSCHAPv2; PEAP (PEAPv0: its inner EAP
+       without a header but for the EAP-TLV result) with MS-CHAPv2 inside; EAP-TTLS with PAP
+       (Diameter's AVPs); the TLS messages fragmented at 1000 bytes and each fragment
+       acknowledged; a NAK naming the method a client wants. A client's profile: its method,
+       identity and password, the outer identity it gives in the clear
+       (anonymous@domain), and the CA it checks the server against, or none. The server
+       keeps every MS-CHAPv2 response and PAP password it is given, as a twin's would.
+     - **In the medium** (`--beacon-security wpa2-eap`): its AP's RSN element has the 802.1X
+       AKM; after an association it runs EAP (its requests retried), then on EAP-Success the
+       4-way handshake with the MSK's first 32 bytes as its PMK. Its clients by default:
+       user<i>@air.test, PEAP, PEAP and EAP-TTLS in turn, the first of each three checking
+       the medium's CA; `--client-eap SSID=METHOD:IDENTITY:PASSWORD[:novalidate]` for a
+       device's network. The device's monitor reads it: `wifi_sniff.py` counts each
+       transmitter's 802.1X (EAP's methods, its successes, the 4-way handshake's messages)
+       and the identities sent in the clear.
+     - **Checked.** `python3 scripts/air_eap.py`: tunnels (a client checking the server up;
+       data through it; both MSKs the same; a client trusting another CA refuses the
+       server, one checking nothing takes any), then each method with the right password
+       (both MSKs the same) and a wrong one (refused), and a twin: the checking client gives
+       it nothing, the PEAP client that does not its MS-CHAPv2 response (its password found
+       from it offline), the EAP-TTLS one its password itself: 14 of 14. `wifi_air.py
+       --selftest` has the same twin on the air: the medium's enterprise network first,
+       each client keyed from its MSK, then the twin in its place. `scripts/wifi_eap_check.py`
+       (new; a device's monitor, listening
+       before the medium starts: a client authenticates within a second or two): each
+       client's EAP identity heard in the clear, the outer one (anonymous@air.test);
+       PEAP's and EAP-TTLS's exchanges, and the EAP-TTLS client's NAK of the PEAP offered
+       first; each one's EAP-Success, then its 4-way handshake, then its data protected:
+       PASS (111 s). Linux's own 802.1X authenticator is not in the
+       image (hostapd), so the device as an enterprise AP is POMEGRANATE's to stand.

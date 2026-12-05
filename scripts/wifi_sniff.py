@@ -22,6 +22,11 @@ does, for SECONDS, and prints one line per finding, "key value...":
     signal ADDR DBM              radiotap's antenna signal, the mean
     rate KIND N                  data by its PHY: legacy, ht, vht, he
     freq MHZ                     radiotap's channel
+    eapol ADDR WHAT N            802.1X each transmitter sent, unprotected:
+                                 start, eap-identity, eap-peap, eap-ttls,
+                                 eap-mschapv2, eap-nak, eap-success,
+                                 eap-failure; the 4-way handshake's m1-m4
+    identity ADDR NAME           an EAP identity sent in the clear
 """
 import collections
 import socket
@@ -118,6 +123,7 @@ def main():
     sent, to = collections.Counter(), collections.Counter()
     names, kinds, rates, freqs = {}, {}, collections.Counter(), set()
     signals = collections.defaultdict(list)
+    eapol, idents = collections.Counter(), {}
     end = time.time() + secs
     while time.time() < end:
         try:
@@ -172,6 +178,10 @@ def main():
                 sent[a2, "data"] += 1
                 to[a1] += 1
                 rates[phy] += 1
+                hl = 26 if sub & 8 else 24
+                if not flags & 0x40 and \
+                        f[hl:hl + 8] == b"\xaa\xaa\x03\x00\x00\x00\x88\x8e":
+                    eap(f[hl + 8:], a2, eapol, idents)
     print("frames", frames)
     for b, ssid in sorted(bss.items()):
         print("bss", b, ssid)
@@ -192,6 +202,33 @@ def main():
         print("rate", k, n)
     for x in sorted(f for f in freqs if f):
         print("freq", x)
+    for (a, what), n in sorted(eapol.items()):
+        print("eapol", a, what, n)
+    for a, name in sorted(idents.items()):
+        print("identity", a, name)
+
+
+def eap(e, a2, eapol, idents):
+    """an 802.1X frame (EAPOL), counted by what it is"""
+    if len(e) < 4:
+        return
+    if e[1] == 1:
+        eapol[a2, "start"] += 1
+    elif e[1] == 0 and len(e) >= 8:
+        code = e[4]
+        n = int.from_bytes(e[6:8], "big")
+        typ = e[8] if n > 4 and len(e) > 8 else None
+        what = ({1: "identity", 3: "nak", 13: "tls", 21: "ttls", 25: "peap",
+                 26: "mschapv2"}.get(typ, str(typ)) if typ is not None else
+                {3: "success", 4: "failure"}.get(code, "?"))
+        eapol[a2, "eap-" + what] += 1
+        if code == 2 and typ == 1:
+            idents[a2] = e[9:4 + n].decode(errors="replace")
+    elif e[1] == 3 and len(e) >= 7:
+        info = e[5] << 8 | e[6]
+        m = (3 if info & 0x100 else 1) if info & 0x80 else \
+            (4 if info & 0x200 else 2)
+        eapol[a2, f"m{m}"] += 1
 
 
 if __name__ == "__main__":

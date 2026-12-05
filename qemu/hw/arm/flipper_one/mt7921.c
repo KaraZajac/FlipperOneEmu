@@ -151,6 +151,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(MT7921State, MT7921)
 #define WMT_MAX         64              /* a WMT event at most */
 #define HCI_EV_WMT      0xe4
 
+#define OAP_WCIDS       32              /* (mt7921's WTBL: 20 of them) */
+
 /* WMT's operations (btmtk.h) */
 enum {
     WMT_PATCH_DWNLD = 0x1, WMT_TEST = 0x2, WMT_WAKEUP = 0x3, WMT_HIF = 0x4,
@@ -316,6 +318,13 @@ struct MT7921State {
     int oap_bcn_len;
     uint16_t oap_seq;
     QEMUTimer *oap_beacon;
+    /* the keys the host installs (STA_REC_UPDATE's KEY_V2), CCMP's, by
+     * WLAN index (a station's pairwise key; the BSS's own, its group key),
+     * with which the chip ciphers what it puts on the air as an AP */
+    uint8_t oap_tk[OAP_WCIDS][16];
+    uint8_t oap_keyid[OAP_WCIDS];       /* (0 pairwise; the GTK's, 1 ...) */
+    bool oap_tk_on[OAP_WCIDS];
+    uint64_t oap_pn[OAP_WCIDS];
 };
 
 enum { AP_NONE, AP_AUTH, AP_ASSOC };
@@ -3495,7 +3504,10 @@ static void wifi_air_receive(void *opaque, const uint8_t *buf, int size)
  * on the AP's channel), go up to the host, and the host's answers
  * (authentication, association, data) go back out through wifi_tx. The
  * association itself is the host's (hostapd's); the chip only carries the
- * frames. */
+ * frames. Its data comes from mt76 as 802.3 (oap_tx_8023: made 802.11 for
+ * the air), ciphered with the CCMP keys the host installs (STA_REC_UPDATE's
+ * KEY_V2); what it hears ciphered goes up as heard, and mac80211 deciphers
+ * it with its own copy of the key. */
 static void oap_beacon_tick(void *opaque)
 {
     MT7921State *s = opaque;
@@ -3518,6 +3530,7 @@ static void oap_stop(MT7921State *s)
     }
     s->oap_on = false;
     timer_del(s->oap_beacon);
+    memset(s->oap_tk_on, 0, sizeof(s->oap_tk_on));
 }
 
 /* the beacon the firmware was handed (its frame, @n bytes): keep it, and
@@ -4403,6 +4416,113 @@ static void wifi_txs(MT7921State *s, uint16_t wcid, uint8_t pid,
     wifi_in(s, 0, r, 40, NULL, 0);
 }
 
+/* CCMP (IEEE 802.11 12.5.3) of a QoS data frame of three addresses (@n
+ * bytes, its header 26) under @tk (its index @keyid) at packet number @pn,
+ * into @out: the frame with its Protected bit, CCMP's header, the
+ * ciphertext and its 8-byte MIC. Its length */
+static int ccmp_seal(const uint8_t *tk, int keyid, uint64_t pn,
+                     const uint8_t *f, int n, uint8_t *out)
+{
+    AES_KEY k;
+    uint8_t nonce[13], blk[32] = { 0 }, x[16], a[16], ks[16];
+    int pl = n - 26;
+
+    AES_set_encrypt_key(tk, 128, &k);
+    nonce[0] = f[24] & 0x0f;                    /* its priority (TID) */
+    memcpy(nonce + 1, f + 10, 6);               /* A2 */
+    for (int i = 0; i < 6; i++) {               /* PN5 ... PN0 */
+        nonce[7 + i] = pn >> (8 * (5 - i));
+    }
+    memcpy(out, f, 26);
+    out[1] |= 0x40;
+    out[26] = pn;
+    out[27] = pn >> 8;
+    out[28] = 0;
+    out[29] = 0x20 | keyid << 6;                /* ExtIV, its key */
+    for (int i = 0; i < 4; i++) {
+        out[30 + i] = pn >> (16 + 8 * i);
+    }
+    /* the MIC: CBC-MAC over B0, the AAD (FC masked, A1-A3, the fragment
+     * number, the TID), the plaintext */
+    x[0] = 0x59;                                /* Adata, M 8, L 2 */
+    memcpy(x + 1, nonce, 13);
+    x[14] = pl >> 8;
+    x[15] = pl;
+    AES_encrypt(x, x, &k);
+    blk[1] = 24;
+    blk[2] = f[0] & 0x8f;
+    blk[3] = (f[1] & 0x47) | 0x40;
+    memcpy(blk + 4, f + 4, 18);
+    blk[22] = f[22] & 0x0f;
+    blk[24] = f[24] & 0x0f;
+    for (int j = 0; j < 32; j += 16) {
+        for (int i = 0; i < 16; i++) {
+            x[i] ^= blk[j + i];
+        }
+        AES_encrypt(x, x, &k);
+    }
+    for (int j = 0; j < pl; j += 16) {
+        for (int i = 0; i < 16 && j + i < pl; i++) {
+            x[i] ^= f[26 + j + i];
+        }
+        AES_encrypt(x, x, &k);
+    }
+    /* CTR: counter 1 on for the data, 0 for the MIC */
+    a[0] = 0x01;
+    memcpy(a + 1, nonce, 13);
+    for (int j = 0, c = 1; j < pl; j += 16, c++) {
+        a[14] = c >> 8;
+        a[15] = c;
+        AES_encrypt(a, ks, &k);
+        for (int i = 0; i < 16 && j + i < pl; i++) {
+            out[34 + j + i] = f[26 + j + i] ^ ks[i];
+        }
+    }
+    a[14] = a[15] = 0;
+    AES_encrypt(a, ks, &k);
+    for (int i = 0; i < 8; i++) {
+        out[34 + pl + i] = x[i] ^ ks[i];
+    }
+    return 34 + pl + 8;
+}
+
+/* an 802.3 frame the host sends while the chip is an AP on the shared air
+ * (mt76's 802.3 encapsulation offload, to a station it serves, its WLAN
+ * index @wcid): onto the air as the chip makes it, a QoS data frame from the
+ * DS (addr1 the frame's destination, addr2 the BSSID, addr3 its source),
+ * LLC/SNAP and the ethertype before its payload; EAPOL at TID 7, as
+ * mac80211 sends it; ciphered (CCMP) once the host has given that index a
+ * key */
+static void oap_tx_8023(MT7921State *s, int wcid, const uint8_t *e, int n)
+{
+    uint8_t f[2400], sealed[2400 + 16];
+    uint16_t etype;
+
+    if (n < 14 || n - 14 + 34 > (int)sizeof(f)) {
+        return;
+    }
+    etype = lduw_be_p(e + 12);
+    f[0] = 0x88;                                /* QoS data */
+    f[1] = 0x02;                                /* from the DS */
+    f[2] = f[3] = 0;
+    memcpy(f + 4, e, 6);
+    memcpy(f + 10, s->oap_bssid, 6);
+    memcpy(f + 16, e + 6, 6);
+    stw_le_p(f + 22, (s->oap_seq++ & 0xfff) << 4);
+    stw_le_p(f + 24, etype == 0x888e ? 7 : 0);
+    memcpy(f + 26, "\xaa\xaa\x03\x00\x00\x00", 6);
+    stw_be_p(f + 32, etype);
+    memcpy(f + 34, e + 14, n - 14);
+    if (wcid < OAP_WCIDS && s->oap_tk_on[wcid]) {
+        wifi_air_send(s, s->oap_ch, sealed,
+                      ccmp_seal(s->oap_tk[wcid], s->oap_keyid[wcid],
+                                ++s->oap_pn[wcid], f, n - 14 + 34, sealed),
+                      -40);
+        return;
+    }
+    wifi_air_send(s, s->oap_ch, f, n - 14 + 34, -40);
+}
+
 /* a frame the host sends: a 4-byte length, the TXD (16 words: DW0 its
  * length + 64, DW1 the WLAN index and the header's format, 0 802.3 or 2
  * 802.11; DW3 NO_ACK; DW5 the PID and TX_STATUS_HOST), the frame at 68 */
@@ -4432,7 +4552,12 @@ static void wifi_tx(MT7921State *s, const uint8_t *b, int len)
                  ap_five(net) ? TXS_HE_MCS11 : TXS_HT_MCS15);
     }
     if (((txd1 >> 16) & 3) == 0) {             /* 802.3: as it is */
-        ap_uplink(s, b + 68, n);
+        if (s->oap_on) {                        /* (an AP: to its station,
+                                                   on the air) */
+            oap_tx_8023(s, txd1 & 0x3ff, b + 68, n);
+        } else {
+            ap_uplink(s, b + 68, n);
+        }
     } else {
         /* onto the shared air too (the channel it is on): other Flippers
          * and the medium hear what this one transmits */
@@ -4703,8 +4828,38 @@ static void wifi_uni(MT7921State *s, uint16_t cid, uint8_t seq,
         wifi_event(s, 0x01, seq, 0, r, 8);
         break;
     case 0x03:                                  /* STA_REC_UPDATE (a client's
-                                                   association is the host's;
-                                                   only acknowledged) */
+                                                   association is the host's):
+                                                   a key (KEY_V2, tag 0x11),
+                                                   CCMP's, kept by its WLAN
+                                                   index (the header's bytes
+                                                   1 and 6); its removal */
+        if (n >= 8) {
+            int wcid = pl[1] | pl[6] << 8;
+
+            for (int o = 8; o + 4 <= n;) {
+                int tag = lduw_le_p(pl + o), ln = lduw_le_p(pl + o + 2);
+
+                if (ln < 4 || o + ln > n) {
+                    break;
+                }
+                if (tag == 0x11 && ln >= 8 && wcid < OAP_WCIDS) {
+                    /* (its "add" is Linux's set_key_cmd: SET_KEY 0,
+                     * DISABLE_KEY 1; then a cipher's key) */
+                    bool add = !pl[o + 4] && pl[o + 5] && ln >= 8 + 36;
+                    const uint8_t *k = pl + o + 8;
+
+                    s->oap_tk_on[wcid] = add && k[0] == 5 && k[3] == 16;
+                    if (s->oap_tk_on[wcid]) {
+                        memcpy(s->oap_tk[wcid], k + 4, 16);
+                        s->oap_keyid[wcid] = k[2] & 3;
+                        s->oap_pn[wcid] = 0;
+                    }
+                }
+                o += ln;
+            }
+        }
+        wifi_event(s, 0x01, seq, 0, r, 8);
+        break;
     case 0x05:                                  /* SUSPEND */
     case 0x06:                                  /* OFFLOAD */
     case 0x07:                                  /* HIF_CTRL */

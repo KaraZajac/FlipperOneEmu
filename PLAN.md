@@ -289,7 +289,16 @@ screen and its CLI.
       wpa_supplicant AP mode: the firmware's offloaded beacon put on the air on its
       channel, clients joining through the host); and two emulated Flipper Ones on one
       shared air, red against blue (one injects a rogue AP and a deauth flood, the
-      other in monitor mode flags both) — for POMEGRANATE (2026-11-30, logs 150–153)
+      other in monitor mode flags both) — for POMEGRANATE (2026-11-30, logs 150–153);
+      WPA2 on it for real (2026-12-04, logs 158 and 159): the medium's networks and
+      clients WPA2-Personal (the 4-way handshake, CCMP) and WPA2-Enterprise (802.1X:
+      PEAP-MSCHAPv2 and EAP-TTLS/PAP through a TLS tunnel, EAP-MSCHAPv2; clients that
+      check the server's certificate and clients that do not, an evil twin's capture in
+      its self-test), its ciphers its own (`air_crypto.py`, `air_eap.py`, checked
+      against their published vectors); the device as a WPA2 access point whose
+      clients' data is carried both ways: the AP's frames on the air (the chip's
+      802.3 path, which had gone nowhere), ciphered with the keys Linux installs,
+      a medium client authorized by Linux's own authenticator
 - ☑ The M.2 slot (Key B: its USB on the hub's port 4) and a 5G modem in it (`run
       --modem`): a Quectel RM520N-GL's QMI interface (rm520n.c), qmi_wwan's, on while
       Linux's tree has the slot's supply up and its power-off and reset lines released;

@@ -447,12 +447,14 @@ def png_pixels(path, points):
 def sniffed(lines):
     """scripts/wifi_sniff.py's findings: by kind, then address (and what)"""
     s = {"from": {}, "to": {}, "name": {}, "signal": {}, "bss": {},
-         "beacons": {}, "rate": {}, "freq": []}
+         "beacons": {}, "rate": {}, "freq": [], "eapol": {}, "identity": {}}
     for line in lines or []:
         w = line.split(" ")
         try:
-            if w[0] == "from" and len(w) == 4:
-                s["from"][w[1], w[2]] = int(w[3])
+            if w[0] in ("from", "eapol") and len(w) == 4:
+                s[w[0]][w[1], w[2]] = int(w[3])
+            elif w[0] == "identity" and len(w) >= 3:
+                s["identity"][w[1]] = " ".join(w[2:])
             elif w[0] in ("to", "signal", "beacons", "rate") and len(w) == 3:
                 s[w[0]][w[1]] = int(w[2])
             elif w[0] in ("name", "bss") and len(w) >= 3:
