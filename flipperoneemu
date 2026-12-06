@@ -9,6 +9,10 @@
                                          MCU firmware's build for it (f2:
                                          rev. F0B1C2, the default, as the
                                          firmware's)
+    ./flipperoneemu run --uf2 FILE [--board f1|f2] ...  one's own build of
+                                         the MCU firmware (its recovery.uf2,
+                                         -DFW_RECOVERY=ON); --board says the
+                                         board if its build or name does not
     ./flipperoneemu run --linux [BUILD] ...  Flipper OS's kernel on the RK3576
                                          (scripts/fetch_os.py fetches a build)
     ./flipperoneemu run --memory 8|16 ...  a device of the model with 8 GB of
@@ -50,6 +54,7 @@ import glob
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import socket
@@ -91,7 +96,19 @@ def newest(pattern):
     return pathlib.Path(found[-1]) if found else None
 
 
-def make_flash(d, uf2):
+def uf2_target(uf2):
+    """the board a recovery .uf2 is for: its build's FW_TARGET, else its CI
+    name's (flipper-one-mcu-f2-recovery-...), else None"""
+    cache = uf2.parent / "CMakeCache.txt"
+    if cache.exists():
+        m = re.search(r"^FW_TARGET:\w+=(\w+)$", cache.read_text(), re.M)
+        if m:
+            return m.group(1)
+    m = re.search(r"-(f\d+)-", uf2.name)
+    return m.group(1) if m else None
+
+
+def make_flash(d, uf2, target=None):
     """flash.bin from a recovery .uf2, and the firmware's ELF beside it"""
     if not uf2:
         uf2 = newest(f"firmware/mcu/*/flipper-one-mcu-{BOARD}-recovery-*.uf2")
@@ -103,8 +120,16 @@ def make_flash(d, uf2):
     if r.returncode:
         die(f"could not make a flash image from {uf2}")
     elf = pathlib.Path(str(uf2).replace("-recovery-", "-firmware-")).with_suffix(".elf")
+    if not elf.exists():
+        elf = uf2.parent / "flipperone-mcu-firmware.elf"
+    if not elf.exists():
+        print(f"flipperoneemu: warning: no ELF beside {uf2.name} (CI's "
+              "-firmware- .elf, or a build's flipperone-mcu-firmware.elf): "
+              "log, where and gdb have no symbols", file=sys.stderr)
+    target = target or uf2_target(uf2)
     (d / "firmware.json").write_text(json.dumps({
         "uf2": str(uf2), "elf": str(elf) if elf.exists() else None,
+        "target": target,
         "made": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=1) + "\n")
 
 
@@ -174,10 +199,10 @@ def cmd_run(args):
     if getattr(args, "ufs_factory", False) and (d / "ufs-nv.img").exists():
         die(f"--ufs-factory: for a new device ({args.name}'s UFS has its own "
             "state: its ufs-nv.img)")
+    # (--board alone: the newest build of the firmware for it; with --uf2,
+    # the board that one is for)
     board = getattr(args, "board", None)
-    if board:                   # (the newest build of the firmware for it)
-        if args.uf2:
-            die("--board or --uf2: the firmware's build says the board")
+    if board and not args.uf2:
         args.uf2 = newest(f"firmware/mcu/*/flipper-one-mcu-{board}-recovery-"
                           "*.uf2")
         if not args.uf2:
@@ -186,7 +211,7 @@ def cmd_run(args):
     d.mkdir(parents=True, exist_ok=True)
     model = device_model(d, getattr(args, "memory", None))
     if args.uf2 or not (d / "flash.bin").exists():
-        make_flash(d, args.uf2)
+        make_flash(d, args.uf2, board)
     lora = getattr(args, "lora", None)
     if lora is not None and (lora or not (d / "lora-flash.bin").exists()):
         make_lora_flash(d, lora)
@@ -858,15 +883,27 @@ def cmd_key(args):
     return 0
 
 
+REVS = {"f1": "f0b0c1", "f2": "f0b1c2"}     # FW_TARGET: the board's revision
+WARNED = set()
+
+
 def board_rev(d):
     """the board revision the device's MCU firmware is for (f0b0c1, f0b1c2):
-    its build's name says (Flipper's builds: -f1- or -f2-); a build whose
-    name does not is taken for the firmware's default target, f2"""
+    as run --board said with --uf2, else its build's FW_TARGET or its name's
+    (Flipper's builds: -f1- or -f2-; uf2_target()); else, with a warning,
+    the firmware's default target's, f2"""
     try:
-        uf2 = json.loads((d / "firmware.json").read_text())["uf2"]
-    except (OSError, ValueError, KeyError):
-        uf2 = ""
-    return "f0b0c1" if "-f1-" in pathlib.Path(uf2).name else "f0b1c2"
+        info = json.loads((d / "firmware.json").read_text())
+        target = info.get("target") or uf2_target(pathlib.Path(info["uf2"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        target = None
+    if target not in REVS and d not in WARNED:
+        WARNED.add(d)
+        print(f"flipperoneemu: warning: which board the MCU firmware is for "
+              f"is not known ({target or 'no target'}): {BOARD}'s "
+              f"({REVS[BOARD]}), the firmware's default, assumed; run --uf2 "
+              "FILE --board f1|f2 says", file=sys.stderr)
+    return REVS.get(target, REVS[BOARD])
 
 
 def device_disks(d, info):
@@ -1049,12 +1086,15 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("-n", "--name", default="one", help="the device (devices/NAME)")
         if name == "run":
-            p.add_argument("--uf2", help="make the flash anew from this recovery .uf2")
+            p.add_argument("--uf2", help="make the flash anew from this recovery .uf2 "
+                                         "(a build's recovery.uf2: -DFW_RECOVERY=ON)")
             p.add_argument("--board", choices=("f1", "f2"),
                            help="the board, and the flash made anew from the "
                                 "newest MCU firmware for it: f2 (rev. F0B1C2, "
                                 "the default, as the firmware's) or f1 (rev. "
-                                "F0B0C1)")
+                                "F0B0C1); with --uf2, the board that firmware "
+                                "is for, whatever its build or name says (it "
+                                "picks Linux's device tree)")
             p.add_argument("--detach", action="store_true", help="run in the background")
             p.add_argument("--gdb", type=int, metavar="PORT", help="QEMU's gdb stub")
             p.add_argument("--usbip", type=int, metavar="PORT",
