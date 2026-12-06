@@ -381,9 +381,7 @@ to this one:
 ```sh
 cd flipperone-mcu-firmware && source scripts/toolchain/fbtenv.sh
 cmake --preset f2-recovery && cmake --build --preset f2-recovery
-cmake -S . -B build/f1-recovery -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DFW_TARGET=f1 -DFW_RECOVERY=ON  # f1 has no recovery preset
-cmake --build build/f1-recovery
+cmake --preset f1-recovery && cmake --build --preset f1-recovery  # (from 30 Nov. 2026)
 cd ../FlipperOneEmu
 ./flipperoneemu run -n mine --uf2 ../flipperone-mcu-firmware/build/f2-recovery/recovery.uf2 --linux
 ./flipperoneemu run -n mine --uf2 ~/Downloads/recovery.uf2 --board f2  # moved out

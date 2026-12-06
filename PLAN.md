@@ -55,6 +55,9 @@ screen and its CLI.
       picture of the screen, where the cores are; a folder per emulated Flipper One;
       gdb on it with the firmware's symbols, the MCU first and the RK3576's clusters
       as more inferiors (2026-11-25, log 83)
+- ☑ One's own build of the MCU firmware: its `recovery.uf2` (`-DFW_RECOVERY=ON`), its
+      ELF and its board found beside it, what cannot boot refused (2026-12-05, log 171:
+      the first contribution from outside, PR #1)
 
 ## M2: the MCU's board ◐
 - ☑ The control bus (2026-11-24): PCAL6416 (the buttons), IQS7211E (the touchpad),

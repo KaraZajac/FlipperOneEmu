@@ -5726,3 +5726,50 @@ register headers.
        one written as a PDU (+CMGW) and sent from the memory (+CMSS, TP-MR 3), its
        echo told too; all deleted (+CMGD=0,4); ModemManager started again, no SMS.
        PASS (31, 483 s).
+
+171. **The first contribution from outside: one's own build of the MCU firmware.**
+     Cristóbal Tormo's PR #1 (cristobaltormo/FlipperOneEmu, `own-mcu-build`, 8c440a6,
+     of 30 November): a firmware built from flipperone-mcu-firmware with a release
+     preset never left the boot ROM.
+     `run --uf2 build/<preset>/flipperone-mcu-firmware.uf2` made a flash with nothing
+     in it, since `uf2.py` skipped partition-relative (`rp2350-arm-s`) blocks and only
+     said so; and a release build is a try-before-you-buy image, which a normal boot
+     skips. A recovery build (`-DFW_RECOVERY=ON`) is what `--uf2` wants.
+     - **What it brings:** `uf2.py` refuses blocks it cannot place, naming the file
+       and what to give instead. `run --uf2` with a build's `recovery.uf2` finds
+       `flipperone-mcu-firmware.elf` beside it (`log`, `where` and `gdb` have its
+       symbols; a warning if there is none) and the board in the build's
+       `CMakeCache.txt` (`FW_TARGET`), which `firmware.json` keeps as `target`.
+       `linux_check --mcu-update` refuses a recovery `.uf2` with no CI update image
+       beside it. The README has "Your own MCU firmware".
+     - **Merged with main's boards (d295e09).** It was written on 2d62f98, before log
+       163's `run --board` and log 168's F0B1C2 unless told. The launcher's two
+       conflicts, resolved: its `--target f1|f2` is `--board` with `--uf2` (refused
+       until now), the board that firmware is for, whatever its build or name says,
+       and `--board` alone is as before; `board_rev()` takes `firmware.json`'s target,
+       else the build's `FW_TARGET` or its name's `-f1-` or `-f2-`, else, with its
+       warning (once a run), f2's F0B1C2, the firmware's default.
+     - **After it:** `smoke_test.py`'s `board_of()` reads the target too, and its
+       `--board` goes with `--uf2`; the README's f1 recipe is the `f1-recovery`
+       preset, which Flipper added on 30 November, after the PR was written (their
+       #309).
+     - **Checked.** Its claims against Flipper's tree: `FW_TARGET` a cache string, f2
+       unless told; `FW_RECOVERY` makes `recovery.uf2` beside the ELF, and without it
+       the image is TBYB. Flipper's CI recovery builds hold absolute blocks only, so
+       they go through `uf2.py` as before. The launcher's cases one by one, 14 of them
+       (CI's builds; a build directory for each target; a moved `recovery.uf2` with
+       and without `--board`; `--board` against what the build says; a release `.uf2`,
+       refused; devices from before the merge; none), each as meant. On devices, from
+       a stand-in build directory (CI's `recovery.uf2` and ELF under a build's names,
+       a `CMakeCache.txt` with its `FW_TARGET`): the smoke test from an f1 one, its
+       board by its `FW_TARGET` (68 checks; the charger a BQ25792, as F0B0C1 has it),
+       and from a moved `recovery.uf2` with `--board f1` (68; the missing ELF warned
+       of); an f2 one's with `--linux`: `rev=f0b1c2`, F0B1C2's tree, `status` without
+       a warning, the MCU's PC in `vPortSuppressTicksAndSleep` by the build's ELF,
+       Flipper OS at its login in 81 s. Then every check: the smoke test on each board
+       (68 and 68); `linux_check` (425 s), `--uboot` (483 s), `--mcu-update` end to
+       end, which the PR had not run (170 s: the update image beside CI's recovery
+       build, staged, started by the flash-update boot and bought), `--lora` and
+       `--maskrom`; the SDR scene's, the Wi-Fi air's, AP's, WPA2's, EAP's, WPA3's,
+       portal's and red-against-blue checks, and the Bluetooth air's: all PASS (19
+       runs, 44 minutes).

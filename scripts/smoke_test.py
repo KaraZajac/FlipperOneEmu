@@ -325,11 +325,11 @@ def main():
     ap.add_argument("--out", help="where the screenshots go "
                     "(default: a new folder in the system's temp)")
     ap.add_argument("--uf2", help="the MCU firmware (default: the newest "
-                    "recovery .uf2 fetched)")
+                    "recovery .uf2 fetched; a build's recovery.uf2)")
     ap.add_argument("--board", choices=("f1", "f2"),
                     help="the board (run --board): f2, rev. F0B1C2 (the "
                     "default), or f1, rev. F0B0C1, each with the newest MCU "
-                    "firmware for it")
+                    "firmware for it; with --uf2, the board that one is for")
     ap.add_argument("--gdb", type=int, metavar="PORT",
                     help="the device's gdb stub, for `./flipperoneemu gdb "
                     "-n smoke-PID` (the first start only)")
@@ -347,7 +347,7 @@ def main():
            "--usbip", str(port)]
     if args.uf2:
         run += ["--uf2", args.uf2]
-    elif args.board:
+    if args.board:
         run += ["--board", args.board]
     if args.gdb:
         run += ["--gdb", str(args.gdb)]
@@ -415,9 +415,12 @@ def usbip_cli(port, command):
 
 def board_of(d):
     """the device's board: the one its MCU firmware is built for (f2's
-    F0B1C2, f1's F0B0C1; the launcher's board_rev())"""
-    uf2 = json.loads((d / "firmware.json").read_text())["uf2"]
-    return "f0b0c1" if "-f1-" in pathlib.Path(uf2).name else "f0b1c2"
+    F0B1C2, f1's F0B0C1; the launcher's board_rev(): the target its
+    firmware.json says, else the build's name's)"""
+    info = json.loads((d / "firmware.json").read_text())
+    target = info.get("target") or \
+        ("f1" if "-f1-" in pathlib.Path(info["uf2"]).name else "f2")
+    return "f0b0c1" if target == "f1" else "f0b1c2"
 
 
 def body(check, name, d, out, port):
