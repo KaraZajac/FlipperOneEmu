@@ -5773,3 +5773,46 @@ register headers.
        `--maskrom`; the SDR scene's, the Wi-Fi air's, AP's, WPA2's, EAP's, WPA3's,
        portal's and red-against-blue checks, and the Bluetooth air's: all PASS (19
        runs, 44 minutes).
+
+172. **Flipper OS 2514: its mobile data connects by itself.** Flipper's builds since log
+     155's: no new MCU firmware (dev-04122026-61fa6126 is still the newest on its server),
+     and Flipper OS 2513 and 2514, past 2512. 2514 is 2513 built again from the same
+     sources; against 2512, two of them moved, the build scripts and OP-TEE, and the
+     kernel (7.4.0-rc5-g4d6b7247c3d2), U-Boot, TF-A, rkbin and FlipCTL are as they were.
+     - **Its mobile data** (flipperone-linux-build-scripts 1ebbb67): NetworkManager's gsm
+       profile is `cellular` now, in `cellular-vodafone-uk`'s place (Vodafone UK's APN,
+       not autoconnected). It has no APN, so ModemManager connects with the one the
+       network hands out at attach, and it autoconnects, so the data comes back by itself
+       after a ModemManager restart, a modem reset or a SIM switch. The modem's model
+       takes a call with no APN as it took one with (WDS's Start Network: IPv4, the IPv6
+       half of the profile's ipv4v6 refused as before, cause 50), so with the modem and
+       passt, Flipper OS has its data up from boot: its bearer connected, an address, the
+       gateway answering through it.
+     - **`linux_check --uboot` failed three checks on 2514.** It waited for the modem
+       registered and found it connected: at boot, after its own call was hung up
+       (NetworkManager dialled `cellular` again), and after W_DISABLE1#'s airplane mode;
+       its waits for registered, there and after the SMS over AT's ModemManager restart,
+       ran to their ends (the run 720 s). It now asks the image
+       (`modem_data_by_itself()`: a gsm profile that autoconnects) and, where Flipper OS
+       connects the data by itself and the modem has a network, expects connected: at
+       boot; the data on Flipper OS's own connection (its address, the gateway through
+       it; taken down, the modem registered and left so, as NetworkManager does not dial
+       again a connection that was taken down; up again, connected); connected again
+       after the airplane mode; and so the SMS check's wait. On 2512 and older, as
+       before.
+     - **OP-TEE** (BL32) moved on with OP-TEE's master (d92053d to 673ef9c); nothing of it
+       showed, the boot as before. **OS-12** is still there: 2514's U-Boot is 2512's
+       (2ff22e7d6bf1), as 2513's is.
+     - **What Flipper has on the way** (flipperone-mcu-firmware, open): #333 reads the
+       battery pack's info (ManufacturerInfo, MAC subcommand 0x0070: a magic, a version,
+       the battery's type and its calibration's), which the gauge's model does not
+       answer (it takes MAC commands and answers none), so the firmware would print it as
+       unknown; #336 has every preset's build make a `recovery.uf2` and drops the
+       `-recovery` presets and `-DFW_RECOVERY`, which the README's recipe and `--uf2`'s
+       help will follow; #317 switches the link LEDs off when the host's power is cut.
+       Flipper's tech specs now give the three models (flipperone-docs 253c4f9): 4 GB
+       with 64 GB, 8 GB with 64 GB, 16 GB with 128 GB, LPDDR5 and UFS 2.2, as `run
+       --memory` has them (log 149).
+     - **Checked** on 2514: `linux_check` PASS (438 s, a first boot; its card is the one
+       kept now); `--uboot` PASS (498 s; the modem at boot 5 s where it took 83, the
+       airplane mode 8 s where 86, the SMS over AT 80 s where 150).

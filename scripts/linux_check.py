@@ -605,6 +605,15 @@ DIAG_SCENARIOS = ["catcher", "redirect-2g", "null-cipher", "nr-catcher",
 SMS_FRIEND = "+99955507788"             # (cell_air.py's FRIEND)
 
 
+def modem_data_by_itself(con):
+    """whether Flipper OS connects the modem's data by itself: from build
+    2513 its NetworkManager's gsm profile, `cellular`, has no APN (so the
+    one the network hands out at attach) and autoconnects; 2512's and older
+    (cellular-vodafone-uk, Vodafone's APN) waited for an `up`"""
+    return (con.run("nmcli -t -f TYPE,AUTOCONNECT connection show | "
+                    "grep -c '^gsm:yes$'", 30) or ["0"])[0] != "0"
+
+
 def sms_list(con):
     """ModemManager's SMS: each one's number, text, state and storage"""
     out = con.run(
@@ -703,14 +712,15 @@ def push_script(con, path, dest):
     con.run(f"base64 -d {dest}.b64 > {dest}", 30)
 
 
-def sms_at_checks(check, con, d, qlog):
+def sms_at_checks(check, con, d, qlog, up="registered"):
     """the modem's SMS over AT (TS 27.005), as an app uses them with
     ModemManager stopped (masked: D-Bus would start it again, and it would
     read the port too) (scripts/modem_at.py on its AT port): text mode,
     the memories (the echo of sms_checks' there, unread); one sent (+CMGS),
     which the air sends back: +CMTI, read (+CMGR); one written as a PDU
     (+CMGW) and sent from the memory (+CMSS); then all deleted (+CMGD's
-    flag 4); ModemManager again, registered, no SMS"""
+    flag 4); ModemManager again, @up (registered; connected where Flipper
+    OS connects the data by itself), no SMS"""
     import cell_air
     push_script(con, ROOT / "scripts" / "modem_at.py", "/tmp/modem_at.py")
     text = "PDU mode"
@@ -734,7 +744,7 @@ def sms_at_checks(check, con, d, qlog):
         " ".join(shlex.quote(c) for c in cmds) + "; sudo systemctl unmask "
         "--runtime ModemManager >/dev/null 2>&1; sudo systemctl start "
         "ModemManager; for i in $(seq 90); do mmcli "
-        "-m 0 2>/dev/null | grep -q 'state: .*registered' && break; sleep 1; "
+        f"-m 0 2>/dev/null | grep -q 'state: .*{up}' && break; sleep 1; "
         "done; mmcli -m 0 --messaging-list-sms | tail -1", 300) or []
     try:
         heard = listener.communicate(timeout=90)[0]
@@ -2077,14 +2087,18 @@ def uboot_checks(check, d, out, port, net):
     # slot's supply up and its power-off and reset lines released; its five
     # interfaces as the module's (DIAG, NMEA, AT, AT: option's ttyUSB0-3;
     # QMI: qmi_wwan's), ModemManager's ports as on the device; it registers
-    # it (LTE with an NR cell), NetworkManager lists it
+    # it (LTE with an NR cell), NetworkManager lists it; and, from build 2513,
+    # connects its data by itself (its gsm profile autoconnects, with no
+    # APN), where the modem has a network (passt)
+    auto = net and modem_data_by_itself(con)
+    up = "connected" if auto else "registered"
     modem = con.run(
         "lsusb -d 2c7c:0801 | grep -c RM520N; basename $(readlink "
         "/sys/class/usbmisc/cdc-wdm0/device); cat "
         "/sys/bus/usb/devices/2-1.4/speed; for i in 0 1 2 3 4; do basename "
         "$(readlink /sys/bus/usb/devices/2-1.4:1.$i/driver); done | xargs; "
         "for i in $(seq 60); do "
-        "mmcli -m 0 2>/dev/null | grep -q 'state: .*registered' && break; "
+        f"mmcli -m 0 2>/dev/null | grep -q 'state: .*{up}' && break; "
         "sleep 1; done; mmcli -L >/dev/null 2>&1 || { systemctl show "
         "ModemManager -p ActiveState -p SubState -p Result -p NRestarts | "
         "xargs; sudo journalctl -b -u ModemManager --no-pager | tail -8; }; "
@@ -2098,10 +2112,12 @@ def uboot_checks(check, d, out, port, net):
     check("the 5G modem in the M.2 slot (run --modem): a Quectel RM520N-GL "
           "on USB 3 (2-1.4), its interfaces as the module's (ttyUSB0-3, "
           "QMI), ModemManager's ports as on the device, registered "
-          "(FlipperOneEmu, LTE with 5G NR, 78 %), NetworkManager's",
+          "(FlipperOneEmu, LTE with 5G NR, 78 %), NetworkManager's" +
+          (", which connects its data by itself (Flipper OS's own "
+           "connection, no APN)" if auto else ""),
           modem == ["1", "2-1.4:1.4", "5000",
                     "option option option option qmi_wwan",
-                    "registered home FlipperOneEmu lte,5gnr 78",
+                    f"{up} home FlipperOneEmu lte,5gnr 78",
                     "cdc-wdm0 (qmi) ttyUSB0 (ignored) ttyUSB1 (gps) ttyUSB2 "
                     "(at) ttyUSB3 (at) wwu1u4i4 (net)", "1"], str(modem))
     # ... its GNSS receiver, as the module's is used (ModemManager's
@@ -2123,7 +2139,31 @@ def uboot_checks(check, d, out, port, net):
           fix[1].startswith("$GPRMC,") and ",A,5128.676400,N," in fix[1],
           str(gnss))
     diag_checks(check, con, d, qlog)
-    if net:
+    if auto:
+        # ... its data (the launcher's -nic passt,model=rm520n) on Flipper
+        # OS's own connection, up since boot: a call (WDS's Start Network,
+        # no APN), raw IP through passt, which gave the modem its address;
+        # the gateway answers through it; hung up, the modem registered, and
+        # so it stays (NetworkManager does not dial again a connection that
+        # was taken down); up again, connected
+        data = con.run(
+            "C=$(nmcli -g GENERAL.CONNECTION device show cdc-wdm0); echo $C; "
+            "W=$(nmcli -g GENERAL.IP-IFACE device show cdc-wdm0); echo $W; "
+            "G=$(nmcli -g IP4.GATEWAY device show cdc-wdm0); "
+            "ip -4 -o addr show dev $W | wc -l; ping -c 3 -W 3 -I $W $G | "
+            "grep -c ' 0% packet loss'; S='import json, sys; print(json.load("
+            "sys.stdin)[\"modem\"][\"generic\"][\"state\"])'; "
+            "mmcli -m 0 -J | python3 -c \"$S\"; sudo nmcli connection down "
+            "\"$C\" >/dev/null 2>&1; sleep 10; mmcli -m 0 -J | python3 -c "
+            "\"$S\"; sudo timeout 90 nmcli connection up \"$C\" >/dev/null "
+            "2>&1; echo $?; mmcli -m 0 -J | python3 -c \"$S\"", 200) or []
+        check("... its data (a call, raw IP through passt) on Flipper OS's "
+              "own connection (cellular), up since boot: an address on its "
+              "interface, the gateway answering through it; hung up, "
+              "registered, and not dialled again; up again, connected",
+              data == ["cellular", "wwu1u4i4", "1", "1", "connected",
+                       "registered", "0", "connected"], str(data))
+    elif net:
         # ... its data (the launcher's -nic passt,model=rm520n): a call
         # (WDS's Start Network) on a gsm connection of NetworkManager's, raw
         # IP through passt, which gave the modem its address; the gateway
@@ -2155,7 +2195,8 @@ def uboot_checks(check, d, out, port, net):
     # ... W_DISABLE1#, its airplane mode (Linux's rfkill "M.2 WWAN", the
     # RK3576's GPIO2_B4): blocked, the module in airplane mode by the pin
     # (DMS's low power, hardware restricted) and ModemManager's modem off
-    # the network; unblocked, online and registered again
+    # the network; unblocked, online and registered again (and, where
+    # Flipper OS connects the data by itself, connected again)
     mode = ("sudo qmicli -d /dev/cdc-wdm0 -p --dms-get-operating-mode | "
             "grep -o \"'[a-z-]*'\" | tr -d \"'\" | xargs; mmcli -m 0 -K | "
             "awk -F': ' '/modem.generic.state /{print $2}'")
@@ -2165,15 +2206,16 @@ def uboot_checks(check, d, out, port, net):
         "grep -q 'modem.3gpp.registration-state *: home' || break; sleep 1; "
         f"done; sleep 2; {mode}; sudo rfkill unblock $R; for i in "
         "$(seq 60); do mmcli -m 0 2>/dev/null | grep -q 'state: "
-        f".*registered' && break; sleep 1; done; {mode}", 200) or []
+        f".*{up}' && break; sleep 1; done; {mode}", 200) or []
     check("... W_DISABLE1# (Linux's rfkill \"M.2 WWAN\"): blocked, airplane "
           "mode by the pin (DMS: low power, hardware restricted), off the "
-          "network; unblocked, online and registered again",
+          "network; unblocked, online and registered again" +
+          (", its data connected again by itself" if auto else ""),
           len(plane) == 4 and plane[0] == "low-power yes" and
-          plane[1] != "registered" and plane[2] == "online no" and
-          plane[3] == "registered", str(plane))
+          plane[1] not in ("registered", "connected") and
+          plane[2] == "online no" and plane[3] == up, str(plane))
     sms_checks(check, con, d, qlog)
-    sms_at_checks(check, con, d, qlog)
+    sms_at_checks(check, con, d, qlog, up)
     qmark, lmark = len(text_of(qlog)), len(text_of(linux))
     con.send("systemctl reboot")
     if menuless:                        # (its autoboot would loop: OS-12)
