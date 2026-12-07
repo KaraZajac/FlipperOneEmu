@@ -397,6 +397,12 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
 - ☑ A scene of one's own for the SDR: emitters placed from a file (carriers, Wi-Fi,
       FPV), an I/Q recording replayed at its frequency (cs16, cs8, cu8, cf32);
       `run --sdr-scene FILE` (2026-12-05, log 166)
+- ☐ BirriaSDR's newer builds, which FlipCTL's SDR apps bundle since December (the FPV
+      Receiver's release-2026-11-30, the Radio Detector's release-2026-12-04; not
+      published): they boot MediaTek's own Wi-Fi firmware and drive the radio through
+      it, with both chains, the chip's channel filter, IQ and on-chip calibration, and
+      2156-2610 and 4500-7200 MHz. The model runs only flipperone.3's program; the
+      catalogue's SDR apps start and wait for samples (2026-12-07, log 174)
 - ◐ 5G as the RM520N-GL is: SuperSpeed on the hub's port 4 (`2-1.4`), its five
       interfaces (DIAG, NMEA, two AT, QMI on 4: `wwu1u4i4`); Quectel's AT commands,
       as ModemManager and an app use them; GNSS: started by ModemManager's
