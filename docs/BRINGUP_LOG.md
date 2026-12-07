@@ -5816,3 +5816,36 @@ register headers.
      - **Checked** on 2514: `linux_check` PASS (438 s, a first boot; its card is the one
        kept now); `--uboot` PASS (498 s; the modem at boot 5 s where it took 83, the
        airplane mode 8 s where 86, the SMS over AT 80 s where 150).
+
+173. **The battery pack's info, from its gauge (ahead of the MCU firmware's #333).**
+     Flipper's open PR #333 (gornekich/gauge-fw-versioning, 8d16988c) has the power
+     service read, once at a start with the Linux side off, the 32 bytes of the BQ28Z620's
+     ManufacturerInfo, which Flipper's packs carry in a layout of their own (the PR's
+     `docs/BATTERY_INFO.md`: A5, a magic; 01, the layout's version; the battery's type,
+     00 for a Thanksun-A2; its calibration's version, major and minor, 0.3 for it), and
+     `device_info` prints them (`battery_version`, `battery_calibration_version`). The
+     gauge's model took MAC commands and answered none.
+     - **The gauge's MAC, as TI's BQ28Z620 has it** (`bq28z620.c`): a subcommand written
+       to AltManufacturerAccess (0x3e; or ManufacturerAccess, 0x00), and its answer read
+       from 0x3e on: the subcommand again, MACData (0x40, up to 32 bytes), MACDataSum
+       (0x60: the bytes from 0x3e on, summed and inverted) and MACDataLen (0x61: the
+       data's length and 4). ManufacturerInfo (0x0070) answers a Flipper One's pack,
+       A5 01 00 00 03 and 27 reserved bytes (zeros here); the property
+       `manufacturer-info` (hex, up to 32 bytes) gives another's. The other subcommands
+       are taken and answer no data. The PR's read, as its driver makes it (the
+       subcommand written; 2 ms; 0x3e and 36 bytes read back, the echo, the length and
+       the sum checked), takes the model's answer.
+     - **What the PR's firmware makes of it:** its CI build (`mcu-f2-recovery`, run by
+       `run --uf2` as log 171 has it), after a cold start (`power reboot`, so that it
+       starts with the Linux side off), reads the info without an error, then refuses it:
+       "Gauge manufacturer data incorrect: 1", and `device_info` says `unknown`. Its
+       check of the battery's type compares the layout's version with the number of types
+       (`info->version >= PowerBatteryTypeCount`: 1 and 1), so no pack can pass it, a
+       right one neither; its log line would name the type by the version too. Not
+       reported (Kara's call); when #333 lands, the emulator's pack is what the firmware
+       reads.
+     - **Checked.** From Flipper OS (2514), the gauge read as the PR reads it
+       (`i2ctransfer` on its bus 2, 0x55: the subcommand, then 36 bytes from 0x3e):
+       `70 00 a5 01 00 00 03`, 27 zeros, `e6` (the sum) and `24` (36); Linux's own driver
+       still reads the charge (80 %). The smoke test on both boards (41 s each) and
+       `linux_check` (422 s) PASS. QEMU rebuilt; no QEMU patch.

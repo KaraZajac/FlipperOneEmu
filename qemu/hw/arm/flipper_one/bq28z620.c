@@ -8,8 +8,19 @@
  * battery), the capacities and times from them, the temperature, the
  * average power in 10 mW steps (as the firmware's driver found it). It is
  * sealed, and has done no charge cycle; AtRate can be written (and its
- * time to empty follows), the ManufacturerAccess/MAC commands are taken
- * and answer nothing.
+ * time to empty follows).
+ *
+ * ManufacturerAccess (MAC): a subcommand written to AltManufacturerAccess
+ * (0x3e; or to ManufacturerAccess, 0x00) answers from 0x3e on: the
+ * subcommand again, MACData (0x40, up to 32 bytes), MACDataSum (0x60: the
+ * bytes from 0x3e on summed, inverted) and MACDataLen (0x61: the data's
+ * length and 4). ManufacturerInfo (0x0070) answers its 32 bytes, which the
+ * pack's maker programs: on a Flipper One's (the firmware's
+ * docs/BATTERY_INFO.md, its PR #333) A5 (its magic), 01 (the layout's
+ * version), 00 (the battery: Thanksun-A2), 00 03 (its calibration's
+ * version: 0.3), the rest reserved; property "manufacturer-info", up to
+ * 32 bytes in hex, gives another pack's. Other subcommands are taken and
+ * answer no data.
  *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
@@ -17,6 +28,7 @@
 #include "qemu/osdep.h"
 #include <math.h>
 #include "hw/i2c/i2c.h"
+#include "hw/core/qdev-properties.h"
 #include "flipper_one.h"
 
 #define TYPE_BQ28Z620 "bq28z620"
@@ -38,7 +50,14 @@ struct Bq28z620State {
     bool have_cmd;
     uint8_t low;                    /* a written word's low byte */
     int16_t at_rate;
+    uint16_t mac;                   /* the MAC subcommand written last */
+    uint8_t mac_len;                /* its data's length */
+    uint8_t mac_data[32];
+    char *info;                     /* ManufacturerInfo, hex (property) */
 };
+
+/* a Flipper One's pack: Flipper's layout 1, a Thanksun-A2, calibration 0.3 */
+#define FLIPPER_PACK_INFO "a501000003"
 
 static uint16_t bq_minutes(int mah, int ma)
 {
@@ -86,12 +105,51 @@ static uint16_t bq_word(Bq28z620State *s, uint8_t cmd)
     }
 }
 
+/* a MAC subcommand, written: what it answers */
+static void bq_mac(Bq28z620State *s, uint16_t sub)
+{
+    const char *hex = s->info ? s->info : FLIPPER_PACK_INFO;
+
+    s->mac = sub;
+    s->mac_len = 0;
+    memset(s->mac_data, 0, sizeof(s->mac_data));
+    if (sub == 0x0070) {                        /* ManufacturerInfo */
+        for (int i = 0; i < 32 && g_ascii_isxdigit(hex[2 * i]) &&
+             g_ascii_isxdigit(hex[2 * i + 1]); i++) {
+            s->mac_data[i] = g_ascii_xdigit_value(hex[2 * i]) << 4 |
+                             g_ascii_xdigit_value(hex[2 * i + 1]);
+        }
+        s->mac_len = 32;                        /* (unprogrammed: zeros) */
+    }
+}
+
+/* a byte of the MAC's answer, at 0x3e to 0x61 */
+static uint8_t bq_mac_byte(Bq28z620State *s, uint8_t cmd)
+{
+    uint8_t sum = (s->mac & 0xff) + (s->mac >> 8);
+
+    switch (cmd) {
+    case 0x3e: return s->mac & 0xff;
+    case 0x3f: return s->mac >> 8;
+    case 0x60:                                  /* MACDataSum */
+        for (int i = 0; i < s->mac_len; i++) {
+            sum += s->mac_data[i];
+        }
+        return ~sum;
+    case 0x61: return s->mac_len + 4;           /* MACDataLen */
+    default:   return s->mac_data[cmd - 0x40];  /* MACData */
+    }
+}
+
 static uint8_t bq_recv(I2CSlave *i2c)
 {
     Bq28z620State *s = BQ28Z620(i2c);
     uint16_t w = bq_word(s, s->cmd & ~1);
     uint8_t v = s->cmd & 1 ? w >> 8 : w & 0xff;
 
+    if (s->cmd >= 0x3e && s->cmd <= 0x61) {
+        v = bq_mac_byte(s, s->cmd);
+    }
     s->cmd++;
     return v;
 }
@@ -109,7 +167,9 @@ static int bq_send(I2CSlave *i2c, uint8_t data)
         s->low = data;
     } else if ((s->cmd & ~1) == 0x02) {
         s->at_rate = s->low | data << 8;
-    }                                   /* ManufacturerAccess, MAC: taken */
+    } else if ((s->cmd & ~1) == 0x00 || (s->cmd & ~1) == 0x3e) {
+        bq_mac(s, s->low | data << 8);          /* a MAC subcommand */
+    }
     s->cmd++;
     return 0;
 }
@@ -138,7 +198,14 @@ static void bq_reset(DeviceState *dev)
     s->cmd = 0;
     s->have_cmd = false;
     s->at_rate = 0;
+    s->mac = 0;
+    s->mac_len = 0;
+    memset(s->mac_data, 0, sizeof(s->mac_data));
 }
+
+static const Property bq_props[] = {
+    DEFINE_PROP_STRING("manufacturer-info", Bq28z620State, info),
+};
 
 static void bq_class_init(ObjectClass *klass, const void *data)
 {
@@ -149,6 +216,7 @@ static void bq_class_init(ObjectClass *klass, const void *data)
     k->recv = bq_recv;
     k->send = bq_send;
     device_class_set_legacy_reset(dc, bq_reset);
+    device_class_set_props(dc, bq_props);
 }
 
 static const TypeInfo bq_info = {
