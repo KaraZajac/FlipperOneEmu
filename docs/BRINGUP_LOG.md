@@ -5849,3 +5849,39 @@ register headers.
        `70 00 a5 01 00 00 03`, 27 zeros, `e6` (the sum) and `24` (36); Linux's own driver
        still reads the charge (80 %). The smoke test on both boards (41 s each) and
        `linux_check` (422 s) PASS. QEMU rebuilt; no QEMU patch.
+
+174. **FlipCTL's Radio Detector, and BirriaSDR's newer builds, which the SDR does not run
+     yet.** FlipCTL's Radio Detector (flipctl-slint f919a25, 4 December; in the
+     catalogue as an AppImage) shows the air from 2.2 to 7.2 GHz as a spectrum and a
+     waterfall, finds a signal by its level, and decodes Bluetooth advertisements and
+     Wi-Fi beacons, on the Wi-Fi chip through BirriaSDR. In the emulator it installs from
+     the catalogue, claims the chip, draws (its title, the channels, the cursor on
+     2437 MHz) and stays at "Listening...": no samples come.
+     - **Its BirriaSDR is a newer build, not published:** release-2026-12-04 (its
+       `release.lock`: "BirriaSDR is not published"), past the v0.1.0-flipperone.3 that
+       the model knows. Its library (218,464 bytes; flipperone.3's 147,584) has calls
+       the old one has not: channels (both receive chains, `read_async_multi`), the
+       chip's own Wi-Fi channel filter at 20 and 40 MSps, IQ and on-chip calibration
+       (kept in a cache by `/etc/machine-id`), an LO offset and a frequency correction,
+       raw register access, and commands to the ROM and the firmware (`mt_rom_command`,
+       `mt_command`); the app tunes 2156 to 2610 and 4500 to 7200 MHz.
+     - **What it downloads is MediaTek's own firmware:** 363,536 bytes for 0x00915000
+       (SHA-256 01d451fc...), which is the first region of the Wi-Fi firmware
+       `WIFI_RAM_CODE_MT7961_1.bin` (its other regions: 0x02015c00, 0x00404400,
+       0xe0270000, 0x0). BirriaSDR's new builds run the vendor's firmware and drive the
+       radio through it, where flipperone.3 booted a program of its own (1,664 bytes).
+       The model knows a program by its SHA-256 and runs none other ("not one the model
+       knows", under `-d unimp`).
+     - **The FPV Receiver moved too:** since 2 December (flipctl-slint b069ab15) it
+       bundles BirriaSDR release-2026-11-30; installed from the catalogue it starts, and
+       its scan stays at 0 %. The checks still pass: `linux_check`'s SDR reads run the
+       published flipperone.3 (`scripts/fetch_birriasdr.py`), as `sdr_scene_check` does.
+     - **A trial, not kept:** the model told to take the new download as BirriaSDR's
+       program, with flipperone.3's protocol, has the library restart it again and
+       again: the protocol is not the old one. And since mt76's own firmware load sends
+       the same bytes, that build took every device's Wi-Fi for BirriaSDR ("Timeout for
+       initializing firmware"), until QEMU was built again from the source.
+     - **What it takes:** the commands that BirriaSDR's new builds send the vendor's
+       firmware (and the ROM), answered by the Wi-Fi model, which already plays that
+       firmware for mt76; seen from the library's side, or read in BirriaSDR's source
+       once Flipper publishes it. PLAN has it, open.
