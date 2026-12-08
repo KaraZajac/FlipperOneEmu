@@ -5885,3 +5885,48 @@ register headers.
        firmware (and the ROM), answered by the Wi-Fi model, which already plays that
        firmware for mt76; seen from the library's side, or read in BirriaSDR's source
        once Flipper publishes it. PLAN has it, open.
+
+175. **The newest builds: the MCU's of 8 December, built anew and reading the battery's
+     info, and Flipper OS 2515.** The MCU firmware dev-08122026-9c5a5f1a is two commits
+     past dev-04122026-61fa6126; Flipper OS 2515 is past 2514 in its kernel, U-Boot,
+     FlipCTL, build scripts and OP-TEE. The emulator runs both; every check passes.
+     - **The battery's info (#333, merged reworked):** the layout of log 173 (A5, 01,
+       the type, the calibration's major and minor, the rest zero), the type now
+       checked against the types the firmware knows (the PR's slip of log 173 is gone),
+       `device_info`'s four keys (`battery_type`, `battery_type_code`,
+       `battery_calibration_major`, `battery_calibration_minor`; `n/a` without the
+       info) and a boot log line, "Battery info: Thanksun-A2, calibration 0.3". Its
+       protocol page is now `docs/protocols/BatteryInfo.md`. The emulated pack is read
+       at a start with the Linux side off: the smoke test checks it after its `power
+       reboot` (a Thanksun-A2, code 0, calibration 0.3, and the log line), on both
+       boards; a firmware before #333 has no such keys, and the check says so.
+     - **The firmware built anew (#336):** presets `f2-release`, `f2-debug`, `f1-release`
+       and `f1-debug`, each in `build/<preset>/`; every build makes `recovery.uf2` beside
+       the firmware (the try-before-you-buy bit cleared, `scripts/mcu_recovery_image.py`),
+       so `-DFW_RECOVERY` and the `-recovery` presets are gone; reproducible builds. The
+       ELF keeps its name (`flipperone-mcu-firmware.elf`) and `FW_TARGET` its cache
+       entry, so `run --uf2` takes such a build as before, and the update server's file
+       names are as they were. `docs/MCU_FIRMWARE.md`'s recipe (`cmake --workflow
+       --preset f2-release`), the launcher's `--uf2` help and usage, and the messages of
+       `uf2.py` and `linux_check --mcu-update` follow.
+     - **Flipper OS 2515:** kernel 7.4.0-rc5-g8df480eda4e4 (the battery's charging range
+       renamed `charge-range-celsius`; USB-C1 a 60 W adapter limit and an SPR AVS sink
+       PDO; bq257xx without an OTG discharge current limit, which JEITA scaled, and with
+       every USB type), U-Boot 75340132e0f9 (the same tree; OS-12 is still there),
+       FlipCTL f130714f (updates of the boot menu, the recovery and the MCU in System
+       Info, and no MCU update offered that it cannot take), the build scripts (MTP
+       served as root with no user logged in) and OP-TEE.
+     - **OS-06, OS-07 and OS-08 fixed upstream:** FlipCTL's 5G Modem app (flipctl-slint
+       7578a82, 2 December) reads ModemManager over D-Bus. On 2515 with `run --modem`:
+       the status bar says `5G`; the Signal page has the network (5G NSA), the band and
+       channel (B3, 1850), the PCI (101), the cell ID (1A2B03), the TAC (2A1F) and the
+       4G and 5G signal; the page shows the data's rates where `Link` was, and the
+       Device page the module (Quectel RM520N-GL, its firmware, its IMEI) on "USB 3,
+       M.2". Its "Carrier config" and "Config version" stay `-`: the modem does not
+       answer those yet.
+     - **Checked**, one after another (43 minutes): the smoke test on f2 and f1 (41 s
+       each, the battery's info read on both); `linux_check` (442 s, a first boot of
+       2515, its card kept), `--uboot` (502 s), `--mcu-update` (163 s, the new build's
+       update image), `--lora` (211 s), `--maskrom` (16 s); the SDR scene's (84 s); the
+       Wi-Fi air's, AP's, WPA2's, EAP's, WPA3's, portal's and red-against-blue checks
+       (95 to 151 s); the Bluetooth air's (183 s): all PASS.

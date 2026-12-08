@@ -10,8 +10,8 @@
                                          rev. F0B1C2, the default, as the
                                          firmware's)
     ./flipperoneemu run --uf2 FILE [--board f1|f2] ...  one's own build of
-                                         the MCU firmware (its recovery.uf2,
-                                         -DFW_RECOVERY=ON); --board says the
+                                         the MCU firmware (the recovery.uf2
+                                         its build makes); --board says the
                                          board if its build or name does not
     ./flipperoneemu run --linux [BUILD] ...  Flipper OS's kernel on the RK3576
                                          (scripts/fetch_os.py fetches a build)
@@ -1087,7 +1087,7 @@ def main():
         p.add_argument("-n", "--name", default="one", help="the device (devices/NAME)")
         if name == "run":
             p.add_argument("--uf2", help="make the flash anew from this recovery .uf2 "
-                                         "(a build's recovery.uf2: -DFW_RECOVERY=ON)")
+                                         "(the recovery.uf2 a build of the firmware makes)")
             p.add_argument("--board", choices=("f1", "f2"),
                            help="the board, and the flash made anew from the "
                                 "newest MCU firmware for it: f2 (rev. F0B1C2, "

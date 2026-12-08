@@ -93,7 +93,7 @@ def main():
             "(this tool writes absolute blocks only). Give a recovery .uf2, "
             "the partition table and the firmware at their addresses: CI's "
             "flipper-one-mcu-TARGET-recovery-*.uf2, or a build's "
-            "recovery.uf2 (cmake -DFW_RECOVERY=ON)")
+            "recovery.uf2, which a build makes beside the firmware")
     with open(args.out, "wb") as f:
         f.write(flash)
     return 0

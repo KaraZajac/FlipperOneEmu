@@ -7,18 +7,18 @@ ROM to place in a partition, and with a release preset it is also a try-before-y
 image, which a normal boot skips.
 
 Build [flipperone-mcu-firmware](https://github.com/flipperdevices/flipperone-mcu-firmware)
-with `FW_RECOVERY` on and give its `recovery.uf2`. The ELF beside it gives `log`, `where`
-and `gdb` their symbols, and the build's `FW_TARGET` (its `CMakeCache.txt`) picks the
-board, and with it Linux's device tree. `--board f1|f2` says the board for a
+and give the `recovery.uf2` its build makes beside the firmware (since 8 December 2026,
+every build makes one; before, only one with `-DFW_RECOVERY=ON`). The ELF beside it gives
+`log`, `where` and `gdb` their symbols, and the build's `FW_TARGET` (its `CMakeCache.txt`)
+picks the board, and with it Linux's device tree. `--board f1|f2` says the board for a
 `recovery.uf2` moved out of its build directory. From a checkout of the firmware next to
 this one:
 
 ```sh
 cd flipperone-mcu-firmware && source scripts/toolchain/fbtenv.sh
-cmake --preset f2-recovery && cmake --build --preset f2-recovery
-cmake --preset f1-recovery && cmake --build --preset f1-recovery
+cmake --workflow --preset f2-release   # or f2-debug; f1-release and f1-debug for f1
 cd ../FlipperOneEmu
-./flipperoneemu run -n mine --uf2 ../flipperone-mcu-firmware/build/f2-recovery/recovery.uf2 --linux
+./flipperoneemu run -n mine --uf2 ../flipperone-mcu-firmware/build/f2-release/recovery.uf2 --linux
 ./flipperoneemu run -n mine --uf2 ~/Downloads/recovery.uf2 --board f2  # moved out
 ```
 

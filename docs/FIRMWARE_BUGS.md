@@ -33,9 +33,9 @@ keeps its row, with the build that fixed it.
 | OS-03 | The image's boot entries for the 6.1.172 kernel (one per profile) cannot boot: their `vmlinuz` is the kernel's configuration, and their device-tree directory has no Flipper One tree. U-Boot lists them in its boot menu, and picking one fails ("Bad Linux ARM64 Image magic!") | Flipper OS 2501 | four of nine boot entries do not boot | no |
 | OS-04 | FlipCTL's Settings row "USB-C1 power out" opens nothing: FlipCTL reads Type-C port 0, which on the Flipper One's tree is USB-C2's (the HD3SS3220's), not USB-C1's (the FUSB302's, port 1) | Flipper OS 2501 | a setting that does nothing | no |
 | OS-05 | The kernel's command line has `console=ttyS4` for the line to the MCU, but the kernel registers four 8250 ports at most (`CONFIG_SERIAL_8250_RUNTIME_UARTS=4`), so there is no ttyS4: UART4 (the tree's `serial4`) is ttyS1, and Linux's console never reaches the MCU | Flipper OS 2501 | the MCU's console line has no console | no |
-| OS-06 | FlipCTL's status bar never names a modem's technology (5G, LTE ...): it reads `mmcli --output-keyvalue`'s `modem.generic.access-technologies`, which mmcli prints as an array (`.length`, `.value[1]` ...), so the key is never there and the label stays `--` | Flipper OS 2501 | a status that never shows | no |
-| OS-07 | FlipCTL's 5G Modem page never shows the cell (TAC, cell ID, PLMN, PCI, channel, band, RSRP ...): it runs qmicli through qmi-proxy as the desktop's user, and qmi-proxy takes no client but root | Flipper OS 2501 | a page's details always empty | no |
-| OS-08 | FlipCTL's 5G Modem page never shows the link's rate (`Link`): it reads `/sys/class/net/IFACE/speed` for the modem's interface, which qmi_wwan, the QMI modem's driver, never has (EINVAL) | Flipper OS 2501 | a row always empty | no |
+| OS-06 | FlipCTL's status bar never names a modem's technology (5G, LTE ...): it reads `mmcli --output-keyvalue`'s `modem.generic.access-technologies`, which mmcli prints as an array (`.length`, `.value[1]` ...), so the key is never there and the label stays `--` | Flipper OS 2501; fixed upstream (flipctl-slint 7578a82, 2026-12-02), fixed in 2515 | a status that never shows | no |
+| OS-07 | FlipCTL's 5G Modem page never shows the cell (TAC, cell ID, PLMN, PCI, channel, band, RSRP ...): it runs qmicli through qmi-proxy as the desktop's user, and qmi-proxy takes no client but root | Flipper OS 2501; fixed upstream (flipctl-slint 7578a82, 2026-12-02), fixed in 2515 | a page's details always empty | no |
+| OS-08 | FlipCTL's 5G Modem page never shows the link's rate (`Link`): it reads `/sys/class/net/IFACE/speed` for the modem's interface, which qmi_wwan, the QMI modem's driver, never has (EINVAL) | Flipper OS 2501; fixed upstream (flipctl-slint 7578a82, 2026-12-02), fixed in 2515 | a row always empty | no |
 | OS-09 | A monitor on the HDMI or DP port stays black: the boot entries still map every console to fb1 (`fbcon=map:1`), but the Flipper's own screen no longer has a framebuffer, so HDMI/DP's is fb0 and there is no fb1 | Flipper OS 2505 | no console on HDMI/DP | no |
 | OS-10 | A Bluetooth speaker or headphones never connect (`br-connection-profile-unavailable`): WirePlumber registers no A2DP endpoints, because its Bluetooth monitor waits for the user's seat to be active, and since FlipCTL runs outside a login session no session has a seat | Flipper OS 2505 | no Bluetooth audio | no |
 | OS-11 | FlipCTL's monitor for the Wi-Fi Scanner hears nothing on most channels: its claim makes NetworkManager's Wi-Fi interface the monitor, and that interface keeps the channel it was last connected on, so mac80211 drops every frame heard on any other | Flipper OS 2505 | an app's monitor deaf | no |
@@ -435,6 +435,10 @@ keeps its row, with the build that fixed it.
   same.
 - **A fix, for FlipCTL:** read `.value[1]`, `.value[2]` ... (or `mmcli -J`), and pick the
   newest technology it knows, not the first.
+- **Fixed upstream:** FlipCTL's 5G Modem app (flipctl-slint 7578a82, "5G Modem app
+  (#3)", 2026-12-02) reads ModemManager over D-Bus, its access technologies as their
+  bits. On Flipper OS 2515, in the emulator: the status bar shows `5G` and the bars
+  with the modem on LTE and an NR cell (log 175).
 - **Log:** entry 121.
 
 ### OS-07: the 5G Modem page's cell is always `--`
@@ -458,6 +462,10 @@ keeps its row, with the build that fixed it.
   run for that group, or a udev rule and qmicli without the proxy while ModemManager
   is not using it), or take the cell from ModemManager (`mmcli --location-get`, with
   location's 3GPP source enabled, and `--signal-get`).
+- **Fixed upstream:** the same 5G Modem app (flipctl-slint 7578a82) takes the cell
+  from ModemManager, not qmicli. On Flipper OS 2515, in the emulator: its Signal page
+  has the network (5G NSA), the band and channel, the PCI, the cell ID, the TAC and
+  the 4G and 5G signal (log 175).
 - **Log:** entry 121.
 
 ### OS-08: the 5G Modem page's Link is always `--`
@@ -478,6 +486,9 @@ keeps its row, with the build that fixed it.
 - **A fix, for FlipCTL:** ask the modem: QMI's WDS Get Current Channel Rate
   (`qmicli --wds-get-channel-rates`, which needs OS-07's fix too) gives the call's
   rates; or leave the row out for a WWAN interface.
+- **Fixed upstream:** the same 5G Modem app (flipctl-slint 7578a82) has no `Link`
+  row: it shows the data's rates down and up, and the module's USB link on its
+  Device page ("USB 3, M.2" on Flipper OS 2515, in the emulator; log 175).
 - **Log:** entry 122.
 
 ### OS-09: a monitor on HDMI or DP stays black

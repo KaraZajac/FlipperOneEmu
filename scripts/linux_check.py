@@ -2711,8 +2711,8 @@ def main():
                             name], stdout=subprocess.DEVNULL)
             sys.exit(f"--mcu-update: no update image beside {uf2.name} (CI's "
                      "flipper-one-mcu-TARGET-firmware-*.uf2, a "
-                     "try-before-you-buy image, which a build with "
-                     "-DFW_RECOVERY=ON does not make)")
+                     "try-before-you-buy image, next to its "
+                     "-recovery- one)")
         port = 18000 + os.getpid() % 1000
         web = subprocess.Popen(
             [sys.executable, "-m", "http.server", "--bind", "127.0.0.1",

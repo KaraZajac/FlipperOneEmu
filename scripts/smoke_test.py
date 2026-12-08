@@ -35,8 +35,9 @@ Boots a throwaway device, devices/smoke-PID (removed at the end unless
   back, the device's own firmware loaded, a reboot: the firmware starts
   again;
 - the charger's power switch: `power reboot` (its system power reset: the
-  board off a moment, and the firmware starting again), `power ship` (off
-  until a charger is plugged in);
+  board off a moment, and the firmware starting again, which then reads the
+  battery pack's info from its gauge), `power ship` (off until a charger is
+  plugged in);
 - the firmware writes its OTP block 1, the board (`otp program OTP1`, the
   block built here for this chip), and with it the USB white label, their
   pages locked; then the same device again with BOOTSEL held: the pages
@@ -745,6 +746,23 @@ def power(check, d, panel):
           "system power reset)", until(lambda: went_off_and_on(told), 5))
     check("... and the firmware starts again",
           until(lambda: starts() > n, 15, 0.2))
+    # ... with the Linux side off, so it reads the battery pack's info from
+    # the gauge (its ManufacturerInfo; the firmware's #333, from dev
+    # 08122026): a Flipper One's pack, as bq28z620.c has it
+    text = cli(d, "device_info", r"hardware_uid\s*:\s*[0-9a-f]{16}", 10)
+    info = dict(re.findall(r"^(battery_\w+)\s*:\s*(\S+)", text, re.M))
+    if info:
+        check("... and reads the battery pack's info from its gauge "
+              "(device_info: a Thanksun-A2, code 0, calibration 0.3; the log "
+              "says so)",
+              info == {"battery_type": "Thanksun-A2", "battery_type_code": "0",
+                       "battery_calibration_major": "0",
+                       "battery_calibration_minor": "3"} and
+              "Battery info: Thanksun-A2, calibration 0.3" in log_text(d),
+              str(info))
+    else:
+        print("      (device_info has no battery info: a firmware before "
+              "#333)")
 
     n, told = starts(), len(panel.power)
     cli(d, "power ship", None, 0.5)
