@@ -5930,3 +5930,61 @@ register headers.
        update image), `--lora` (211 s), `--maskrom` (16 s); the SDR scene's (84 s); the
        Wi-Fi air's, AP's, WPA2's, EAP's, WPA3's, portal's and red-against-blue checks
        (95 to 151 s); the Bluetooth air's (183 s): all PASS.
+
+176. **Flipper OS 2516: the charger's ADC in Linux, and the charger's temperature
+     ranges.** Flipper OS 2516 is past 2515 in its kernel, U-Boot and build scripts; the
+     MCU firmware is still dev-08122026-9c5a5f1a, and FlipCTL f130714f. The emulator
+     runs 2516 as it was; for what its kernel now reads, the charger gets its JEITA
+     ranges, and `linux_check` checks them.
+     - **The kernel, 7.4.0-rc5-g350285a11b26:** the bq257xx driver gives the charger's
+       ADC to IIO (`bq25798`, or `bq25792` on F0B0C1: VBUS, IBUS, VSYS, TS as a part of
+       a 5 V REGN, the die's temperature), and the device tree puts iio-hwmon on four of
+       them and an NCP15XH103 (ntc_thermistor, 5.23 kΩ up from REGN, 31.6 kΩ down) on
+       TS. The charger's health now has the battery's temperature range (STATUS4: cool,
+       warm, hot, cold), and three new properties report its regulation loops
+       (`input_current_regulation_active`, `input_voltage_regulation_active`,
+       `thermal_regulation_active`: REG1B to REG1D, read when asked). It turns the input
+       current optimizer on for a source without a USB PD contract. USB-C1 sinks 15 W,
+       and has three more capability sets (charging only, from a supply of up to 15, 12
+       or 9 V). The emulated charger already answered all of it: on the battery at
+       25 °C, VBUS and IBUS 0, VSYS 7954 mV (the INA219: 7952), the die 30 °C, the
+       thermistor 25.08 °C (the gauge: 25.1).
+     - **U-Boot 0095ca0bfcb5:** its copy of the device tree brought up to the kernel
+       branch's, the next build's battery zone (below) and all; OS-12 is still there.
+     - **The build scripts:** IIO HWMON and NTC thermistor drivers, the R8169 PCIe NIC
+       driver, firmware for Realtek's Wi-Fi modules.
+     - **The charger's temperature ranges (`bq2579x.c`):** STATUS4 was always 0 (normal).
+       TS now sets the JEITA comparators at the datasheet's thresholds (SLUSDV2C 6.5, as
+       parts of REGN, each with its hysteresis): VT1 73.3 % rising, 72.0 falling (cold);
+       VT2 as TS_COOL has it (71.1, 68.4, 65.5 or 62.4 % rising); VT3 as TS_WARM has it
+       (48.4, 44.8, 41.2 or 37.7 % falling); VT5 34.2 % falling, 35.5 rising (hot). With
+       the board's divider and the NTC (β 3380), cold is below about 1.5 °C and hot
+       above about 60.7. STATUS4 has the range and FLAG3 each change of it (INT as the
+       masks let it); TS_IGNORE, none. Cold and hot stop the charge (CHG_STAT: not
+       charging); cool charges with JEITA_ISETC's part of ICHG, warm with JEITA_ISETH's
+       and VREG less JEITA_VSET's offset, or not at all where those are 0. Flipper OS's
+       driver sets them from the battery's node (alerts at 15 and 45 °C, charging from 0
+       to 60, 620 mA below 15 °C, 1.55 A and 8.2 V above 45): TS_COOL 15 °C, TS_WARM
+       45 °C, 20 % when cool, 40 % and VREG 600 mV lower when warm. The MCU firmware's
+       defaults (10 and 45 °C) keep the smoke test's 40 °C normal.
+     - **Checked in Linux (`linux_check`, three checks, 25 s):** the ADC on the battery
+       (above); a charger in: VBUS 5000 mV, IBUS 3000 mA, the input current held
+       (`input_current_regulation_active` 1), 1284 mA into the battery; then the panel's
+       `ambient`: 10 °C cool, 620 mA; 50 °C warm, 226 mA (the lowered VREG's taper);
+       65 °C hot and -5 °C cold, not charging; 25 °C good, charging again. The
+       thermistor stays within 1.5 °C of the gauge (-5.93 °C against -4.9 at -5: the
+       NCP15XH103's table against the model's β). A build before 2516 skips them, and
+       says so. The check of the TSADC's six zones now leaves out a `battery-thermal`
+       one.
+     - **The next build:** Flipper's kernel branch has, since 2516, the charger as a
+       thermal cooling device (ten states, each a tenth of the battery's maximum charge
+       current off: ICHG, which the emulated charger follows), a `battery-thermal` zone
+       on the thermistor (passive trips at 40, 42 and 44 °C), and the Ethernet MAC's DMA
+       stopped at shutdown.
+     - **Checked:** first `linux_check` on the emulator as it was (454 s, a first boot of
+       2516, its card kept: PASS); then, with the ranges and their checks, one after
+       another (43 minutes): the smoke test on f2 and f1 (41 s each; at the smoke test's
+       40 °C the charger still says normal); `linux_check` (450 s), `--uboot` (504 s,
+       OS-12 still), `--mcu-update` (166 s), `--lora` (213 s), `--maskrom` (15 s); the
+       SDR scene's (86 s); the Wi-Fi air's, AP's, WPA2's, EAP's, WPA3's, portal's and
+       red-against-blue checks (99 to 155 s); the Bluetooth air's (175 s): all PASS.

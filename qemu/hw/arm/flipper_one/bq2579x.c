@@ -42,6 +42,15 @@
  * the firmware works it out: 5.23 kΩ and 31.6 kΩ), the die 5 °C warmer
  * than the battery (30 °C in a room).
  *
+ * TS puts the battery in a temperature range by the JEITA comparators, at
+ * the datasheet's thresholds (as parts of REGN) with their hysteresis:
+ * cold above VT1 (0 °C with TI's network, which the board's follows), cool
+ * above VT2 (TS_COOL's), warm below VT3 (TS_WARM's), hot below VT5 (60 °C).
+ * STATUS4 shows the range, and a change of it sets its flag (none of it
+ * with TS_IGNORE). Cold and hot stop the charge; cool and warm charge with
+ * a part of ICHG (JEITA_ISETC, JEITA_ISETH: none, 20 %, 40 % or all of
+ * it), warm to VREG less JEITA_VSET's offset, or not at all.
+ *
  * The ship FET's control (SDRV_CTRL, REG 0x11 bits 2:1), at once or 10 s
  * after (SDRV_DLY): a system power reset opens it for 350 ms (the
  * converter stopped too, if there is an input), and everything on VSYS
@@ -68,7 +77,7 @@ enum {
     R_VSYSMIN = 0x00, R_VREG = 0x01, R_ICHG = 0x03, R_IINDPM = 0x06,
     R_PRECHG = 0x08, R_TERMINATION = 0x09, R_RECHG = 0x0a,
     R_CTRL0 = 0x0f, R_CTRL1 = 0x10, R_CTRL2 = 0x11, R_CTRL4 = 0x13,
-    R_ICO_LIMIT = 0x19,
+    R_NTC0 = 0x17, R_NTC1 = 0x18, R_ICO_LIMIT = 0x19,
     R_STATUS0 = 0x1b, R_FLAG0 = 0x22, R_FLAG_END = 0x28, R_MASK0 = 0x28,
     R_IBUS = 0x31, R_IBAT = 0x33, R_VBUS = 0x35, R_VAC1 = 0x37, R_VAC2 = 0x39,
     R_VBAT = 0x3b, R_VSYS = 0x3d, R_TS = 0x3f, R_TDIE = 0x41,
@@ -94,6 +103,17 @@ enum {
 #define S2_VBAT_PRESENT 0x01
 #define S2_DPDM         0x02
 #define S3_VSYS         0x10
+#define S4_TS_HOT       0x01            /* the battery's temperature range */
+#define S4_TS_WARM      0x02
+#define S4_TS_COOL      0x04
+#define S4_TS_COLD      0x08
+
+#define NTC1_TS_IGNORE  0x01
+/* the JEITA comparators (Bq2579xState.ts_cmp) */
+#define TS_T1           0x01            /* above VT1 */
+#define TS_T2           0x02            /* above VT2 */
+#define TS_T3           0x04            /* below VT3 */
+#define TS_T5           0x08            /* below VT5 */
 
 enum { CHG_NONE, CHG_TRICKLE, CHG_PRE, CHG_FAST, CHG_TAPER, CHG_DONE = 7 };
 enum { IN_NONE, IN_PRESENT, IN_DETECTING, IN_DONE };
@@ -134,6 +154,8 @@ struct Bq2579xState {
     bool iindpm;                    /* the input current is the limit */
     bool done;                      /* terminated, until a recharge */
     int ibus_ma;
+    uint8_t ts_cmp;                 /* TS_T...: the JEITA comparators */
+    uint8_t ts_range;               /* S4_TS_...: the battery's range */
     uint8_t seen[5];                /* the status as last flagged */
     QEMUTimer *input_timer, *int_timer;
     qemu_irq int_out;               /* 0: asserted */
@@ -160,14 +182,52 @@ static int bq_reg16(Bq2579xState *s, uint8_t a)
 }
 
 /* TS: the NTC (10 kΩ at 25 °C, β 3380) with 31.6 kΩ across it, below
- * 5.23 kΩ from REGN: its part of REGN, in 1/1024 */
-static uint16_t bq_ts(const FoBattery *b)
+ * 5.23 kΩ from REGN: its part of REGN */
+static double bq_ts(const FoBattery *b)
 {
     double t = b->temp_dk / 10.0;
     double ntc = 10000.0 * exp(3380.0 * (1.0 / t - 1.0 / 298.15));
     double below = 1.0 / (1.0 / ntc + 1.0 / 31600.0);
 
-    return lround(below / (below + 5230.0) * 1024.0);
+    return below / (below + 5230.0);
+}
+
+/* a comparator with hysteresis: on once @v is above @rise, off again once
+ * it is below @fall (@was: on until now) */
+static bool bq_above(bool was, int v, int rise, int fall)
+{
+    return was ? v >= fall : v > rise;
+}
+
+/*
+ * The battery's temperature range (S4_TS_..., 0 for normal), as TS sets
+ * the JEITA comparators: their rising and falling thresholds in 0.1 % of
+ * REGN (SLUSDV2C, 6.5): VT1 73.3 and 72.0; VT2 as TS_COOL has it (5, 10,
+ * 15, 20 °C with TI's network), VT3 as TS_WARM has it (40, 45, 50, 55 °C);
+ * VT5 35.5 and 34.2
+ */
+static uint8_t bq_ts_range(Bq2579xState *s)
+{
+    static const int16_t vt2[4][2] = { { 711, 698 }, { 684, 671 },
+                                       { 655, 642 }, { 624, 611 } };
+    static const int16_t vt3[4][2] = { { 497, 484 }, { 461, 448 },
+                                       { 425, 412 }, { 390, 377 } };
+    static const FoBattery none = { .temp_dk = 2982 };
+    int ts = lround(bq_ts(s->bat ? s->bat : &none) * 1000.0);
+    const int16_t *t2 = vt2[s->r[R_NTC1] >> 6];
+    const int16_t *t3 = vt3[s->r[R_NTC1] >> 4 & 3];
+    uint8_t c = s->ts_cmp;
+
+    s->ts_cmp = (bq_above(c & TS_T1, ts, 733, 720) ? TS_T1 : 0) |
+                (bq_above(c & TS_T2, ts, t2[0], t2[1]) ? TS_T2 : 0) |
+                (bq_above(!(c & TS_T3), ts, t3[0], t3[1]) ? 0 : TS_T3) |
+                (bq_above(!(c & TS_T5), ts, 355, 342) ? 0 : TS_T5);
+    if (s->r[R_NTC1] & NTC1_TS_IGNORE) {
+        return 0;
+    }
+    c = s->ts_cmp;
+    return c & TS_T1 ? S4_TS_COLD : c & TS_T2 ? S4_TS_COOL :
+           c & TS_T5 ? S4_TS_HOT : c & TS_T3 ? S4_TS_WARM : 0;
 }
 
 static bool bq_powered(Bq2579xState *s)
@@ -189,7 +249,7 @@ static void bq_status(Bq2579xState *s, uint8_t st[5])
     st[2] = S2_VBAT_PRESENT | (s->input == IN_DETECTING ? S2_DPDM : 0);
     st[3] = present && vbat < (s->r[R_VSYSMIN] & 0x3f) * 250 + 2500 ?
             S3_VSYS : 0;
-    st[4] = 0;                                  /* TS: normal */
+    st[4] = s->ts_range;
 }
 
 static void bq_int_end(void *opaque)
@@ -216,7 +276,7 @@ static void bq_flag(Bq2579xState *s)
             (ch[1] & 0xe0 ? 0x80 : 0);                   /* CHG_STAT */
     fl[2] = (ch[2] & s->seen[2] & S2_DPDM ? 0x40 : 0) |  /* DPDM done */
             (ch[3] & S3_VSYS ? 0x10 : 0);                /* VSYS */
-    fl[3] = 0;
+    fl[3] = ch[4] & 0x0f;                                /* TS_... */
     memcpy(s->seen, st, sizeof(s->seen));
     for (int i = 0; i < 4; i++) {
         s->r[R_FLAG0 + i] |= fl[i];
@@ -229,6 +289,32 @@ static void bq_flag(Bq2579xState *s)
     }
 }
 
+/* the battery's range on the charge (JEITA): ICHG and VREG as it leaves
+ * them; true if it stops the charge */
+static bool bq_jeita(Bq2579xState *s, int *ichg, int *vreg)
+{
+    static const int part[4] = { 0, 20, 40, 100 };          /* % of ICHG */
+    static const int less[8] = { 0, 800, 600, 400, 300, 200, 100, 0 };
+    uint8_t ntc0 = s->r[R_NTC0];
+    int p;
+
+    if (s->ts_range & (S4_TS_COLD | S4_TS_HOT)) {
+        return true;
+    }
+    if (s->ts_range & S4_TS_COOL) {
+        p = part[ntc0 >> 1 & 3];                    /* JEITA_ISETC */
+        *ichg = *ichg * p / 100;
+        return !p;
+    }
+    if (s->ts_range & S4_TS_WARM) {
+        p = part[ntc0 >> 3 & 3];                    /* JEITA_ISETH */
+        *ichg = *ichg * p / 100;
+        *vreg -= less[ntc0 >> 5];                   /* JEITA_VSET */
+        return !p || !(ntc0 >> 5);
+    }
+    return false;
+}
+
 /* the battery's current (+ into it), as the charger has things now */
 static int bq_flow(void *opaque, FoBattery *b)
 {
@@ -238,6 +324,7 @@ static int bq_flow(void *opaque, FoBattery *b)
     int ibat = -b->load_ma, want = 0, chg = CHG_NONE;
     bool iindpm = false;
 
+    s->ts_range = bq_ts_range(s);
     s->ibus_ma = 0;
     if (bq_powered(s)) {
         int iin = MIN((bq_reg16(s, R_IINDPM) & 0x1ff) * 10, s->src_ma);
@@ -246,12 +333,13 @@ static int bq_flow(void *opaque, FoBattery *b)
         double room = (pin - psys) * 1000.0 / ocv;              /* mA */
         int ichg = (bq_reg16(s, R_ICHG) & 0x1ff) * 10;
         int iterm = (s->r[R_TERMINATION] & 0x1f) * 40;
+        bool stop = bq_jeita(s, &ichg, &vreg);
         int cv = (vreg - ocv) * 1000 / 150;     /* what VREG lets in */
 
         if (s->done && ocv < vreg - ((s->r[R_RECHG] & 0x0f) * 50 + 50)) {
             s->done = false;                    /* recharge */
         }
-        if (!(s->r[R_CTRL0] & CTRL0_EN_CHG)) {
+        if (!(s->r[R_CTRL0] & CTRL0_EN_CHG) || stop) {
             chg = CHG_NONE;
         } else if (s->done) {
             chg = CHG_DONE;
@@ -339,7 +427,7 @@ static uint16_t bq_adc(Bq2579xState *s, uint8_t reg)
     case R_VBUS: case R_VAC1: return present ? s->vbus_mv : 0;
     case R_VBAT: return vbat;
     case R_VSYS: return bq_powered(s) ? MAX(vbat, vsysmin) : vbat;
-    case R_TS: return bq_ts(b);
+    case R_TS: return lround(bq_ts(b) * 1024.0);    /* in 1/1024 */
     case R_TDIE:                                /* 0.5 °C a step */
         return (b->temp_dk - 2732 + 50) / 5;
     default: return 0;                          /* VAC2, D+, D- */
@@ -489,6 +577,7 @@ static void bq_reset(DeviceState *dev)
     s->chg = CHG_NONE;
     s->iindpm = s->done = false;
     s->ibus_ma = 0;
+    s->ts_cmp = s->ts_range = 0;
     bq_status(s, s->seen);
     timer_del(s->int_timer);
     timer_del(s->sdrv_timer);

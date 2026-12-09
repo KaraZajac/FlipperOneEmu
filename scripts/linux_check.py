@@ -34,7 +34,12 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   framebuffer (AR30, as a compositor's) shown as drawn, and Linux sees it
   pulled out and plugged in again; USB0 is in
   its device role with its Type-C port, USB1's root hubs are there, and the
-  battery reads (its chain waits on USB0's role switch); the MT7921's
+  battery reads (its chain waits on USB0's role switch); the charger's ADC
+  (Flipper OS 2516 on: VBUS, IBUS, VSYS, its die, the battery's thermistor
+  at the gauge's temperature), with a charger plugged in its 3 A drawn and
+  held to, and its health cool, warm, hot, cold and good as the panel's
+  ambient takes the battery through its ranges, the charge slowed or
+  stopped as they have it; the MT7921's
   Bluetooth is on USB1 with its firmware loaded, behind the board's hub (its
   USB 2.0 and SuperSpeed hubs, the device tree's nodes) at SuperSpeed, hci0,
   BlueZ's controller
@@ -1080,6 +1085,96 @@ def upper_ports_checks(check, con, d):
     monitor(d, "device_del up-a")
 
 
+def charger_checks(check, con, panel):
+    """the charger in Linux as Flipper OS 2516 has it: its ADC through IIO
+    (iio-hwmon's VBUS, IBUS, VSYS and die temperature, and the battery's
+    thermistor on TS, an NCP15XH103 under the board's divider), the
+    regulation loops its driver reports, and its health as the battery's
+    temperature range has it (the charger's JEITA comparators on TS, which
+    slow the charge when cool or warm and stop it when cold or hot): with a
+    charger plugged in, the panel's ambient taking the battery through each
+    range"""
+    c = "/sys/class/power_supply/bq257xx-charger"
+    if con.run(f"ls {c}/input_current_regulation_active 2>/dev/null | "
+               "wc -l") != ["1"]:
+        print("      (the charger's driver reports no ADC: a Flipper OS "
+              "before 2516)")
+        return
+    script = ("h() { for x in /sys/class/hwmon/hwmon*; do "
+              "[ \"$(cat $x/name)\" = $1 ] && echo $x; done; }; "
+              "a=$(h iio_hwmon); n=$(h ncp15xh103); "
+              "g=/sys/class/power_supply/bq28z620-0; "
+              "echo $(cat $a/in1_label $a/curr1_label $a/in2_label "
+              "$a/temp1_label); "
+              "echo $(cat $a/in1_input $a/curr1_input $a/in2_input "
+              "$a/temp1_input $n/temp1_input $g/temp /sys/bus/i2c/devices/"
+              "2-0045/hwmon/hwmon*/in1_input); "
+              f"c={c}; echo $(cat $c/health "
+              "$c/input_current_regulation_active "
+              "$c/input_voltage_regulation_active "
+              "$c/thermal_regulation_active $c/current_now); cat $c/status")
+
+    def read():
+        """labels, [VBUS, IBUS, VSYS, die, the thermistor, the gauge's
+        temperature (0.1 °C), the INA219's VSYS], [health, regulation
+        (input current, input voltage, thermal), current], status"""
+        out = con.run(script, 60) or []
+        if len(out) != 4:
+            return None
+        nums, state = out[1].split(), out[2].split()
+        if len(nums) != 7 or len(state) != 5 or not all(
+                x.lstrip("-").isdigit() for x in nums + state[1:]):
+            return None
+        return (out[0].split(), [int(x) for x in nums],
+                [state[0]] + [int(x) for x in state[1:]], out[3].strip())
+
+    def ntc_ok(r):                      # (the thermistor's table against the
+        return abs(r[1][4] - r[1][5] * 100) <= 1500     # gauge's: 1.5 °C)
+
+    r = read()
+    check("the charger's ADC in Linux (Flipper OS 2516: IIO, iio-hwmon): on "
+          "the battery VBUS and IBUS 0, VSYS as the INA219 reads it, the die "
+          "at 30 °C; the battery's thermistor (TS) at the gauge's "
+          "temperature; health good, no regulation loop",
+          r is not None and r[0] == ["vbus", "ibus", "vsys", "tdie"] and
+          r[1][:2] == [0, 0] and abs(r[1][2] - r[1][6]) <= 10 and
+          r[1][3] == 30000 and abs(r[1][4] - r[1][5] * 100) <= 500 and
+          r[2][:4] == ["Good", 0, 0, 0] and r[3] == "Discharging", str(r))
+    panel.send("usb 1")
+    on = st.until(lambda: (read() or [0, 0, 0, ""])[3] == "Charging", 30, 1)
+    r = read()
+    check("... a charger plugged in (3 A): VBUS 5 V, IBUS its 3 A, the input "
+          "current held to it (input_current_regulation_active), charging",
+          on and r is not None and r[1][0] == 5000 and
+          abs(r[1][1] - 3000) <= 30 and r[2][:4] == ["Good", 1, 0, 0] and
+          r[2][4] > 0, str(r))
+    base = r[2][4] if r else 0
+    seen = {}
+    for celsius, want in ((10, "Cool"), (50, "Warm"), (65, "Hot"),
+                          (-5, "Cold"), (25, "Good")):
+        panel.send(f"ambient {celsius}")
+        st.until(lambda: (lambda r: r is not None and r[2][0] == want and
+                          abs(r[1][5] - celsius * 10) <= 2)(read()), 20, 1)
+        seen[celsius] = read()
+    panel.send("usb 0")
+    got = {k: (v[2][0], v[2][4], v[3]) if v else None
+           for k, v in seen.items()}
+    slowed = all(got[k] and got[k][2] == "Charging" and
+                 0 < got[k][1] < base for k in (10, 50))
+    stopped = all(got[k] and got[k][2] == "Not charging" and got[k][1] == 0
+                  for k in (65, -5))
+    check("... its health as the battery's temperature range has it (cool at "
+          "10 °C, warm at 50, hot at 65, cold at -5, good again at 25), the "
+          "thermistor following: the charge slowed when cool or warm, "
+          "stopped when hot or cold, back when good",
+          [got[k] and got[k][0] for k in (10, 50, 65, -5, 25)] ==
+          ["Cool", "Warm", "Hot", "Cold", "Good"] and slowed and stopped and
+          got[25] is not None and got[25][2] == "Charging" and
+          all(v is not None and ntc_ok(v) for v in seen.values()),
+          f"{got} at 25 °C {base} "
+          f"thermistor {[v and (v[1][4], v[1][5]) for v in seen.values()]}")
+
+
 def copy_card(src, dst):
     subprocess.run(["cp", "--reflink=auto", "--sparse=always", str(src),
                     str(dst)], check=True)
@@ -1312,6 +1407,7 @@ def checks(check, d, out, first_boot, off, net):
     check("... so the charger and battery come up: Linux reads the gauge",
           bool(bat) and len(bat) == 2 and bat[0].strip().isdigit() and
           70 <= int(bat[0]) <= 90, str(bat))
+    charger_checks(check, con, panel)
 
     # the MT7921's Bluetooth: on USB1 while its rfkill is unblocked (Flipper
     # OS unblocks it at boot), its patch loaded through MediaTek's WMT
@@ -1719,8 +1815,8 @@ def checks(check, d, out, first_boot, off, net):
           "(cpu-sleep), which QEMU's PSCI runs as a WFI, dropped",
           idle == ["none", "0"], str(idle))
     temps = con.run("for z in /sys/class/thermal/thermal_zone*; do "
-                    "case $(cat $z/type) in *-thermal) cat $z/temp;; esac; "
-                    "done")                     # (not the battery's zone)
+                    "case $(cat $z/type) in battery-thermal) ;; *-thermal) "
+                    "cat $z/temp;; esac; done")     # (not the battery's)
     check("six temperatures from the TSADC (its trims from the OTP)",
           bool(temps) and len(temps) == 6 and
           all(t.strip().isdigit() and 25000 <= int(t) < 85000

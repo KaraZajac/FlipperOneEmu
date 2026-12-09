@@ -21,7 +21,11 @@ firmware's default) and the older F0B0C1 (`run --board f1`).
   powers the Linux side, the battery's gauge (BQ28Z620, with the battery info of
   Flipper's packs), its charger (BQ25798, or BQ25792 on F0B0C1), the system rail's
   current meter and the five power monitors on the Linux side's rails. The firmware's
-  self-check finds every chip.
+  self-check finds every chip. The charger's ADC reads the input, the system rail, its
+  die and the battery's thermistor, whose temperature (the panel's `ambient`) puts the
+  battery in the charger's cool, warm, hot or cold range: the charge slows or stops as
+  the chip's JEITA settings have it, and Flipper OS reports the range as the charger's
+  health.
 - **USB-C:** a charger charges the battery; a computer gets the firmware's USB serial port
   (also as a real USB device on this PC, over USB/IP), and can update the firmware as
   picotool does, through the boot ROM.
