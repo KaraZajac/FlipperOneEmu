@@ -23,7 +23,8 @@ the channel the first of them is on (EU_868's LongFast until one sends):
   sender then sends its node info, and its client sends again);
 - "Emulator Repeater" (!e7e70002): its node info; it rebroadcasts what a
   module floods to the channel, as a repeater does (the sender's implicit
-  ack).
+  ack), and again when the sender sends it again (its hop limit still its
+  hop start: the implicit ack lost), as Meshtastic's FloodingRouter does.
 Direct messages are Meshtastic's PKI, as its firmware since 2.5 sends them
 to a node whose key it has (and since 2.7 only so): X25519 between the two
 nodes' keys, AES-256-CCM. The mesh's nodes have keys of their own, and learn
@@ -368,6 +369,7 @@ class Air:
             node["pub"] = x25519(node["priv"])
         self.keys = {}                  # a module's node: its public key
         self.seen = set()
+        self.flooding = set()           # (the repeater's floods on their way)
         self.greeted = set()
         self.air_free = 0.0             # (the mesh's packets one at a time)
 
@@ -472,24 +474,25 @@ class Air:
             return
         d = p["data"]
         port = first(d, 1, 0)
+        floods = to == BROADCAST and p["hop_limit"] > 0 and port != 6
         if (sender, p["id"]) in self.seen:
             # a packet once heard; sent again to the bot, wanting an ack,
             # the sender did not hear ours: the ack again, as a node does
             if to == self.bot["num"] and p["want_ack"]:
                 time.sleep(wait + ACK_S)
                 self.ack(sender, p["id"])
+            # ... sent again by its sender (its hop limit still its hop
+            # start), which did not hear the flood: flooded again
+            if floods and p["hop_start"] and \
+                    p["hop_limit"] == p["hop_start"]:
+                self.flood(p, wait)
             return
         self.seen.add((sender, p["id"]))
         if to == self.bot["num"] and p["want_ack"]:     # (its ack first)
             time.sleep(wait + ACK_S)
             self.ack(sender, p["id"])
-        if to == BROADCAST and p["hop_limit"] > 0 and port != 6:
-            time.sleep(wait + random.uniform(0.6, 1.2))     # (its flood)
-            raw = bytearray(p["raw"])
-            raw[12] = (p["hop_limit"] - 1) | (8 if p["want_ack"] else 0) | \
-                p["hop_start"] << 5
-            raw[15] = self.repeater["num"] & 0xff
-            self.send(bytes(raw), "mesh TX (repeater)")
+        if floods:
+            self.flood(p, wait)
         if sender not in self.greeted or (port == 4 and first(d, 3, 0)):
             # a node heard for the first time, or one asking for ours: the
             # bot's info to it, asking for its own while its key is unknown
@@ -504,6 +507,25 @@ class Air:
             self.transmit(sender if to == self.bot["num"] else BROADCAST,
                           pb_int(1, 1) + pb_bytes(2, reply.encode()),
                           pki=to == self.bot["num"])
+
+    def flood(self, p, wait):
+        """the repeater's flood of a module's packet, after its time on air
+        and a backoff; one at a time a packet, as a node's queue holds it"""
+        key = (p["from"], p["id"])
+        with self.lock:
+            if key in self.flooding:
+                return
+            self.flooding.add(key)
+        try:
+            time.sleep(wait + random.uniform(0.6, 1.2))
+            raw = bytearray(p["raw"])
+            raw[12] = (p["hop_limit"] - 1) | (8 if p["want_ack"] else 0) | \
+                p["hop_start"] << 5
+            raw[15] = self.repeater["num"] & 0xff
+            self.send(bytes(raw), "mesh TX (repeater)")
+        finally:
+            with self.lock:
+                self.flooding.discard(key)
 
     def airtime(self, n):
         """a LoRa packet's time on air, s (Semtech's formula)"""

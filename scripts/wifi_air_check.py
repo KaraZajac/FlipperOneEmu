@@ -52,6 +52,16 @@ def send_script(con, name):
     return f"/tmp/{name}"
 
 
+def sniffing(con, path, timeout=60):
+    """wait for a wifi_sniff.py started in the background (its output to
+    @path in the guest) to listen: what goes on the air after this, it hears
+    (its Python's start in the guest takes longer, the host loaded, than the
+    medium's clients take to authenticate)"""
+    return st.until(lambda: any(line.startswith("listening") for line in
+                                con.run(f"cat {path}", 30) or []),
+                    timeout, 0.5)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--keep", action="store_true",

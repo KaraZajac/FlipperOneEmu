@@ -36,7 +36,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import smoke_test as st                 # noqa: E402  (Checks, LAUNCHER, ROOT)
 from linux_check import Console, sniffed               # noqa: E402
-from wifi_air_check import send_script                  # noqa: E402
+from wifi_air_check import send_script, sniffing        # noqa: E402
 
 ROOT = st.ROOT
 W = "wlx000ce7464f02"                   # the MT7921's interface
@@ -89,7 +89,7 @@ def main():
                 f"v=$(sudo cat {dbg}/regval); echo $((v & ~0x40000)) | sudo "
                 f"tee {dbg}/regval >/dev/null; (sudo python3 {sniff} mon0 20 "
                 f"> /tmp/eap-air.txt 2>&1 &)", 30)
-        time.sleep(2)
+        sniffing(con, "/tmp/eap-air.txt")
         mlog = open(d / "wifi-air.log", "w")
         medium = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts" / "wifi_air.py"), "-n",

@@ -47,7 +47,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import smoke_test as st                 # noqa: E402  (Checks, LAUNCHER, ROOT)
 from linux_check import Console, sniffed               # noqa: E402
-from wifi_air_check import send_script                  # noqa: E402
+from wifi_air_check import send_script, sniffing        # noqa: E402
 from wifi_wpa2_check import COUNT, SEND                 # noqa: E402
 
 ROOT = st.ROOT
@@ -202,7 +202,7 @@ def main():
         sniff = send_script(con, "wifi_sniff.py")
         con.run(f"(sudo python3 {sniff} mon0 25 > /tmp/wpa3-air.txt 2>&1 &)",
                 30)
-        time.sleep(2)
+        sniffing(con, "/tmp/wpa3-air.txt")
         mlog = open(d / "wifi-air2.log", "w")
         m2path = d / "wifi-air2.log"
         medium = subprocess.Popen(

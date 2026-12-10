@@ -25,7 +25,8 @@ firmware's default) and the older F0B0C1 (`run --board f1`).
   die and the battery's thermistor, whose temperature (the panel's `ambient`) puts the
   battery in the charger's cool, warm, hot or cold range: the charge slows or stops as
   the chip's JEITA settings have it, and Flipper OS reports the range as the charger's
-  health.
+  health. From 40 °C Flipper OS also takes a tenth off the charge current per degree
+  (its battery thermal zone, the charger as a cooling device).
 - **USB-C:** a charger charges the battery; a computer gets the firmware's USB serial port
   (also as a real USB device on this PC, over USB/IP), and can update the firmware as
   picotool does, through the boot ROM.

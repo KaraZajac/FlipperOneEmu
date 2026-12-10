@@ -39,7 +39,7 @@ keeps its row, with the build that fixed it.
 | OS-09 | A monitor on the HDMI or DP port stays black: the boot entries still map every console to fb1 (`fbcon=map:1`), but the Flipper's own screen no longer has a framebuffer, so HDMI/DP's is fb0 and there is no fb1 | Flipper OS 2505 | no console on HDMI/DP | no |
 | OS-10 | A Bluetooth speaker or headphones never connect (`br-connection-profile-unavailable`): WirePlumber registers no A2DP endpoints, because its Bluetooth monitor waits for the user's seat to be active, and since FlipCTL runs outside a login session no session has a seat | Flipper OS 2505 | no Bluetooth audio | no |
 | OS-11 | FlipCTL's monitor for the Wi-Fi Scanner hears nothing on most channels: its claim makes NetworkManager's Wi-Fi interface the monitor, and that interface keeps the channel it was last connected on, so mac80211 drops every frame heard on any other | Flipper OS 2505 | an app's monitor deaf | no |
-| OS-12 | U-Boot on build 2512's image never boots Flipper OS: it is built without its boot menu, so its boot command's `bootflow menu` fails ("Menu not supported") and the command runs itself again, for ever, until U-Boot's heap runs out ("ERROR : xrealloc failed") | Flipper OS 2512 to 2516 | no boot through U-Boot | no |
+| OS-12 | U-Boot on build 2512's image never boots Flipper OS: it is built without its boot menu, so its boot command's `bootflow menu` fails ("Menu not supported") and the command runs itself again, for ever, until U-Boot's heap runs out ("ERROR : xrealloc failed") | Flipper OS 2512 to 2517 | no boot through U-Boot | no |
 
 ### FW-01: the main bus after a NACK, with words still queued
 
@@ -602,8 +602,10 @@ keeps its row, with the build that fixed it.
 - **Seen on:** Flipper OS build 2512 (kernel 7.4.0-rc5-g4d6b7247c3d2), in the
   emulator; and build 2514, whose U-Boot is the same, as is 2513's (log 172); and
   builds 2515 and 2516, whose U-Boot (75340132e0f9, then 0095ca0bfcb5) changed only
-  its device tree (logs 175, 176). Not tried on a real Flipper One; a card made from
-  the image should loop the same way there.
+  its device tree (logs 175, 176); and build 2517, whose U-Boot (d799c067ba1b) is
+  rebased on v2027.01-rc4, its configuration still without the menu (log 177). Not
+  tried on a real Flipper One; a card made from the image should loop the same way
+  there.
 - **A fix, for the image's U-Boot:** build it with CONFIG_EXPO (and what its menu
   needs), as build 2505's was; or a boot command that does not run itself again when
   the menu fails (`bootflow scan -lb` boots the first entry it finds).

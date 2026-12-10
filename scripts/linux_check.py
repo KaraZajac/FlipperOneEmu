@@ -39,7 +39,9 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   at the gauge's temperature), with a charger plugged in its 3 A drawn and
   held to, and its health cool, warm, hot, cold and good as the panel's
   ambient takes the battery through its ranges, the charge slowed or
-  stopped as they have it; the MT7921's
+  stopped as they have it, and (2517 on) the charger a cooling device of
+  the battery's thermal zone, a tenth of its charge current off for each of
+  the zone's trips reached from 40 °C; the MT7921's
   Bluetooth is on USB1 with its firmware loaded, behind the board's hub (its
   USB 2.0 and SuperSpeed hubs, the device tree's nodes) at SuperSpeed, hci0,
   BlueZ's controller
@@ -1156,7 +1158,6 @@ def charger_checks(check, con, panel):
         st.until(lambda: (lambda r: r is not None and r[2][0] == want and
                           abs(r[1][5] - celsius * 10) <= 2)(read()), 20, 1)
         seen[celsius] = read()
-    panel.send("usb 0")
     got = {k: (v[2][0], v[2][4], v[3]) if v else None
            for k, v in seen.items()}
     slowed = all(got[k] and got[k][2] == "Charging" and
@@ -1173,6 +1174,88 @@ def charger_checks(check, con, panel):
           all(v is not None and ntc_ok(v) for v in seen.values()),
           f"{got} at 25 °C {base} "
           f"thermistor {[v and (v[1][4], v[1][5]) for v in seen.values()]}")
+    cooling_checks(check, con, panel)
+    panel.send("usb 0")
+
+
+def cooling_checks(check, con, panel):
+    """the charger as a thermal cooling device, as Flipper OS 2517 has it: a
+    battery-thermal zone on the battery's thermistor, five passive trips a
+    degree apart from 40 to 44 °C, each bound to the charger at a state of
+    its own, each state a tenth of the battery's maximum charge current
+    (3.1 A) off the charger's ICHG; with the charger plugged in"""
+    script = ("z=; for x in /sys/class/thermal/thermal_zone*; do "
+              "[ \"$(cat $x/type)\" = battery-thermal ] && z=$x; done; "
+              "d=; for x in /sys/class/thermal/cooling_device*; do "
+              "[ \"$(cat $x/type)\" = bq257xx-charger ] && d=$x; done; "
+              "if [ -z \"$z\" ] || [ -z \"$d\" ]; then echo none; else "
+              "echo $(cat $z/temp /sys/class/power_supply/bq28z620-0/temp "
+              "$d/cur_state $d/max_state); "
+              "echo $(for t in $z/trip_point_*_temp; do "
+              "echo $(cat $t)/$(cat ${t%_temp}_type); done); "
+              "echo $(for c in $z/cdev[0-9]*; do [ -d $c ] && "
+              "echo $(cat $c/type)/$(cat ${c}_trip_point); done); "
+              "c=/sys/class/power_supply/bq257xx-charger; "
+              "echo $(cat $c/constant_charge_current_max $c/current_now); "
+              "cat $c/status; fi")
+    trips = range(40000, 45000, 1000)
+
+    def read():
+        """the zone's temperature and the gauge's (m°C), the cooling state
+        and the most, the trips, the cooling devices bound (type/trip), the
+        charger's ICHG and current (µA) and status; "none" without them"""
+        out = con.run(script, 60) or []
+        if out == ["none"]:
+            return "none"
+        if len(out) != 5:
+            return None
+        nums, chg = out[0].split(), out[3].split()
+        if len(nums) != 4 or len(chg) != 2 or not all(
+                x.lstrip("-").isdigit() for x in nums + chg):
+            return None
+        return dict(temp=int(nums[0]), gauge=int(nums[1]) * 100,
+                    cur=int(nums[2]), max=int(nums[3]), trips=out[1].split(),
+                    cdevs=out[2].split(), ichg=int(chg[0]), now=int(chg[1]),
+                    status=out[4].strip())
+
+    def reached(r):                     # the trips the zone's temperature has
+        return sum(r["temp"] >= t for t in trips)       # reached, going up
+
+    def settled(r, celsius):            # the gauge there, the state the
+        return (isinstance(r, dict) and         # trips give, ICHG after it
+                abs(r["gauge"] - celsius * 1000) <= 200 and
+                r["cur"] == reached(r) and
+                r["ichg"] == 3100000 * (10 - r["cur"]) // 10)
+
+    r = read()
+    if r == "none":
+        print("      (no battery-thermal zone, or the charger is no cooling "
+              "device: a Flipper OS before 2517)")
+        return
+    check("the charger as a thermal cooling device (Flipper OS 2517): the "
+          "battery-thermal zone reads the battery's thermistor, its five "
+          "passive trips (40 to 44 °C) each bound to the charger, which has "
+          "ten states; at 25 °C none taken, ICHG the battery's 3.1 A",
+          isinstance(r, dict) and abs(r["temp"] - r["gauge"]) <= 1500 and
+          r["trips"] == [f"{t}/passive" for t in trips] and
+          r["cdevs"] == [f"bq257xx-charger/{i}" for i in range(5)] and
+          r["max"] == 10 and r["cur"] == 0 and r["ichg"] == 3100000, str(r))
+    seen = {}
+    for celsius in (42.5, 25):          # (the zone polls every 30 s, and
+        panel.send(f"ambient {celsius}")        # every 5 s past a trip)
+        st.until(lambda: settled(read(), celsius), 75, 2)
+        seen[celsius] = read()
+    a, b = seen[42.5], seen[25]
+    got = (f" (the thermistor at {a['temp'] / 1000:.1f} °C: state "
+           f"{a['cur']}, ICHG {a['ichg'] / 1e6:.2f} A, "
+           f"{a['now'] // 1000} mA into the battery)"
+           if isinstance(a, dict) else "")
+    check(f"... at 42.5 °C each trip the thermistor has reached takes a tenth "
+          f"of 3.1 A off ICHG, the battery still charging{got}; back at "
+          f"25 °C none, ICHG 3.1 A again",
+          settled(a, 42.5) and reached(a) >= 2 and a["status"] == "Charging"
+          and a["now"] > 0 and settled(b, 25) and b["cur"] == 0 and
+          b["status"] == "Charging", f"42.5 °C {a}; 25 °C {b}")
 
 
 def copy_card(src, dst):
@@ -2350,9 +2433,59 @@ def uboot_checks(check, d, out, port, net):
     return con
 
 
+def image_version(uf2):
+    """the picobin version item of a .uf2's image, which the boot ROM compares
+    between slots: (MAJOR << 8 | MINOR, PATCH << 8 | STAGE), the stage N for
+    X.Y.Z-rcN, 0xFF for a release, both 0 for an untagged build (the MCU
+    firmware's #343; before it, the patch alone); None without one"""
+    data, parts = pathlib.Path(uf2).read_bytes(), {}
+    for off in range(0, len(data) - 511, 512):
+        m0, m1, flags, addr, size = struct.unpack_from("<5I", data, off)
+        if (m0, m1) == (0x0A324655, 0x9E5D5157) and not flags & 0x8001:
+            parts[addr] = data[off + 32:off + 32 + size]   # (not picotool's
+    if not parts:                                         # RP2350-E10 block)
+        return None
+    base = min(parts)
+    image = bytearray(max(a + len(p) for a, p in parts.items()) - base)
+    for a, p in parts.items():
+        image[a - base:a - base + len(p)] = p
+    for at in range(0, len(image) - 3, 4):
+        if struct.unpack_from("<I", image, at)[0] != 0xFFFFDED3:
+            continue                    # (a block: its items up to LAST)
+        i, kinds, version = at + 4, set(), None
+        while i + 8 <= len(image):
+            h = struct.unpack_from("<I", image, i)[0]
+            kind = h & 0xFF
+            words = (h >> 8) & (0xFFFF if kind & 0x80 else 0xFF)
+            if h == 0xAB123579 or kind == 0xFF or not words:
+                break
+            kinds.add(kind)
+            if kind == 0x48 and words >= 2:             # VERSION
+                minor, major = struct.unpack_from("<HH", image, i + 4)
+                version = major, minor
+            i += 4 * words
+        if 0x42 in kinds and version:   # an image's (IMAGE_TYPE), not the
+            return version              # partition table's own version
+    return None
+
+
+def version_texts(version):
+    """how Flipper OS prints an image's version: its kernel's (up to 2517 at
+    least: the patch register whole) and as its MCU-version branch fixes it
+    (X.Y.Z, and -rcN for a release candidate); an untagged build 0.0.0"""
+    if version is None:
+        return set()
+    major, patch = version
+    head, stage = f"{major >> 8}.{major & 0xFF}", patch & 0xFF
+    rc = f"-rc{stage}" if stage not in (0, 0xFF) else ""
+    return {f"{head}.{patch}", f"{head}.{patch >> 8}{rc}"}
+
+
 def mcu_update_checks(check, d, out, port, fw):
     linux, mcu = d / "linux.log", d / "mcu.log"
     sysfs = "/sys/bus/platform/drivers/flipper-one-fw-update/*"
+    want = version_texts(image_version(fw))    # (the running image's too:
+    #                                             its recovery build's)
     if not check("Flipper OS reaches its login",
                  wait_text(linux, r"login:", 1200)):
         return None
@@ -2364,10 +2497,10 @@ def mcu_update_checks(check, d, out, port, fw):
                       f"boot_type; do echo $(cat {sysfs}/$f); done", 60) or []
         return [line.strip() for line in got]
     now = state()
-    check("the MCU's updater, over I2C: its firmware's version, slot A, a "
-          "normal boot",
-          len(now) == 4 and now[0] != "0.0.0" and now[2:] == ["A", "normal"],
-          str(now))
+    check("the MCU's updater, over I2C: its firmware's version (its image's "
+          "version item: an untagged build's 0.0.0), slot A, a normal boot",
+          len(now) == 4 and now[0] in want and now[2:] == ["A", "normal"],
+          f"{now} {sorted(want)}")
     size = fw.stat().st_size
     got = con.run("G=$(ip route | awk '/default/{print $3; exit}'); "
                   f"curl -s -o /tmp/fw.uf2 http://$G:{port}/{fw.name} && "
@@ -2388,8 +2521,8 @@ def mcu_update_checks(check, d, out, port, fw):
     now = state()
     check(f"its own image ({size} bytes) over port 1's network, to the MCU "
           f"through the firmware class, staged in slot B "
-          f"({time.time() - t0:.0f} s over I2C)",
-          idle and len(now) == 4 and now[1] != "0.0.0" and
+          f"({time.time() - t0:.0f} s over I2C), its version the image's",
+          idle and len(now) == 4 and now[1] in want and
           wait_text(mcu, r"\[Updater\] Image staged at", 10), f"{got} {now}")
     mmark, lmark = len(text_of(mcu)), len(text_of(linux))
     con.send("sudo systemctl reboot")
@@ -2402,7 +2535,9 @@ def mcu_update_checks(check, d, out, port, fw):
     back = wait_text(linux, r"login:", 1500, lmark) and con.ready(300)
     now = state() if back else []
     check("... and powers Flipper OS again, which reads slot B and a "
-          "flash-update boot", back and now[2:] == ["B", "flash-update"],
+          "flash-update boot, the image's version",
+          back and len(now) == 4 and now[0] in want and
+          now[2:] == ["B", "flash-update"],
           str(now))
     return con
 

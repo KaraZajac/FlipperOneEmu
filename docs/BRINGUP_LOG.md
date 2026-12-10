@@ -5988,3 +5988,85 @@ register headers.
        OS-12 still), `--mcu-update` (166 s), `--lora` (213 s), `--maskrom` (15 s); the
        SDR scene's (86 s); the Wi-Fi air's, AP's, WPA2's, EAP's, WPA3's, portal's and
        red-against-blue checks (99 to 155 s); the Bluetooth air's (175 s): all PASS.
+
+177. **MCU firmware dev-09122026-d3422c98 and Flipper OS 2517: versions, slot B, and the
+     charger as a cooling device.** Two of the three open pull requests of log 176 were
+     merged on 9 December, and both builds moved on. The emulator runs both as they
+     are. `--mcu-update` follows the new versions, two checks are new, and two checks
+     that a loaded machine broke are sturdier.
+     - **The MCU firmware, dev-09122026-d3422c98:** #342 has the recovery `.uf2` erase
+       slot B's header (16 blocks of 0xFF at 0x10782000, absolute), so that B cannot
+       outrank the slot A it writes. #343 takes the version from a git tag (X.Y.Z or
+       X.Y.Z-rcN) into the picobin version item, MAJOR << 8 | MINOR and PATCH << 8 |
+       STAGE (N for -rcN, 0xFF for a release); an untagged build is 0.0.0, below every
+       release, where the builds before it were 0.1.0. The updater's patch registers
+       (0xF00A, 0xF00C) hold PATCH << 8 | STAGE; the CLI's banner and the desktop show
+       the version alone (`[A] dev-09122026-d3422c98`). #344 checks a tag against the
+       release branches, #346 dates a build by its commit.
+     - **#342 in the emulator:** a device on the new recovery (slot A, untagged), and
+       the older build (dev-08122026, 0.1.0) written to slot B over PICOBOOT: the boot
+       ROM boots B. The new recovery loaded without its 16 erase blocks: B still boots,
+       its 0.1.0 above A's 0.0.0. The recovery as published: B's first sector erased,
+       A boots. The boot ROM is the RP2350's own, so the choice is its.
+     - **`--mcu-update`** wanted a version other than 0.0.0; it now wants the image's
+       own, its picobin version item read from the `.uf2` (the image's block, not the
+       partition table's, which has a version of its own), as Flipper OS prints it:
+       its kernel's way (the patch register whole) or its `mcu-fw-version-rc`
+       branch's since 10 December (X.Y.Z, -rcN). `docs/MCU_FIRMWARE.md` says how the
+       slots and versions go, and names CI's artifact as #336 has it
+       (`mcu-f2-firmware`, the recovery `.uf2` inside).
+     - **#345 (open), the CLI moved to fbtng-corelibs:** its CI build (b2cc8b28, on dev
+       before #342) passes the smoke test on both boards (41 s each). On the UART,
+       `exit` and Ctrl+D no longer end the CLI ("could not find command `exit`"; on
+       dev, `exit` leaves the UART's CLI silent until the MCU restarts), and `help`
+       lists no `exit` and no manual's link. On USB, `exit` and Ctrl+D still end the
+       session, and a new connection gets the banner. Each answer now ends with a
+       colour reset (`ESC[0m`), which a terminal hides.
+     - **Flipper OS 2517:** the kernel (3f22a88c3dcc) has what log 176 expected. The
+       charger is a cooling device (ten states, each a tenth of the battery's 3.1 A
+       off ICHG), and a `battery-thermal` zone on the thermistor, polled every 30 s
+       and every 5 s past a trip, has five passive trips from 40 to 44 °C (hysteresis
+       1 °C), each bound to the charger at a fixed state (1 to 5): ICHG half at
+       44 °C, ahead of the charger's own warm range. The Ethernet MAC's DMA stops at
+       shutdown. U-Boot (d799c067ba1b) is rebased on v2027.01-rc4, and its board code
+       can pick a Falcon payload (SPL booting Linux through TF-A) by the MCU's SARADC
+       VIN1 level; this image's SPL loads U-Boot as before, and OS-12 is still there.
+       FlipCTL (ada2dfaa) has a USB-C charging policy (PPS, or a capped fixed supply,
+       from a USB PD source: idle with the emulator's charger, which has no PD) and
+       lends the Wi-Fi as a new monitor interface.
+     - **Checked in Linux (`linux_check`, two checks, 34 s):** the zone on the
+       thermistor (within 1.5 °C of the gauge), its five trips each bound to the
+       charger, ten states, none taken at 25 °C, ICHG 3.1 A; at 42.5 °C the
+       thermistor reads 42.8 °C: state 3, ICHG 2.17 A, the battery still charging;
+       back at 25 °C, state 0, ICHG 3.1 A. The charge itself stays at 1282 mA: the
+       emulator's charger (5 V, 3 A) holds it under every state's ICHG (1.55 A at
+       state 5). A build before 2517 skips them, and says so.
+     - **A loaded machine:** while the checks ran, this PC's swap was full and its I/O
+       pressure (PSI, some) 80 to 93 %, from other programs; most checks ran slower
+       than on 9 December, up to 35 %. Two failed, both on timing:
+       - `wifi_eap_check`'s sniffer heard 288 frames, the clients' protected data
+         among them, but none of their EAP: it started its listening after they had
+         authenticated, the medium started 2 s after the sniffer whatever its Python
+         took to start in the guest. It failed so on 2516 too, with dev-08122026's
+         MCU firmware (the builds it passed on, on 9 December). `wifi_sniff.py` now
+         prints `listening IFACE` once its socket is open, and `wifi_eap_check` and
+         `wifi_wpa3_check` start the medium only then (`wifi_air_check.sniffing`):
+         both PASS (146 s, 185 s), the I/O pressure at 92 %.
+       - `--lora`'s text to the channel: the bot's answer came, but the module never
+         took the repeater's flood for its implicit ack (`nak MAX_RETRANSMIT`). The
+         air's repeater flooded a packet once; Meshtastic's FloodingRouter floods
+         again when the sender sends it again, its hop limit still its hop start (the
+         ack lost), and now the repeater does too (`lora_air.py`). It did, at each of
+         the module's sends, and the module heard none of those floods while it heard
+         the bot's text between them; it sent the mesh's earlier broadcasts on 45 to
+         51 s late. Its emulated RP2350 runs far behind the air's time on a machine
+         this loaded. With the second flood, one run in two passed (213 s).
+     - **Checked:** the new MCU build's smoke test on both boards (41 and 42 s);
+       `linux_check` on 2517 as it was, then with the checks (618 s, a first boot of
+       2517, its card kept: PASS). Then, one after another (50 minutes): the smoke
+       test on f2 and f1 (46, 47 s); `linux_check` (577 s), `--uboot` (572 s, OS-12
+       still), `--mcu-update` (218 s), `--maskrom` (15 s); the SDR scene's (99 s);
+       the Wi-Fi air's, AP's, WPA2's, WPA3's, portal's and red-against-blue checks
+       (119 to 180 s); the Bluetooth air's (187 s): PASS. `--lora` and
+       `wifi_eap_check` as above; after the sniffer's change, the Wi-Fi air's and
+       red-against-blue checks again (159 s, 158 s): PASS.

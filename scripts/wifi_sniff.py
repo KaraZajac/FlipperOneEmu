@@ -9,6 +9,7 @@ standard library only) by linux_check.py, sent in over the console.
 It reads every frame off a packet socket on IFACE, as the Wi-Fi Scanner app
 does, for SECONDS, and prints one line per finding, "key value...":
 
+    listening IFACE              at once, its socket open: SECONDS from now
     frames N                     all of them
     bss BSSID SSID               each network's beacon
     sec BSSID KIND               ... its security: open, wep, wpa2, wpa2-eap,
@@ -147,6 +148,7 @@ def main():
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
     s.bind((iface, 0))
     s.settimeout(0.2)
+    print("listening", iface, flush=True)  # (a check may start the air now)
     frames, bss, beacons, sec = 0, {}, collections.Counter(), {}
     sent, to = collections.Counter(), collections.Counter()
     names, kinds, rates, freqs = {}, {}, collections.Counter(), set()
