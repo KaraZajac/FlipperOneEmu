@@ -31,6 +31,16 @@ from fo_view import FlipperOneView              # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "flipperoneemu"
+# what the USB PD charger may offer (the panel link's `pd`), as it says it
+PD_OFFERS = (
+    ("5V3A 9V3A 15V3A 20V3A PPS3.3-11V3A PPS3.3-21V3A",
+     "&60 W, PPS up to 21 V (as it starts)"),
+    ("5V3A 9V2.77A PPS3.3-5.9V3A PPS3.3-11V2.25A",
+     "&25 W phone charger, PPS up to 11 V"),
+    ("5V3A 9V3A 15V3A 20V2.25A", "&45 W, fixed supplies only"),
+    ("5V3A 9V2.22A", "&20 W, 5 and 9 V"),
+    ("5V3A", "5 V &only"),
+)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -66,6 +76,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.link.leds.connect(self.view.set_leds)
         self.link.haptic.connect(self.view.set_haptic)
         self.link.usb.connect(self._usb)
+        self.link.pd.connect(self._pd)
         self.link.headset.connect(self._headset)
         self.link.hdmi.connect(self._hdmi)
         self.link.stopped.connect(self._stopped)
@@ -76,6 +87,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lcd_on = False
         self.powered = True
         self.usb = 0
+        self.pd_contract = ""
         self.headset = "0"
 
         self._menus()
@@ -95,13 +107,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.usb_actions = []
         for what, (text, key) in enumerate((("&Nothing in it", None),
                                             ("A &charger", "Ctrl+U"),
-                                            ("A c&omputer", "Ctrl+Shift+U"))):
+                                            ("A c&omputer", "Ctrl+Shift+U"),
+                                            ("A USB &PD charger",
+                                             "Ctrl+Alt+U"))):
             a = self._action(port, text, lambda _=False, w=what: self._plug(w),
                              key)
             a.setCheckable(True)
             a.setChecked(what == 0)
             group.addAction(a)
             self.usb_actions.append(a)
+        offers = port.addMenu("What the PD charger &offers")
+        group = QtGui.QActionGroup(self)
+        self.offer_actions = {}
+        for offer, text in PD_OFFERS:
+            a = self._action(offers, text, lambda _=False, o=offer:
+                             self.link.set_pd_offer(o))
+            a.setCheckable(True)
+            group.addAction(a)
+            self.offer_actions[offer] = a
         jack = device.addMenu("The &headphone jack")
         group = QtGui.QActionGroup(self)
         self.jack_actions = []
@@ -214,7 +237,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return ("off (the charger's ship mode, or its shutdown): plug "
                     "in a charger, Ctrl+U, to turn it on")
         return "running" + ("", " · a charger in its USB-C port",
-                            " · a computer on its USB-C port")[self.usb]
+                            " · a computer on its USB-C port",
+                            " · a USB PD charger in its USB-C port" +
+                            self.pd_contract)[self.usb]
 
     def _power(self, on):
         self.powered = on
@@ -252,10 +277,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ambient_group.setExclusive(True)
 
     def _usb(self, what):
-        self.usb = what if 0 <= what <= 2 else 0
+        self.usb = what if 0 <= what <= 3 else 0
         self.usb_actions[self.usb].setChecked(True)
         if self.state == "running":
             self._say(self._running())
+
+    def _pd(self, kind, what):
+        if kind == "offer":
+            for offer, a in self.offer_actions.items():
+                a.setChecked(offer == what)
+        elif kind == "contract":
+            k, mv, ma = (what.split() + ["", "0", "0"])[:3]
+            v, a = int(mv) / 1000, int(ma) / 1000
+            self.pd_contract = (f": {v:g} V, {a:g} A" + {
+                "fixed": "", "pps": " (PPS)"}.get(k, " (no contract)")
+                if int(mv) else ": off (a hard reset)")
+            if self.state == "running":
+                self._say(self._running())
 
     def _lost(self):
         self.state = "off"
@@ -313,8 +351,9 @@ class MainWindow(QtWidgets.QMainWindow):
             "F1 Esc · F2 View · F3 Power · F4 Edit · F5 Run (the soft keys)\n"
             "Tab: App Switcher · Space: PTT\n"
             "Click the buttons; drag on the touchpad.\n"
-            "Ctrl+U: a charger in the USB-C port; Ctrl+Shift+U: a computer\n"
-            "(Device > The USB-C port: nothing in it)."))
+            "Ctrl+U: a charger in the USB-C port; Ctrl+Shift+U: a computer;\n"
+            "Ctrl+Alt+U: a USB PD charger (Device > The USB-C port: nothing\n"
+            "in it, and what the PD charger offers)."))
 
     def _about(self):
         QtWidgets.QMessageBox.about(self, "About FlipperOneEmu", (

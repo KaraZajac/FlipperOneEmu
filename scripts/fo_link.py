@@ -27,7 +27,11 @@ class PanelLink(QtCore.QObject):
     leds = QtCore.Signal(list)          # 17 x 0xRRGGBB
     haptic = QtCore.Signal(bool)        # the vibration motor runs
     usb = QtCore.Signal(int)            # in the USB-C port: 0 nothing,
-                                        # 1 a charger, 2 a computer
+                                        # 1 a charger, 2 a computer, 3 a
+                                        # USB PD charger
+    pd = QtCore.Signal(str, str)        # what the PD charger does: "offer",
+                                        # "contract", "event" or "error", and
+                                        # the rest ("fixed 9000 3000" ...)
     headset = QtCore.Signal(str)        # in the jack: "0", "1", or the
                                         # button held ("play", "volup", ...)
     hdmi = QtCore.Signal(bool)          # a monitor in the HDMI port
@@ -127,9 +131,15 @@ class PanelLink(QtCore.QObject):
             self.send(f"hdmi {int(bool(on))}")
 
     def set_usb(self, what):
-        """into the USB-C port: 0 nothing, 1 a charger, 2 a computer"""
+        """into the USB-C port: 0 nothing, 1 a charger, 2 a computer, 3 a
+        USB PD charger"""
         if self.up:
             self.send(f"usb {int(what)}")
+
+    def set_pd_offer(self, offer):
+        """what the USB PD charger offers: "5V3A 9V3A PPS3.3-11V3A" ..."""
+        if self.up:
+            self.send(f"pd {offer}")
 
     def set_ambient(self, celsius):
         """the temperature around the device: -40 to 125 °C"""
@@ -170,6 +180,9 @@ class PanelLink(QtCore.QObject):
             self.haptic.emit(int(rest) != 0)
         elif word == "usb":
             self.usb.emit(int(rest))
+        elif word == "pd":
+            kind, _, what = rest.partition(" ")
+            self.pd.emit(kind, what.strip())
         elif word == "headset":
             self.headset.emit(rest.strip())
         elif word == "hdmi":

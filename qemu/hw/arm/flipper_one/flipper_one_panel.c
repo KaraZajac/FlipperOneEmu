@@ -1,10 +1,11 @@
 /*
  * The Flipper One's front panel, for a program that shows it
  * (docs/PANEL_LINK.md): out go the screen, its backlight, the LEDs, the
- * vibration motor and whether the machine runs; in come the buttons, the
- * touchpad, what is plugged into the USB-C port (a charger, a computer) or
- * pulled out, a headset in the jack with the button on its cable, and the
- * temperature around the device.
+ * vibration motor, whether the machine runs and what a USB PD charger in
+ * its USB-C port does; in come the buttons, the touchpad, what is plugged
+ * into the USB-C port (a charger, a computer, a USB PD charger, and what
+ * that offers) or pulled out, a headset in the jack with the button on its
+ * cable, and the temperature around the device.
  *
  * The screen is the panel's 256x144 picture, 0 black to 255 white, which the
  * display controller's model draws into; what changed since the program was
@@ -130,6 +131,12 @@ static void panel_everything(FlipperOnePanelState *s)
     panel_lights(s, true);
     panel_rows(s, true);
     flipper_link_send(&s->lk, "usb %d\n", s->usb);
+    if (s->pd_offer) {
+        flipper_link_send(&s->lk, "pd %s\n", s->pd_offer);
+    }
+    if (s->pd_contract) {
+        flipper_link_send(&s->lk, "pd %s\n", s->pd_contract);
+    }
     flipper_link_send(&s->lk, "headset %s\n", headset_names[s->headset]);
     flipper_link_send(&s->lk, "hdmi %d\n", s->hdmi);
     flipper_link_send(&s->lk, "power %s\n", s->powered ? "on" : "off");
@@ -215,9 +222,13 @@ static void panel_line(void *opaque, char *line)
         flipper_link_send(&s->lk, "hdmi %d\n", s->hdmi);
         panel_input(s);
     } else if (!strcmp(line, "usb") && arg && arg[0] >= '0' &&
-               arg[0] <= '2' && !arg[1]) {
+               arg[0] <= '3' && !arg[1]) {
         s->usb = arg[0] - '0';
         flipper_link_send(&s->lk, "usb %d\n", s->usb);
+        panel_input(s);
+    } else if (!strcmp(line, "pd") && arg && *arg) {
+        g_free(s->pd_ask);
+        s->pd_ask = g_strdup(arg);
         panel_input(s);
     } else if (!strcmp(line, "ambient") && arg) {
         char *end;
@@ -280,6 +291,18 @@ void fo_panel_rk3576(FlipperOnePanelState *s, bool on)
         s->rk3576 = on;
         flipper_link_send(&s->lk, "rk3576 %s\n", on ? "on" : "off");
     }
+}
+
+void fo_panel_pd(FlipperOnePanelState *s, const char *what)
+{
+    char **keep = g_str_has_prefix(what, "offer ") ? &s->pd_offer :
+                  g_str_has_prefix(what, "contract ") ? &s->pd_contract : NULL;
+
+    if (keep) {
+        g_free(*keep);
+        *keep = g_strdup(what);
+    }
+    flipper_link_send(&s->lk, "pd %s\n", what);
 }
 
 void fo_panel_haptic(FlipperOnePanelState *s, bool on)

@@ -6070,3 +6070,86 @@ register headers.
        (119 to 180 s); the Bluetooth air's (187 s): PASS. `--lora` and
        `wifi_eap_check` as above; after the sniffer's change, the Wi-Fi air's and
        red-against-blue checks again (159 s, 158 s): PASS.
+
+178. **A USB PD charger in the USB-C port: the FUSB302's PD, a charger at the cable's
+     other end, and FlipCTL's charging policy at work.** Flipper OS 2517's FlipCTL steers
+     a USB PD source (log 177), and acts only while the port sinks from one; the
+     emulator's chargers spoke no PD. The panel's `usb 3` plugs in one that does.
+     - **The FUSB302 (`usb_c.c`)** has its PD side now. Writes to FIFOS fill the TX FIFO
+       with the datasheet's tokens (SOP's K-codes, PACKSYM and its bytes, JAMCRC, EOP,
+       TXOFF), and TXON in a token's place starts the transmitter, as Flipper's driver
+       has it (CONTROL0's TX_START too). The packet goes out on CC1 at 300 kbit/s; the
+       partner's GoodCRC lands in the 80-byte RX FIFO with I_TXSENT; without one,
+       AUTO_RETRY sends it N_RETRIES times more, 1.1 ms apart, then I_RETRYFAIL. What the
+       partner sends lands in the RX FIFO (token 0xE0, header, data, CRC-32) while the
+       receiver listens on CC1, I_CRC_CHK for each; AUTO_GCRC acknowledges it
+       (I_GCRCSENT) unless the chip takes it for a GoodCRC (a control message of type 1
+       in its low four bits: Get_Source_Cap_Extended, which Flipper's driver acknowledges
+       itself). Hard Reset signaling goes both ways (SEND_HARD_RESET and I_HARDSENT;
+       I_HARDRST), TX_FLUSH, RX_FLUSH and PD_RESET empty the FIFOs, and MEASURE's
+       comparator reads VBUS (MDAC × 420 mV: the driver's vSafe0V check) or the CC. VBUS
+       is apart from the Rp, as a hard reset takes it and leaves the Rp; toggling ends on
+       a source only as a DRP or a sink.
+     - **The charger (`usb_pd.c`, new):** a wall charger, a source only, PD 3.0. Its Rp
+       at 3 A (SinkTxOk), 5 V, its Source_Capabilities every 150 ms until one is
+       acknowledged, and after 50 no PD until a hard reset. A Request gets an Accept, the
+       supply moves (25 ms and 10 ms a volt), PS_RDY; one for what it does not offer, a
+       Reject. PPS: the voltage asked for in 20 mV steps, the current asked for its
+       limit, and a Request at least every 15 s or a hard reset (tPPSTimeout).
+       Get_Source_Cap, Soft_Reset, Get_PPS_Status (its PPS_Status), a NAK to Discover
+       Identity, Not_Supported to the rest. A hard reset either way: VBUS off 30 ms after
+       it, back 760 ms later. A new offer goes at once under SinkTxNG (or once a contract
+       being made is). It waits 100 ms for a Request: tSenderResponse's 24 to 30 ms
+       relaxed, as TCPM relaxes its own to 60, for a kernel the emulator runs slower than
+       its clock. The panel's `pd OFFER` sets what it offers (60 W unless told: 5, 9, 15
+       and 20 V at 3 A, PPS 3.3 to 11 V and 3.3 to 21 V at 3 A), and it reports back as
+       `pd offer`, `pd contract`, `pd event` and `pd error` (docs/PANEL_LINK.md). The
+       window's Device > The USB-C port has it (Ctrl+Alt+U) and five offers to pick from.
+     - **The BQ25798 (`bq2579x.c`)** follows a contract without a new plug-in
+       (bq2579x_vbus()). It sets VINDPM itself when a source plugs in (0.7 V below VBUS,
+       1.4 V from 7 V up, as Flipper's driver says the chip does; 3.6 V again unplugged)
+       and regulates to it (VINDPM_STAT). VAC_OVP (26, 22, 12 or 7 V) stops its converter
+       (FAULT_STATUS_0's VAC1_OVP: the BQ25798 starts at 7 V, and the driver writes 26).
+       The PD charger's cable has 100 mΩ, VBUS at the chip falling with IBUS. The
+       converter's efficiency is no longer a flat 90 % but, as assumed in the shape of
+       the datasheet's curves, 96.5 % as a buck just above the battery, 94 % in
+       buck-boost and 93 % and less as a boost: where FlipCTL aims is where the model
+       loses least.
+     - **In Flipper OS 2517** (the kept card): plugged in at 87.8 s, TCPM had a fixed
+       20 V at 3 A 0.65 s later (its sink capabilities take the most power), FlipCTL put
+       the port on PPS at 20 V a second later, and 3 s after that at 11.12 V: VBUS
+       10.85 V at the charger (the cable's 0.27 V at 2.71 A), the battery taking its
+       whole ICHG (3.1 A), neither input loop active, as the policy wants it (10.88 V
+       carries the 29.4 W at 2.7 A, 90 % of the contract's 3 A; it sat 32 mV below,
+       inside its 60 mV dead band), and a Request every 5.2 s. At 42.5 °C (state 3: ICHG
+       2.17 A) the battery took 2.17 A, where the 5 V charger's input held it to 1282 mA
+       (log 177), and FlipCTL lowered its request to 9.38 V, VBUS 2 mV above its floor
+       (the battery and 0.7 V). A 45 W charger of fixed supplies alone, offered while PPS
+       held: TCPM took its 20 V at 2.25 A, and FlipCTL capped it at 15 V after its 10 s,
+       through capability set pd3, TCPM asking for 15 V at 3 A. Pulled out: FlipCTL idle,
+       the port back on pd0. FlipCTL stopped (SIGSTOP): the charger hard reset 15.000 s
+       after the last Request, TCPM had 20 V again 1.14 s later, and FlipCTL, resumed,
+       took PPS again after its 30 s. Plugged in at power-on: 50 capabilities unanswered
+       by 7.9 s, TCPM's hard reset at 9.6 s, a contract at 10.7 s.
+     - **`linux_check`'s PD checks** (new, after the plain charger's: run first, their
+       faster charge left the battery too full for the warm range's check, its lower
+       charge voltage reached): the contract and partner, the input limit; FlipCTL on
+       PPS, steady, no input loop, the battery at its ICHG (or in its CV phase, near
+       full), a Request every 5 s and no hard reset; at 42.5 °C the zone's ICHG taken, at
+       a lower voltage; the 45 W charger capped through a capability set; pulled out,
+       pd0. A build before 2517 skips FlipCTL's, and says so. `smoke_test.Panel` keeps
+       the `pd` lines.
+     - **OS-04, fixed upstream:** FlipCTL finds the USB-C port by its connector's label
+       (flipctl-slint b20a622, 9 December), in 2517: its charging policy works USB-C1's
+       port above. 2517's kernel registers the FUSB302's port first now (`port0`,
+       USB-C2's `port1`). docs/FIRMWARE_BUGS.md has it.
+     - **Checked:** the smoke test on both boards, with a new check of the PD charger
+       with the MCU alone (5 V, nothing asking it for more; VBUS under 5 V by its cable's
+       drop, the battery charging): 45 and 47 s. `linux_check` with the PD checks
+       (587 s), `--uboot` (516 s), `--mcu-update` (186 s) and `--maskrom` (16 s): PASS,
+       on this PC still loaded (its swap full, I/O pressure about 90 %). The Wi-Fi,
+       Bluetooth, SDR and LoRa checks touch nothing of this and were not run again. The
+       PD checks first ran apart, from a boot with the charger plugged in at power-on:
+       their state's reader tripped on the other port's missing connector label (a
+       redirect's error in its output), and run before the plain charger's they left the
+       battery too full for its warm range, as above; both fixed.

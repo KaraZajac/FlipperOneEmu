@@ -16,22 +16,33 @@
  * written and not modelled.
  *
  * Its input is VBUS (VAC1 tied to it, no ACFET): a source plugged in
- * (bq2579x_input()) is present at once, good 30 ms later, when its D+/D-
- * detection starts, and known 300 ms after that: a dedicated charger (DCP,
- * D+ and D- shorted), or a computer's port (SDP). The input current limit
- * is the register's, as the firmware writes it, and the source's (the
- * detection's own setting is not modelled).
+ * (bq2579x_input()) is present at once, good 30 ms later, when the chip
+ * sets VINDPM from the VBUS it measures (0.7 V below it, 1.4 V from 7 V
+ * up) and its D+/D- detection starts, and known 300 ms after that: a
+ * dedicated charger (DCP, D+ and D- shorted), or a computer's port (SDP).
+ * Unplugged, VINDPM is 3.6 V again. A USB PD contract moves the source's
+ * voltage and current with nothing plugged in or out (bq2579x_vbus()): the
+ * chip leaves VINDPM as it was. The input current limit is the register's,
+ * as the firmware writes it, and the source's (the detection's own setting
+ * is not modelled). Above VAC_OVP (26, 22, 12 or 7 V) the converter stops:
+ * no power good, VAC1_OVP in FAULT_STATUS_0 and its flag.
  *
  * The power flow (the battery's "flow", battery.c): with no input, the
- * battery feeds the system. With one, the converter (90 % efficient, as
- * assumed) feeds the system from it, and charges the battery with what
- * is left, up to what the charge cycle asks for: the precharge current
- * below 71.4 % of VREG, then ICHG (fast charge, CC), until the pack's
- * resistance (0.15 Ω) at VREG holds the current below that (taper, CV),
- * then done, below ITERM or full; again when the voltage falls VRECHG below
- * VREG. Not enough input for the system and the battery: the input
- * current is limited (IINDPM) and the battery gets less, or makes up the
- * difference. EN_CHG off: no charge; EN_HIZ: no input.
+ * battery feeds the system. With one, the converter feeds the system from
+ * it, and charges the battery with what is left, up to what the charge
+ * cycle asks for: the precharge current below 71.4 % of VREG, then ICHG
+ * (fast charge, CC), until the pack's resistance (0.15 Ω) at VREG holds the
+ * current below that (taper, CV), then done, below ITERM or full; again
+ * when the voltage falls VRECHG below VREG. The converter's efficiency is
+ * assumed, in the shape of the datasheet's curves for two cells: 96.5 % as
+ * a buck from 0.5 V above the battery, 0.15 % less a volt above that; 94 %
+ * in buck-boost, within 0.5 V of it; 93 % as a boost from 0.5 V below it,
+ * 0.8 % less a volt below that. The input comes through the source's
+ * cable (its resistance, VBUS falling with the current). Not enough input
+ * for the system and the battery: the input current is limited, by IINDPM
+ * (and the source's current), or by VINDPM, which VBUS does not go below
+ * (VINDPM_STAT), and the battery gets less, or makes up the difference.
+ * EN_CHG off: no charge; EN_HIZ: no input.
  *
  * The status registers follow; each change of a status sets its flag, as
  * the datasheet has them (on any change, or on the rising edge), and a flag
@@ -74,11 +85,13 @@
 OBJECT_DECLARE_SIMPLE_TYPE(Bq2579xState, BQ2579X)
 
 enum {
-    R_VSYSMIN = 0x00, R_VREG = 0x01, R_ICHG = 0x03, R_IINDPM = 0x06,
+    R_VSYSMIN = 0x00, R_VREG = 0x01, R_ICHG = 0x03, R_VINDPM = 0x05,
+    R_IINDPM = 0x06,
     R_PRECHG = 0x08, R_TERMINATION = 0x09, R_RECHG = 0x0a,
     R_CTRL0 = 0x0f, R_CTRL1 = 0x10, R_CTRL2 = 0x11, R_CTRL4 = 0x13,
     R_NTC0 = 0x17, R_NTC1 = 0x18, R_ICO_LIMIT = 0x19,
-    R_STATUS0 = 0x1b, R_FLAG0 = 0x22, R_FLAG_END = 0x28, R_MASK0 = 0x28,
+    R_STATUS0 = 0x1b, R_FAULT0 = 0x20, R_FLAG0 = 0x22, R_FLAG_END = 0x28,
+    R_MASK0 = 0x28,
     R_IBUS = 0x31, R_IBAT = 0x33, R_VBUS = 0x35, R_VAC1 = 0x37, R_VAC2 = 0x39,
     R_VBAT = 0x3b, R_VSYS = 0x3d, R_TS = 0x3f, R_TDIE = 0x41,
     R_DPLUS = 0x43, R_DMINUS = 0x45, R_PART = 0x48, R_NUM
@@ -96,6 +109,7 @@ enum {
 #define S0_VBUS_PRESENT 0x01
 #define S0_AC1_PRESENT  0x02
 #define S0_PG           0x08
+#define S0_VINDPM       0x40
 #define S0_IINDPM       0x80
 #define S1_BC12_DONE    0x01
 #define S1_VBUS_SDP     (1 << 1)
@@ -107,6 +121,7 @@ enum {
 #define S4_TS_WARM      0x02
 #define S4_TS_COOL      0x04
 #define S4_TS_COLD      0x08
+#define F0_VAC1_OVP     0x01            /* FAULT_STATUS_0 */
 
 #define NTC1_TS_IGNORE  0x01
 /* the JEITA comparators (Bq2579xState.ts_cmp) */
@@ -121,7 +136,6 @@ enum { IN_NONE, IN_PRESENT, IN_DETECTING, IN_DONE };
 #define PG_NS           30000000                /* present to good */
 #define DPDM_NS         300000000               /* D+/D- detection */
 #define INT_NS          256000                  /* INT's pulse */
-#define EFFICIENCY      0.9
 
 /* the settings as the chip starts, for two cells */
 static const uint8_t bq_reset_values[R_NUM] = {
@@ -148,15 +162,19 @@ struct Bq2579xState {
     bool have_ptr;
 
     int vbus_mv, src_ma;            /* the source on VBUS: none, 0 */
+    int cable_mohm;                 /* ... through its cable */
     bool dcp;                       /* ... a dedicated charger, or a PC's */
+    int vbus_now_mv;                /* VBUS at the chip, the cable's drop
+                                       taken off */
     int input;                      /* IN_...: how far it is known */
     int chg;                        /* CHG_...: the charge cycle */
     bool iindpm;                    /* the input current is the limit */
+    bool vindpm;                    /* ... VINDPM is */
     bool done;                      /* terminated, until a recharge */
     int ibus_ma;
     uint8_t ts_cmp;                 /* TS_T...: the JEITA comparators */
     uint8_t ts_range;               /* S4_TS_...: the battery's range */
-    uint8_t seen[5];                /* the status as last flagged */
+    uint8_t seen[6];                /* the status as last flagged */
     QEMUTimer *input_timer, *int_timer;
     qemu_irq int_out;               /* 0: asserted */
     QEMUTimer *sdrv_timer;          /* SDRV_CTRL, after its delay */
@@ -230,19 +248,30 @@ static uint8_t bq_ts_range(Bq2579xState *s)
            c & TS_T5 ? S4_TS_HOT : c & TS_T3 ? S4_TS_WARM : 0;
 }
 
-static bool bq_powered(Bq2579xState *s)
+/* VBUS above VAC_OVP (26, 22, 12, 7 V) */
+static bool bq_ovp(Bq2579xState *s)
 {
-    return s->input == IN_DONE && !(s->r[R_CTRL0] & CTRL0_EN_HIZ);
+    static const int ovp_mv[4] = { 26000, 22000, 12000, 7000 };
+
+    return s->input != IN_NONE &&
+           s->vbus_mv > ovp_mv[(s->r[R_CTRL1] >> 4) & 3];
 }
 
-static void bq_status(Bq2579xState *s, uint8_t st[5])
+static bool bq_powered(Bq2579xState *s)
+{
+    return s->input == IN_DONE && !(s->r[R_CTRL0] & CTRL0_EN_HIZ) &&
+           !bq_ovp(s);
+}
+
+/* STATUS0 ... 4, FAULT_STATUS_0 */
+static void bq_status(Bq2579xState *s, uint8_t st[6])
 {
     bool present = s->input != IN_NONE;
     int vbat = s->bat ? fo_battery_mv(s->bat) : 0;
 
     st[0] = (present ? S0_VBUS_PRESENT | S0_AC1_PRESENT : 0) |
-            (s->input >= IN_DETECTING ? S0_PG : 0) |
-            (s->iindpm ? S0_IINDPM : 0);
+            (s->input >= IN_DETECTING && !bq_ovp(s) ? S0_PG : 0) |
+            (s->iindpm ? S0_IINDPM : 0) | (s->vindpm ? S0_VINDPM : 0);
     st[1] = s->chg << 5 |
             (s->input == IN_DONE ? (s->dcp ? S1_VBUS_DCP : S1_VBUS_SDP) |
                                    S1_BC12_DONE : 0);
@@ -250,6 +279,7 @@ static void bq_status(Bq2579xState *s, uint8_t st[5])
     st[3] = present && vbat < (s->r[R_VSYSMIN] & 0x3f) * 250 + 2500 ?
             S3_VSYS : 0;
     st[4] = s->ts_range;
+    st[5] = bq_ovp(s) ? F0_VAC1_OVP : 0;
 }
 
 static void bq_int_end(void *opaque)
@@ -262,11 +292,11 @@ static void bq_int_end(void *opaque)
 /* the statuses' changes to their flags; a flag let through pulses INT */
 static void bq_flag(Bq2579xState *s)
 {
-    uint8_t st[5], ch[5], fl[4];
+    uint8_t st[6], ch[6], fl[5];
     bool pulse = false;
 
     bq_status(s, st);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         ch[i] = st[i] ^ s->seen[i];
     }
     fl[0] = (ch[0] & 0x0f) | (ch[0] & st[0] & 0xf0);     /* any; rising */
@@ -277,8 +307,9 @@ static void bq_flag(Bq2579xState *s)
     fl[2] = (ch[2] & s->seen[2] & S2_DPDM ? 0x40 : 0) |  /* DPDM done */
             (ch[3] & S3_VSYS ? 0x10 : 0);                /* VSYS */
     fl[3] = ch[4] & 0x0f;                                /* TS_... */
+    fl[4] = ch[5] & st[5];                               /* faults: rising */
     memcpy(s->seen, st, sizeof(s->seen));
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         s->r[R_FLAG0 + i] |= fl[i];
         pulse |= fl[i] & ~s->r[R_MASK0 + i];
     }
@@ -315,6 +346,20 @@ static bool bq_jeita(Bq2579xState *s, int *ichg, int *vreg)
     return false;
 }
 
+/* the converter's efficiency (assumed: above) */
+static double bq_efficiency(int vbus_mv, int vbat_mv)
+{
+    int d = vbus_mv - vbat_mv;
+
+    if (d >= 500) {
+        return 0.965 - 0.0015 * (d - 500) / 1000.0;
+    }
+    if (d > -500) {
+        return 0.94;
+    }
+    return 0.93 - 0.008 * (-d - 500) / 1000.0;
+}
+
 /* the battery's current (+ into it), as the charger has things now */
 static int bq_flow(void *opaque, FoBattery *b)
 {
@@ -322,15 +367,21 @@ static int bq_flow(void *opaque, FoBattery *b)
     int ocv = fo_battery_ocv_mv(b);
     int vreg = (bq_reg16(s, R_VREG) & 0x7ff) * 10;
     int ibat = -b->load_ma, want = 0, chg = CHG_NONE;
-    bool iindpm = false;
+    bool limited = false, by_vindpm = false;
 
     s->ts_range = bq_ts_range(s);
     s->ibus_ma = 0;
+    s->vbus_now_mv = s->vbus_mv;
     if (bq_powered(s)) {
-        int iin = MIN((bq_reg16(s, R_IINDPM) & 0x1ff) * 10, s->src_ma);
-        double pin = s->vbus_mv * iin * EFFICIENCY / 1000.0;    /* mW */
-        double psys = ocv * b->load_ma / 1000.0;
-        double room = (pin - psys) * 1000.0 / ocv;              /* mA */
+        double vs = s->vbus_mv / 1000.0, r = s->cable_mohm / 1000.0;
+        double eff = bq_efficiency(s->vbus_mv, ocv);
+        double iin = MIN((bq_reg16(s, R_IINDPM) & 0x1ff) * 10,
+                         s->src_ma) / 1000.0;                   /* A */
+        double vindpm = s->r[R_VINDPM] / 10.0;                  /* V */
+        double ivin = vs <= vindpm ? 0 : r > 0 ? (vs - vindpm) / r : iin;
+        double imax = MIN(iin, ivin), i;
+        double pmax = (vs - imax * r) * imax * eff * 1000.0;    /* mW */
+        double psys = ocv * b->load_ma / 1000.0, need;
         int ichg = (bq_reg16(s, R_ICHG) & 0x1ff) * 10;
         int iterm = (s->r[R_TERMINATION] & 0x1f) * 40;
         bool stop = bq_jeita(s, &ichg, &vreg);
@@ -356,13 +407,25 @@ static int bq_flow(void *opaque, FoBattery *b)
             s->done = true;
             chg = CHG_DONE;
         }
-        ibat = MIN(want, (int)room);    /* short of input: less, or out */
-        iindpm = room < want || room < 0;
-        s->ibus_ma = MIN(lround((psys + MAX(ibat, 0) * ocv / 1000.0) /
-                                EFFICIENCY / s->vbus_mv * 1000), iin);
+        need = psys + want * ocv / 1000.0;
+        if (need <= pmax) {             /* (vs - i r) i eff = need */
+            double p = need / 1000.0 / eff;
+
+            i = r > 0 ? (vs - sqrt(MAX(vs * vs - 4 * r * p, 0))) / (2 * r) :
+                p / vs;
+            ibat = want;
+        } else {                        /* short of input: less, or out */
+            limited = true;
+            by_vindpm = ivin < iin;
+            i = imax;
+            ibat = MIN(want, (int)lround((pmax - psys) * 1000.0 / ocv));
+        }
+        s->ibus_ma = lround(i * 1000);
+        s->vbus_now_mv = lround((vs - i * r) * 1000);
     }
     s->chg = chg;
-    s->iindpm = iindpm;
+    s->iindpm = limited && !by_vindpm;
+    s->vindpm = limited && by_vindpm;
     bq_flag(s);
     return ibat;
 }
@@ -373,6 +436,9 @@ static void bq_input_step(void *opaque)
     Bq2579xState *s = opaque;
 
     if (s->input == IN_PRESENT) {
+        int vindpm = s->vbus_mv - (s->vbus_mv >= 7000 ? 1400 : 700);
+
+        s->r[R_VINDPM] = MIN(MAX(vindpm, 3600), 22000) / 100;
         s->input = IN_DETECTING;
         timer_mod(s->input_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DPDM_NS);
@@ -386,15 +452,16 @@ static void bq_input_step(void *opaque)
     }
 }
 
-void bq2579x_input(I2CSlave *dev, int mv, int ma, bool dcp)
+void bq2579x_input(I2CSlave *dev, int mv, int ma, int mohm, bool dcp)
 {
     Bq2579xState *s = BQ2579X(dev);
 
     if (s->bat) {
         fo_battery_update(s->bat);              /* the charge up to now */
     }
-    s->vbus_mv = mv;
+    s->vbus_mv = s->vbus_now_mv = mv;
     s->src_ma = ma;
+    s->cable_mohm = mohm;
     s->dcp = dcp;
     timer_del(s->input_timer);
     if (mv > 0) {
@@ -403,8 +470,25 @@ void bq2579x_input(I2CSlave *dev, int mv, int ma, bool dcp)
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PG_NS);
     } else {
         s->input = IN_NONE;
+        s->r[R_VINDPM] = bq_reset_values[R_VINDPM];
     }
     s->done = false;
+    if (s->bat) {
+        fo_battery_update(s->bat);
+    } else {
+        bq_flag(s);
+    }
+}
+
+void bq2579x_vbus(I2CSlave *dev, int mv, int ma)
+{
+    Bq2579xState *s = BQ2579X(dev);
+
+    if (s->bat) {
+        fo_battery_update(s->bat);              /* the charge up to now */
+    }
+    s->vbus_mv = s->vbus_now_mv = mv;
+    s->src_ma = ma;
     if (s->bat) {
         fo_battery_update(s->bat);
     } else {
@@ -424,7 +508,7 @@ static uint16_t bq_adc(Bq2579xState *s, uint8_t reg)
     switch (reg) {
     case R_IBUS: return s->ibus_ma;
     case R_IBAT: return b->ibat_ma;
-    case R_VBUS: case R_VAC1: return present ? s->vbus_mv : 0;
+    case R_VBUS: case R_VAC1: return present ? s->vbus_now_mv : 0;
     case R_VBAT: return vbat;
     case R_VSYS: return bq_powered(s) ? MAX(vbat, vsysmin) : vbat;
     case R_TS: return lround(bq_ts(b) * 1024.0);    /* in 1/1024 */
@@ -436,7 +520,7 @@ static uint16_t bq_adc(Bq2579xState *s, uint8_t reg)
 
 static uint8_t bq_byte(Bq2579xState *s, uint8_t a)
 {
-    uint8_t st[5];
+    uint8_t st[6];
 
     if (a >= R_IBUS && a < R_IBUS + 22) {
         uint16_t v = bq_adc(s, a - ((a - R_IBUS) & 1));
@@ -451,6 +535,9 @@ static uint8_t bq_byte(Bq2579xState *s, uint8_t a)
     case R_STATUS0 ... R_STATUS0 + 4:
         bq_status(s, st);
         return st[a - R_STATUS0];
+    case R_FAULT0:
+        bq_status(s, st);
+        return st[5];
     }
     return a < R_NUM ? s->r[a] : 0;
 }
@@ -575,7 +662,7 @@ static void bq_reset(DeviceState *dev)
     s->ptr = 0;
     s->have_ptr = false;
     s->chg = CHG_NONE;
-    s->iindpm = s->done = false;
+    s->iindpm = s->vindpm = s->done = false;
     s->ibus_ma = 0;
     s->ts_cmp = s->ts_range = 0;
     bq_status(s, s->seen);

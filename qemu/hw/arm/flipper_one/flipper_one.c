@@ -108,6 +108,8 @@ struct FlipperOneState {
     uint16_t main_inputs;       /* ... the levels at its inputs */
     I2CSlave *charger;          /* ... the BQ25792 (F0B1C2: a BQ25798) */
     I2CSlave *usb_pd;           /* ... the USB-C port's FUSB302 */
+    FoPdCharger *pd;            /* a USB PD charger, for that port */
+    int vbus_mv;                /* ... and its VBUS */
     I2CSlave *usb_mux;          /* ... USB-C2's HD3SS3220 */
     struct USBDevice *hub[2];   /* the USB hub's two halves (USB 2, SS) */
     bool dev5v;                 /* the upper ports' VCC5V0_DEVICE_S0 */
@@ -117,7 +119,7 @@ struct FlipperOneState {
     bool c2_in[2];              /* ... a device in USB-C2, on each half */
     I2CSlave *pmic;             /* the RK3576's RK806, on its I2C1 */
     int usb;                    /* in the port: 0 nothing, 1 a charger, 2 a
-                                   computer */
+                                   computer, 3 a USB PD charger */
     bool usb20_sel;             /* the USB mux: the RK3576's, not the MCU's */
     QEMUTimer *expander_reset[2];   /* RESET low long enough: the control
                                        bus's expander, the main one's */
@@ -243,6 +245,12 @@ static void flipper_one_input(void *opaque)
     if (p->usb != s->usb) {
         flipper_one_usb(s, p->usb);
     }
+    if (p->pd_ask) {
+        g_autofree char *ask = p->pd_ask;
+
+        p->pd_ask = NULL;
+        fo_pd_charger_offer(s->pd, ask);
+    }
     if (p->headset != s->headset) {
         flipper_one_headset(s, p->headset);
     }
@@ -322,29 +330,70 @@ static void flipper_one_usb_data(FlipperOneState *s)
 }
 
 /*
- * The USB-C port: nothing, a charger, or a computer. The charger is a USB-C
- * one of 5 V that offers 3 A (its Rp) and shorts D+ to D- (a dedicated
- * charging port); the computer's port gives 5 V and 500 mA (the default
- * Rp, a standard port), and its data lines. The firmware negotiates no more
- * (its PD is not written yet), so 5 V is what there is.
+ * The USB-C port: nothing, a charger, a computer, or a USB PD charger. The
+ * charger is a USB-C one of 5 V that offers 3 A (its Rp) and shorts D+ to
+ * D- (a dedicated charging port); the computer's port gives 5 V and 500 mA
+ * (the default Rp, a standard port), and its data lines. Neither speaks PD,
+ * and their cables are taken to drop nothing. The USB PD charger (usb_pd.c)
+ * shorts D+ to D- too, and gives 5 V until a sink asks it for more over CC
+ * (Flipper OS's TCPM, through the FUSB302), through a cable of 100 mΩ (as
+ * assumed). VBUS goes to the FUSB302, the charger chip (which tells a new
+ * source from a contract's new voltage) and the MCU's USB.
  */
+#define PD_CABLE_MOHM   100
+
 static void flipper_one_power(FlipperOneState *s, bool on);
 static void flipper_one_power_led(FlipperOneState *s);
 
-static void flipper_one_usb(FlipperOneState *s, int what)
+static void flipper_one_vbus(void *opaque, int mv, int ma)
 {
-    int rp_ma = what == 1 ? 3000 : what == 2 ? 900 : 0;
-    bool plugged = what && !s->usb;
+    FlipperOneState *s = opaque;
+    int was = s->vbus_mv;
 
-    s->usb = what;
-    bq2579x_input(s->charger, what ? 5000 : 0, what == 1 ? 3000 : 500,
-                  what == 1);
-    fusb302_attach(s->usb_pd, rp_ma);
-    rp2350_usb_vbus(&s->mcu, what != 0);
-    flipper_one_usb_data(s);
-    if (plugged && s->off) {
+    s->vbus_mv = mv;
+    fusb302_vbus(s->usb_pd, mv);
+    if (mv && was) {
+        bq2579x_vbus(s->charger, mv, ma);
+    } else {
+        bq2579x_input(s->charger, mv, ma,
+                      s->usb == 3 ? PD_CABLE_MOHM : 0, s->usb != 2);
+    }
+    rp2350_usb_vbus(&s->mcu, mv != 0);
+    if (mv && !was && s->off) {
         flipper_one_power(s, true);     /* a source wakes the charger */
     }
+}
+
+/* the PD charger's doings: to the window, and the log */
+static void flipper_one_pd_report(void *opaque, const char *what)
+{
+    FlipperOneState *s = opaque;
+
+    fo_panel_pd(s->panel, what);
+    if (s->pd) {                        /* (its offer as it is made: not) */
+        qemu_log("flipper-one: %" PRId64 " ms: USB PD charger: %s\n",
+                 qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), what);
+    }
+}
+
+static void flipper_one_usb(FlipperOneState *s, int what)
+{
+    int was = s->usb;
+
+    if (was == 3) {
+        fo_pd_charger_plug(s->pd, false);       /* its Rp and VBUS go */
+    } else if (was) {
+        fusb302_attach(s->usb_pd, 0);
+        flipper_one_vbus(s, 0, 0);
+    }
+    s->usb = what;
+    if (what == 3) {
+        fo_pd_charger_plug(s->pd, true);
+    } else if (what) {
+        fusb302_attach(s->usb_pd, what == 1 ? 3000 : 900);
+        flipper_one_vbus(s, 5000, what == 1 ? 3000 : 500);
+    }
+    flipper_one_usb_data(s);
 }
 
 /*
@@ -2426,6 +2475,8 @@ static void flipper_one_init(MachineState *ms)
     }
     qdev_connect_gpio_out(DEVICE(s->usb_pd), 0,
                           qemu_allocate_irq(flipper_one_pd_int, s, 0));
+    s->pd = fo_pd_charger_new(s->usb_pd, flipper_one_vbus,
+                              flipper_one_pd_report, s);
     s->usb_mux = i2c_slave_create_simple(s->main_bus.bus, "hd3ss3220", 0x47);
     qdev_connect_gpio_out_named(DEVICE(s->usb_mux), "int", 0,
                                 qemu_allocate_irq(flipper_one_mux_int, s, 0));

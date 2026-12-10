@@ -142,6 +142,7 @@ class Panel:
         self.buzzed = False
         self.power = []                 # the board's supply, as told
         self.rk3576 = []                # ... and the RK3576's run
+        self.pd = []                    # what the USB PD charger said
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
@@ -171,6 +172,8 @@ class Panel:
                         self.power.append(rest.strip() == "on")
                     elif word == "rk3576":
                         self.rk3576.append(rest.strip() == "on")
+                    elif word == "pd":
+                        self.pd.append(rest.strip())
 
     def screen(self):
         with self.lock:
@@ -655,6 +658,23 @@ def body(check, name, d, out, port):
     panel.s.sendall(b"usb 0\n")
     check("pulled out: the firmware hears that too",
           wait_log(d, r"IRQ0:\s+0x0B\s+VBUS_PRESENT", 3))
+
+    # ---- a USB PD charger: 5 V, as nothing on the MCU's side speaks PD
+    def irqs():
+        return len(re.findall(r"IRQ1:.*BC1\.2_DONE VBUS CHG", log_text(d)))
+    seen = irqs()
+    panel.s.sendall(b"usb 3\n")
+    check("a USB PD charger plugged in, nothing to ask it for more: 5 V, "
+          "and its interrupts reach the firmware",
+          until(lambda: irqs() > seen, 5) and
+          "contract none 5000 3000" in panel.pd, str(panel.pd))
+    text = cli(d, "power show", None, 2.5, ctrl_c=True)
+    vbus, ibat = last_value(text, "VBUS"), last_value(text, "IBAT")
+    check("power show: VBUS under 5 V by its cable's drop, the battery "
+          "charging", vbus is not None and 4.5 <= vbus < 5.0 and
+          ibat is not None and ibat > 1000, f"{vbus} {ibat}")
+    panel.s.sendall(b"usb 0\n")
+    time.sleep(0.5)
 
     # ------------------- a computer: the MCU's USB (the Linux side is off)
     panel.s.sendall(b"usb 2\n")

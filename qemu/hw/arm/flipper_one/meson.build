@@ -48,6 +48,7 @@ arm_common_ss.add(when: 'CONFIG_FLIPPER_ONE', if_true: files(
   'ina219.c',
   'ina4230.c',
   'usb_c.c',
+  'usb_pd.c',
   'ws2812.c',
   'host_link.c',
   'host_spi.c',

@@ -7,7 +7,7 @@ another, take about 45 minutes.
 | Script | What it checks | Time |
 |---|---|---|
 | `scripts/smoke_test.py` | The MCU firmware alone: it boots, draws, takes keys, answers its CLI, and finds every chip on its buses. `--board f1`, or `--uf2 FILE` for your own build | 1 min |
-| `scripts/linux_check.py` | The whole device: Flipper OS beside the MCU, its screen and keys, the charger and battery, sensors, storage, USB, HDMI, Bluetooth and Wi-Fi, the SDR, Ethernet, sound, reboot and power-off. It keeps a booted card in `build/linux-check/` for the modes below | 7 min |
+| `scripts/linux_check.py` | The whole device: Flipper OS beside the MCU, its screen and keys, the charger and battery (a USB PD charger too: TCPM's contract, FlipCTL's PPS and capability sets), sensors, storage, USB, HDMI, Bluetooth and Wi-Fi, the SDR, Ethernet, sound, reboot and power-off. It keeps a booted card in `build/linux-check/` for the modes below | 7 min |
 | `scripts/linux_check.py --uboot` | The boot through U-Boot and Rockusb, and the 5G modem: its data, GNSS, DIAG under `cell_air.py`'s scenarios, SMS, airplane mode; a reboot into the MaskROM | 8 min |
 | `scripts/linux_check.py --mcu-update` | Flipper OS updating the MCU's firmware, as on the device | 3 min |
 | `scripts/linux_check.py --lora` | The LoRa module: its USB, Meshtastic's serial API, a text out and the mesh's answer | 4 min |

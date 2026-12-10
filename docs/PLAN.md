@@ -74,7 +74,9 @@ screen and its CLI.
       USB-C chips' partner (2026-11-24); INA4230 ×5, the RK3576's rails and the control
       board's 3.3 V (`power consumption`, 2026-11-24); each rail up while its RK806
       regulator is, and as a real one reads them: its voltages, its currents at rest,
-      eight of them negative (their shunts the other way round) (2026-12-04, log 154)
+      eight of them negative (their shunts the other way round) (2026-12-04, log 154);
+      a USB PD charger in the USB-C port (`usb 3`: usb_pd.c), the FUSB302's PD with it,
+      Linux's contract and FlipCTL's charging policy over it (2026-12-10, log 178)
 - ☑ The backlight's PWM (2026-11-23); the WS2812 LEDs (17 on three chains, their
       supplies on the control expander, 2026-11-24); the headphone jack: its switch,
       and a headset's mic and buttons on the ADC (2026-11-24)

@@ -92,8 +92,12 @@ struct FlipperOnePanelState {
     uint16_t touch_x, touch_y;          /* 0 ... 1000 across the pad */
     uint8_t touch_p;
     int usb;                            /* in the USB-C port: 0 nothing, 1 a
-                                           charger, 2 a computer; it stays
-                                           when the program goes */
+                                           charger, 2 a computer, 3 a USB PD
+                                           charger; it stays when the
+                                           program goes */
+    char *pd_ask;                       /* an offer for the PD charger, not
+                                           yet taken (NULL: none) */
+    char *pd_offer, *pd_contract;       /* ... what it said of them last */
     int headset;                        /* in the jack: FO_HEADSET_... */
     bool hdmi;                          /* a monitor in the HDMI port; it
                                            stays when the program goes */
@@ -121,6 +125,9 @@ void fo_panel_haptic(FlipperOnePanelState *s, bool on);
 /* the board's supply came or went: told at once */
 void fo_panel_power(FlipperOnePanelState *s, bool on);
 void fo_panel_rk3576(FlipperOnePanelState *s, bool on);
+/* what the PD charger did ("offer ...", "contract ...", "event ...",
+ * "error ..."): told at once, as `pd ...` */
+void fo_panel_pd(FlipperOnePanelState *s, const char *what);
 
 /* ------------------------------------------- the display controller */
 
@@ -341,20 +348,57 @@ typedef void FoRailFn(void *opaque, int rail, int32_t *mv, int32_t *ua);
 void ina4230_attach(struct I2CSlave *dev, FoRailFn *fn, void *opaque,
                     const int rail[4], const uint32_t shunt_uohm[4]);
 
-/* bq2579x.c: a source on VBUS (@mv, giving up to @ma; @dcp: a dedicated
- * charger, else a computer's port), or none (0) */
-void bq2579x_input(struct I2CSlave *dev, int mv, int ma, bool dcp);
+/* bq2579x.c: a source on VBUS (@mv, giving up to @ma, through a cable of
+ * @mohm; @dcp: a dedicated charger, else a computer's port), or none (0);
+ * and the same source at another voltage or current (a USB PD contract),
+ * as the chip sees it change without anything plugged in or out */
+void bq2579x_input(struct I2CSlave *dev, int mv, int ma, int mohm, bool dcp);
+void bq2579x_vbus(struct I2CSlave *dev, int mv, int ma);
 /* bq2579x.c: the ship FET's control (SDRV_CTRL) acting on the board's
  * supply: @fn gets what it does, FO_SUPPLY_... */
 enum { FO_SUPPLY_SHUTDOWN = 1, FO_SUPPLY_SHIP = 2, FO_SUPPLY_RESET = 3 };
 void bq2579x_on_supply(struct I2CSlave *dev,
                        void (*fn)(void *opaque, int what), void *opaque);
-/* usb_c.c: a source on the USB-C port, offering @rp_ma (its Rp), or none;
- * a sink (a device) plugged into USB-C2 or not, and its mux's VDD5 (its
- * "int" GPIO output INT_N, "id" its ID: low while attached as a DFP) */
+/* usb_c.c: a source on the USB-C port's CC, offering @rp_ma (its Rp), or
+ * none (0); VBUS at the port (mV); a sink (a device) plugged into USB-C2 or
+ * not, and its mux's VDD5 (its "int" GPIO output INT_N, "id" its ID: low
+ * while attached as a DFP) */
 void fusb302_attach(struct I2CSlave *dev, int rp_ma);
+void fusb302_vbus(struct I2CSlave *dev, int mv);
 void hd3ss3220_sink(struct I2CSlave *dev, bool sink);
 void hd3ss3220_power(struct I2CSlave *dev, bool on);
+
+/*
+ * USB Power Delivery on CC1, between the port's FUSB302 (usb_c.c) and a
+ * charger at the cable's other end (usb_pd.c). A message is its header and
+ * data objects as they go on CC (little endian), the CRC the PHYs' own; a
+ * packet ends where it lands, and its GoodCRC, if any, is known at once.
+ */
+enum { FO_PD_SOP, FO_PD_SOP1, FO_PD_SOP2 };
+typedef struct FoPdCharger FoPdCharger;
+/* usb_c.c: the charger's message lands in the chip (true: acknowledged);
+ * its Hard Reset signaling; the chip's transmitter is busy on CC; the
+ * charger that hears the chip */
+bool fusb302_cc_message(struct I2CSlave *dev, const uint8_t *msg, int len);
+void fusb302_cc_hard_reset(struct I2CSlave *dev);
+bool fusb302_cc_busy(struct I2CSlave *dev);
+void fusb302_partner(struct I2CSlave *dev, FoPdCharger *pd);
+
+/* usb_pd.c: a USB PD charger behind @phy (a FUSB302): plugged in or out;
+ * what it offers, as text (false, and an "error" report, if it is not an
+ * offer); the chip's message to it, SOP @sop (the GoodCRC's header back, or
+ * -1); the chip's Hard Reset signaling. Its VBUS goes to @vbus (mV, the
+ * most mA it gives), what it does to @report ("offer ...", "contract KIND
+ * MV MA", "event ...", "error ..."). */
+#define FO_PD_OFFER_DEFAULT "5V3A 9V3A 15V3A 20V3A PPS3.3-11V3A PPS3.3-21V3A"
+FoPdCharger *fo_pd_charger_new(struct I2CSlave *phy,
+                               void (*vbus)(void *opaque, int mv, int ma),
+                               void (*report)(void *opaque, const char *what),
+                               void *opaque);
+void fo_pd_charger_plug(FoPdCharger *c, bool in);
+bool fo_pd_charger_offer(FoPdCharger *c, const char *text);
+int fo_pd_charger_rx(FoPdCharger *c, int sop, const uint8_t *msg, int len);
+void fo_pd_charger_hard_reset(FoPdCharger *c);
 
 /* ---------------------------------------------- the main bus, on pins */
 

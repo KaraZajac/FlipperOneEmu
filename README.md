@@ -22,7 +22,8 @@ does the same for the Flipper Zero. It is not made by Flipper Devices.
 - **The radios:** Wi-Fi and Bluetooth, the SDR, a 5G modem and LoRa, with shared airs that
   several emulated Flipper Ones can use at once.
 - **Everything around them:** microSD, UFS and NVMe storage, Ethernet, USB and the board's
-  hub, HDMI, sound, and booting and installing as the device does.
+  hub, a USB PD charger (with PPS) for the USB-C port, HDMI, sound, and booting and
+  installing as the device does.
 
 <table>
   <tr>

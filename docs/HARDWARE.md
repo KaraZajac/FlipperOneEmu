@@ -29,7 +29,10 @@ firmware's default) and the older F0B0C1 (`run --board f1`).
   (its battery thermal zone, the charger as a cooling device).
 - **USB-C:** a charger charges the battery; a computer gets the firmware's USB serial port
   (also as a real USB device on this PC, over USB/IP), and can update the firmware as
-  picotool does, through the boot ROM.
+  picotool does, through the boot ROM. A USB PD charger (60 W with PPS unless told
+  otherwise) talks PD with the port's FUSB302: its messages, GoodCRCs, retries and hard
+  resets. The charger chip follows the supply it negotiates, through a cable that drops
+  some VBUS.
 - **Power states:** `power reboot` power-cycles the board through the charger, and ship
   mode turns it off until a charger is plugged in. The MCU's Maskrom puts the RK3576 in its
   MaskROM.
@@ -53,7 +56,9 @@ firmware's default) and the older F0B0C1 (`run --board f1`).
   Wi-Fi chip on it, and USB devices can be plugged into its USB-A and USB-C2 ports from
   QEMU's monitor. The Type-C port, charger and battery are Linux's too (FlipCTL shows the
   charge, the power flow and both temperatures). A computer plugged into the USB-C port
-  enumerates Flipper OS's USB gadget: its network (NCM), MTP and a serial port.
+  enumerates Flipper OS's USB gadget: its network (NCM), MTP and a serial port. A USB PD
+  charger gets a contract from Linux's TCPM, and FlipCTL's charging policy then steers a
+  PPS supply's voltage, or caps a fixed one through the port's capability sets.
 - **Sound:** the NAU8822 codec on SAI2 plays at 48 kHz, to a file or to this PC's sound;
   its microphones (the internal one, a headset's) hear a WAV file.
 - **HDMI:** a monitor at 1280x720, its picture to a file or a VNC viewer.

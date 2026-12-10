@@ -34,7 +34,12 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   framebuffer (AR30, as a compositor's) shown as drawn, and Linux sees it
   pulled out and plugged in again; USB0 is in
   its device role with its Type-C port, USB1's root hubs are there, and the
-  battery reads (its chain waits on USB0's role switch); the charger's ADC
+  battery reads (its chain waits on USB0's role switch); a USB PD charger in
+  the USB-C port (the panel's `usb 3`) gets TCPM's contract for its most
+  power, and (2517 on) FlipCTL's charging policy moves to its PPS supply and
+  steers the voltage, the battery taking its whole charge current (and at
+  42.5 °C its thermal zone's), and caps a charger of fixed supplies alone
+  through the port's capability sets; the charger's ADC
   (Flipper OS 2516 on: VBUS, IBUS, VSYS, its die, the battery's thermistor
   at the gauge's temperature), with a charger plugged in its 3 A drawn and
   held to, and its health cool, warm, hot, cold and good as the panel's
@@ -1258,6 +1263,191 @@ def cooling_checks(check, con, panel):
           b["status"] == "Charging", f"42.5 °C {a}; 25 °C {b}")
 
 
+PD_OFFER = "5V3A 9V3A 15V3A 20V3A PPS3.3-11V3A PPS3.3-21V3A"
+PD_FIXED = "5V3A 9V3A 15V3A 20V2.25A"
+PD_CAPS = {"pd3": 15000, "pd4": 12000, "pd5": 9000}  # the sets' sink caps
+
+
+def pd_checks(check, con, panel, linux):
+    """a USB PD charger in the USB-C port (the panel's `usb 3`, usb_pd.c: 60 W,
+    PPS up to 21 V) as Flipper OS takes it: the kernel's TCPM asks it, over
+    the FUSB302, for its most power (a fixed 20 V at 3 A) and the charger's
+    driver takes the contract's current for its input limit; FlipCTL's
+    charging policy (2517 on) moves to the programmable supply and steers its
+    voltage down to where the charger loses least, the input no longer
+    holding the charge back (the battery takes its whole ICHG), and asks
+    again every 5 s (the charger hard resets 15 s after the last); at 42.5 °C
+    the battery thermal zone's ICHG is what the battery takes, at a voltage
+    lowered for it; a charger of fixed supplies alone (45 W) is capped at
+    the lowest of them that carries the charge, through the port's
+    capability sets; pulled out, the port's set is the full one again"""
+    script = "; ".join((
+        "t=$(ls -d /sys/class/power_supply/tcpm-source-psy-* | head -1)",
+        "c=/sys/class/power_supply/bq257xx-charger",
+        "h=; for x in /sys/class/hwmon/hwmon*; do "
+        "[ \"$(cat $x/name)\" = iio_hwmon ] && h=$x; done",
+        "p=; for x in /sys/class/typec/port*; do [ \"$(tr -d '\\0' "
+        "2>/dev/null < $x/device/of_node/connector/label)\" = USB-C1 ] "
+        "&& p=$x; done",
+        "echo $(cat $t/online $t/voltage_now $t/current_max)",
+        "echo $(cat $p/select_usb_power_delivery)",
+        "echo $(cat $p-partner/supports_usb_power_delivery 2>/dev/null || "
+        "echo none) $(ls $p-partner/usb_power_delivery/source-capabilities "
+        "2>/dev/null | grep -c :)",
+        "echo $(cat $c/input_current_limit "
+        "$c/input_current_regulation_active "
+        "$c/input_voltage_regulation_active $c/current_now $c/voltage_now "
+        "$c/constant_charge_current_max $h/in1_input $h/curr1_input)",
+        "cat $c/status"))
+
+    def read():
+        """the contract (TCPM's: online, mV, mA), the port's capability
+        set, its partner's PD and source capabilities, the charger's input
+        limit and loops, the battery's current, voltage and ICHG, VBUS and
+        IBUS as its ADC reads them, its status"""
+        out = con.run(script, 60) or []
+        if len(out) != 5:
+            return None
+        tcpm, sets, partner, chg = (x.split() for x in out[:4])
+        nums = tcpm + partner[1:] + chg
+        if len(tcpm) != 3 or len(partner) != 2 or len(chg) != 8 or \
+                not all(x.lstrip("-").isdigit() for x in nums):
+            return None
+        return dict(online=int(tcpm[0]), mv=int(tcpm[1]) // 1000,
+                    ma=int(tcpm[2]) // 1000, pd=partner[0],
+                    caps=int(partner[1]),
+                    sel=next((s.strip("[]") for s in sets
+                              if s.startswith("[")), ""),
+                    ilim=int(chg[0]) // 1000, iindpm=int(chg[1]),
+                    vindpm=int(chg[2]), ibat=int(chg[3]) // 1000,
+                    vbat=int(chg[4]) // 1000, ichg=int(chg[5]) // 1000,
+                    vbus=int(chg[6]), ibus=int(chg[7]),
+                    status=out[4].strip())
+
+    def said(after, what):              # the charger's `pd` lines since
+        return [x for x in panel.pd[after:] if x.startswith(what)]
+
+    def full(r):                        # the battery takes its whole ICHG,
+        return (isinstance(r, dict) and r["status"] == "Charging" and   # or
+                (abs(r["ibat"] - r["ichg"]) <= r["ichg"] * 3 // 100 or  # its
+                 (r["vbat"] >= 8630 and 0 < r["ibat"] < r["ichg"])))    # CV
+
+    def free(r):                        # ... no input loop holds it back
+        return isinstance(r, dict) and not r["iindpm"] and not r["vindpm"]
+
+    def steady(r, again):               # the voltage stays where it went
+        return (isinstance(r, dict) and isinstance(again, dict) and
+                r["online"] == again["online"] == 2 and
+                abs(r["vbus"] - again["vbus"]) <= 100)
+
+    def show(r):
+        return (f"{r['mv'] / 1000:g} V asked, {r['vbus'] / 1000:.2f} V and "
+                f"{r['ibus'] / 1000:.2f} A in, the battery at "
+                f"{r['vbat'] / 1000:.2f} V taking {r['ibat'] / 1000:.2f} A "
+                f"of {r['ichg'] / 1000:.2f}" if isinstance(r, dict) else
+                str(r))
+
+    if not con.run("ls -d /sys/class/power_supply/tcpm-source-psy-* "
+                   "2>/dev/null"):
+        print("      (no TCPM power supply: the USB-C port's driver is not "
+              "there)")
+        return
+    seen, log0 = len(panel.pd), len(text_of(linux))
+    panel.send(f"pd {PD_OFFER}")
+    panel.send("usb 3")
+    st.until(lambda: said(seen, "contract fixed"), 30, 0.5)
+    r = read()
+    first = (said(seen, "contract fixed") or [""])[0]
+    check("a USB PD charger plugged in (60 W, PPS up to 21 V): TCPM asks it "
+          "over the FUSB302 for its most power, a fixed 20 V at 3 A; the "
+          "port's partner supports PD, its six supplies listed; the "
+          "charger's driver takes the contract's 3 A for its input limit",
+          first == "contract fixed 20000 3000" and isinstance(r, dict) and
+          r["pd"] == "yes" and r["caps"] == 6 and r["online"] >= 1 and
+          r["ilim"] == 3000 and r["status"] == "Charging",
+          f"{first!r} {r}")
+    policy = st.until(lambda: re.search(r"charging +(Pps|Fixed)",
+                                        text_of(linux)[log0:]), 60, 1)
+    if not policy:
+        print("      (FlipCTL steers no charger: a Flipper OS before 2517)")
+    else:
+        st.until(lambda: (lambda r: isinstance(r, dict) and
+                          r["online"] == 2 and r["mv"] < 15000)(read()),
+                 60, 2)
+        r, again = read(), None
+        for _ in range(12):             # (each step 2 s apart at least)
+            time.sleep(10)
+            again = read()
+            if steady(r, again) and full(again) and free(again):
+                break
+            r = again
+        seen_pps = len(panel.pd)
+        time.sleep(16)                  # (the charger waits 15 s for one)
+        asked = said(seen_pps, "contract pps")
+        resets = said(seen, "event hard reset")
+        check(f"FlipCTL's charging policy (2517 on) moves to the "
+              f"programmable supply (PPS) and steers its voltage down to "
+              f"just above what carries the charge, the battery taking its "
+              f"whole ICHG, no input loop holding it back ({show(again)}); "
+              f"it asks again every 5 s ({len(asked)} in 16 s), so the "
+              f"charger never hard resets",
+              steady(r, again) and full(again) and free(again) and
+              again["vbus"] >= again["vbat"] + 500 and
+              again["mv"] <= 13000 and len(asked) >= 2 and not resets,
+              f"{r} {again} {asked} {resets}")
+        warm = None
+        if con.run("ls /sys/class/thermal/*/type | xargs cat | "
+                   "grep -c bq257xx-charger") == ["1"]:
+            panel.send("ambient 42.5")
+            st.until(lambda: (lambda r: full(r) and r["ichg"] < 3000 and
+                              free(r))(read()), 90, 3)
+            time.sleep(10)              # (and the voltage after it)
+            warm = read()
+            panel.send("ambient 25")
+            check(f"... at 42.5 °C the battery takes the thermal zone's ICHG "
+                  f"({show(warm)}), and FlipCTL lowers the voltage for the "
+                  f"less power that takes",
+                  full(warm) and free(warm) and warm["ichg"] in
+                  (2790, 2480, 2170, 1860, 1550) and
+                  isinstance(again, dict) and
+                  warm["vbus"] < again["vbus"] - (
+                      300 if again["ibat"] >= again["ichg"] * 97 // 100
+                      else 0) and
+                  warm["vbus"] >= warm["vbat"] + 500, f"{warm} {again}")
+        mark = len(panel.pd)
+        panel.send(f"pd {PD_FIXED}")
+
+        def since_offer():              # (a PPS contract's last answer
+            lines = panel.pd[mark:]     # may come before the offer goes)
+            at = next((i for i, x in enumerate(lines)
+                       if x == f"offer {PD_FIXED}"), len(lines))
+            return [x for x in lines[at:] if x.startswith("contract")]
+        st.until(lambda: any(not x.startswith("contract fixed 20000")
+                             for x in since_offer()), 150, 2)
+        r = read()
+        got = since_offer()
+        check("... a charger of fixed supplies alone (45 W, its new offer "
+              "sent while PPS holds): TCPM takes its 20 V at 2.25 A, and "
+              "FlipCTL caps it at the lowest that carries the charge, "
+              "through the port's capability set for it, TCPM asking again",
+              got[:1] == ["contract fixed 20000 2250"] and
+              isinstance(r, dict) and r["online"] == 1 and
+              PD_CAPS.get(r["sel"]) == r["mv"] and
+              got[-1] == f"contract fixed {r['mv']} 3000", f"{got} {r}")
+    panel.send("usb 0")
+    st.until(lambda: (lambda r: isinstance(r, dict) and
+                      r["online"] == 0)(read()), 30, 1)
+    time.sleep(3)                       # (FlipCTL looks every second)
+    r = read()
+    check("... pulled out: no contract, no partner, the charger on the "
+          "battery" + (", and FlipCTL gives the port its full set back "
+                       "(pd0)" if policy else ""),
+          isinstance(r, dict) and r["online"] == 0 and r["pd"] == "none" and
+          r["status"] == "Discharging" and (r["sel"] == "pd0" or
+                                            not policy), str(r))
+    panel.send(f"pd {PD_OFFER}")
+
+
 def copy_card(src, dst):
     subprocess.run(["cp", "--reflink=auto", "--sparse=always", str(src),
                     str(dst)], check=True)
@@ -1491,6 +1681,9 @@ def checks(check, d, out, first_boot, off, net):
           bool(bat) and len(bat) == 2 and bat[0].strip().isdigit() and
           70 <= int(bat[0]) <= 90, str(bat))
     charger_checks(check, con, panel)
+    # (the PD charger's after: its charge is the faster, and the warm range's
+    # lower charge voltage would find the battery full then)
+    pd_checks(check, con, panel, linux)
 
     # the MT7921's Bluetooth: on USB1 while its rfkill is unblocked (Flipper
     # OS unblocks it at boot), its patch loaded through MediaTek's WMT

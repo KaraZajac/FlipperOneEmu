@@ -31,7 +31,7 @@ keeps its row, with the build that fixed it.
 | OS-01 | Past a thermal zone's last trip, Linux cannot set the TSADC's alarm ("Failed to set trips: -34") and leaves it armed below the temperature, so it goes off at every sample until the chip is off | Flipper OS 2501 | log errors, alarm left on | no |
 | OS-02 | With no computer on the USB gadget, the getty on its serial port (flipserial0) blocks while holding the console's lock, and now and then the debug UART's and tty1's gettys never start: no login | Flipper OS 2501 | no console login | no |
 | OS-03 | The image's boot entries for the 6.1.172 kernel (one per profile) cannot boot: their `vmlinuz` is the kernel's configuration, and their device-tree directory has no Flipper One tree. U-Boot lists them in its boot menu, and picking one fails ("Bad Linux ARM64 Image magic!") | Flipper OS 2501 | four of nine boot entries do not boot | no |
-| OS-04 | FlipCTL's Settings row "USB-C1 power out" opens nothing: FlipCTL reads Type-C port 0, which on the Flipper One's tree is USB-C2's (the HD3SS3220's), not USB-C1's (the FUSB302's, port 1) | Flipper OS 2501 | a setting that does nothing | no |
+| OS-04 | FlipCTL's Settings row "USB-C1 power out" opens nothing: FlipCTL reads Type-C port 0, which on the Flipper One's tree is USB-C2's (the HD3SS3220's), not USB-C1's (the FUSB302's, port 1) | Flipper OS 2501; fixed upstream (flipctl-slint b20a622, 2026-12-09), fixed in 2517 | a setting that does nothing | no |
 | OS-05 | The kernel's command line has `console=ttyS4` for the line to the MCU, but the kernel registers four 8250 ports at most (`CONFIG_SERIAL_8250_RUNTIME_UARTS=4`), so there is no ttyS4: UART4 (the tree's `serial4`) is ttyS1, and Linux's console never reaches the MCU | Flipper OS 2501 | the MCU's console line has no console | no |
 | OS-06 | FlipCTL's status bar never names a modem's technology (5G, LTE ...): it reads `mmcli --output-keyvalue`'s `modem.generic.access-technologies`, which mmcli prints as an array (`.length`, `.value[1]` ...), so the key is never there and the label stays `--` | Flipper OS 2501; fixed upstream (flipctl-slint 7578a82, 2026-12-02), fixed in 2515 | a status that never shows | no |
 | OS-07 | FlipCTL's 5G Modem page never shows the cell (TAC, cell ID, PLMN, PCI, channel, band, RSRP ...): it runs qmicli through qmi-proxy as the desktop's user, and qmi-proxy takes no client but root | Flipper OS 2501; fixed upstream (flipctl-slint 7578a82, 2026-12-02), fixed in 2515 | a page's details always empty | no |
@@ -381,6 +381,13 @@ keeps its row, with the build that fixed it.
 - **A fix, for FlipCTL:** look for the port rather than assume its number. For
   example, take the `/sys/class/typec/port*` that has `select_usb_power_delivery`,
   or the one whose device is bound to `fusb302`.
+- **Fixed upstream:** FlipCTL finds the port by its connector's label, `USB-C1`
+  (flipctl-slint b20a622, "Find the USB-C port by its connector label", 2026-12-09),
+  in Flipper OS 2517's FlipCTL (ada2dfaa). On 2517, in the emulator, its charging
+  policy, which finds the port the same way, works USB-C1's: a USB PD charger's PPS
+  and the port's capability sets (log 178). The Settings row itself was not tried
+  again. 2517's kernel also registers the FUSB302's port first (`port0`, USB-C2's
+  `port1`).
 - **Log:** entry 108.
 
 ### OS-05: `console=ttyS4` names no port

@@ -42,6 +42,7 @@ not Flipper Devices' artwork). Click its buttons, or use the keyboard:
 | Drag on the touchpad | The touchpad |
 | Ctrl+U | A charger plugged into the USB-C port |
 | Ctrl+Shift+U | A computer plugged into the USB-C port |
+| Ctrl+Alt+U | A USB PD charger plugged into the USB-C port (Device > The USB-C port has what it offers) |
 
 The Device menu also plugs a monitor into the HDMI port, and sets the temperature around
 the device (the battery's, and what the RK3576 warms from: at 85 °C Linux slows its cores,

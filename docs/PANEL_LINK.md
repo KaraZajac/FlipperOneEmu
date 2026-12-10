@@ -80,8 +80,23 @@ window shakes its drawing while it runs.
 usb 1
 ```
 
-What is in the USB-C port (0 nothing, 1 a charger, 2 a computer): on connecting, and
-when a program plugs something in or pulls it out.
+What is in the USB-C port (0 nothing, 1 a charger, 2 a computer, 3 a USB PD charger):
+on connecting, and when a program plugs something in or pulls it out.
+
+```
+pd offer 5V3A 9V3A 15V3A 20V3A PPS3.3-11V3A PPS3.3-21V3A
+pd contract pps 8740 3000
+pd event hard reset by the charger: no Request for 15 s under PPS
+pd error 30V3A: not an offer (up to seven of 5V3A, 9V2.22A, PPS3.3-11V3A ...; one of them 5 V)
+```
+
+What the USB PD charger (`usb 3`, below) does. `offer`: what it offers, as below, on
+connecting and when a program sets it. `contract`: what it gives, on connecting and at
+each change: `none` (no contract: 5 V, or 0 in a hard reset), `fixed` or `pps` (a
+programmable supply), the voltage in mV and the most current it gives in mA. `event`:
+a hard reset (by the charger or by the sink, and why), a soft reset, a Request it
+rejects, or its giving up on PD after 50 capabilities nobody acknowledged. `error`: an
+offer it could not take, and why.
 
 ```
 headset 1
@@ -151,9 +166,9 @@ usb 2
 usb 0
 ```
 
-Into the USB-C port: a charger, a computer, or nothing. The charger is a USB-C one of
-5 V that offers 3 A (its Rp) and shorts D+ to D- (a dedicated charging port; the
-firmware's PD does not ask for more); the computer's port gives 5 V and 500 mA (a
+Into the USB-C port: a charger, a computer, or nothing; `usb 3`, below, a USB PD
+charger. The charger is a USB-C one of 5 V that offers 3 A (its Rp) and shorts D+ to
+D- (a dedicated charging port, without PD); the computer's port gives 5 V and 500 mA (a
 standard port), and its data lines. The board's USB mux has them on the MCU while the
 Linux side is off: the computer enumerates the MCU's USB device. While it is on (the
 MCU firmware switches the mux with its rail) they reach the RK3576's USB0: the computer
@@ -161,6 +176,26 @@ enumerates Flipper OS's USB gadget. Either way, the CDC serial port it finds is
 `devices/NAME/usb.sock`. The charger chip sees either (and takes 300 ms to know which
 it is), the battery charges, the USB-C chips see their partner. What is plugged in
 stays when the program goes. The window's Device menu has them (Ctrl+U, Ctrl+Shift+U).
+
+```
+usb 3
+pd 5V3A 9V3A 15V3A 20V3A PPS3.3-11V3A PPS3.3-21V3A
+pd 5V3A 9V3A 15V3A 20V2.25A
+```
+
+A USB Power Delivery charger into the USB-C port (`usb 3`), and what it offers (`pd`):
+up to seven supplies, fixed ones (`9V3A`, `20V2.25A`) and programmable ones, PPS APDOs
+(`PPS3.3-11V3A`: 3.3 to 11 V, up to 3 A), one of them 5 V; voltages in steps of 50 mV
+(PPS: 100 mV), currents of 10 mA (PPS: 50 mA). It offers the first line until a program
+sets another, which it sends at once while it has a contract
+(`qemu/hw/arm/flipper_one/usb_pd.c` has the rest of what it does). It gives 5 V, its Rp
+at 3 A, and sends its Source_Capabilities until the port's FUSB302 acknowledges them:
+Flipper OS's kernel (TCPM) asks it for a supply, and FlipCTL then steers a PPS supply's
+voltage or picks a fixed one. With the Linux side off nothing speaks PD on the port:
+after 50 tries the charger stays at 5 V until a hard reset (TCPM sends one when it comes
+up). Its cable drops 100 mΩ's worth of VBUS. It shorts D+ to D- as the plain charger
+does, and stays when the program goes, as does its offer. The window's Device menu has
+it (Ctrl+Alt+U) and some offers to pick from.
 
 ```
 headset 1
