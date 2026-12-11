@@ -751,7 +751,7 @@ class Client:
     DHCP, then its captive-portal check, a portal's form signed in with
     its user's email and password)"""
 
-    def __init__(self, i, channel, psks=None, eaps=None, wpa3=()):
+    def __init__(self, i, channel, psks=None, eaps=None, wpa3=(), probe=None):
         k = KINDS[i % len(KINDS)]
         self.name = f"sim-{i}"
         self.ident = bytes([0x06, 0x4f, 0x4d, 0, 0, i + 1])   # its stable MAC
@@ -768,6 +768,11 @@ class Client:
         self.bssid = self.ssid = None
         self.seq = 0
         self.probe_mac = rand_mac()
+        # a named network this client is looking for (a remembered SSID it probes
+        # for by name and will join when it is offered open) — as a legacy or
+        # misconfigured device reveals a preferred network, the thing Karma/MANA
+        # (POMEGRANATE's `mana`) preys on. None = the modern wildcard probe.
+        self.probe = probe.encode() if isinstance(probe, str) else probe
         self.hold = 0.0                         # no (re)join before this
         self.timer = random.uniform(0.2, 0.8)   # next thing of its own
         self.bgprobe = 0.0
@@ -878,7 +883,7 @@ class Client:
         if self.state == SCAN:                  # look around (fresh MAC)
             self.probe_mac = rand_mac()
             self._emit(probe_req(self.probe_mac, self._seq(), self.channel,
-                                 wps=self.wps()))
+                                 ssid=self.probe or b"", wps=self.wps()))
             self.timer = now + random.uniform(1.5, 2.5)
         elif self.state == EAPING and not self.started:     # no request
             self.started = True                 # yet: an EAPOL-Start
@@ -911,6 +916,8 @@ class Client:
                 return
             self.eap, self.sae, self.akm = None, None, 2
             if net_open(f):
+                if self.probe is not None and ssid != self.probe:
+                    return          # a named-probing client joins only its network
                 self.pmk = None
             elif net_sae(f) and ssid in self.psks:      # WPA3 offered: SAE
                 self.pmk, self.akm = None, 8
@@ -1431,6 +1438,12 @@ def main():
                     "device's AP, a twin): their method (peap, ttls, "
                     "mschapv2) and credentials; they check its server "
                     "against the medium's CA unless novalidate")
+    ap.add_argument("--client-probe", action="append", default=[],
+                    metavar="SSID",
+                    help="a client that probes for a named network by name and "
+                    "joins it when offered open — a legacy/misconfigured device "
+                    "revealing a preferred SSID, what Karma/MANA preys on; "
+                    "repeat for several")
     ap.add_argument("--no-clients", action="store_true",
                     help="no simulated clients")
     ap.add_argument("--no-beacon", action="store_true",
@@ -1481,6 +1494,8 @@ def main():
                 else set())
         parts.append(Client(i, args.beacon_channel, psks, eaps,
                             set(wpa3) | own3))
+    for j, pssid in enumerate(args.client_probe):       # named-probing clients
+        parts.append(Client(n + j, args.beacon_channel, probe=pssid))
 
     sel = selectors.DefaultSelector()
     socks = {}                                  # name -> socket
