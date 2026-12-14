@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Four bands on the HDMI monitor, in a pixel format of one's choice: red,
 green, blue and 50 % grey, side by side, held a while. It runs on Flipper OS
-(as root, with no other DRM master: the Minimal profile), and is the Linux
-check's look at the VOP2's formats (sent in over the console).
+(as root, with no other DRM master: the Basic profile, Minimal before build
+2519), and is the Linux check's look at the VOP2's formats (sent in over the
+console).
 
     python3 drm_bands.py FOURCC SECONDS
 

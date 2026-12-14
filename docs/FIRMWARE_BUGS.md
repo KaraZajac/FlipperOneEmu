@@ -28,6 +28,7 @@ keeps its row, with the build that fixed it.
 | FW-04 | Bytes that reach the USB serial port before its CLI session is up are never read, and the port takes no more input until the MCU restarts | dev 2e3290e4 | USB CLI deaf | no |
 | FW-05 | The USB serial port closed while the firmware is still sending leaves every later session there mute (no banner, no answers) until the MCU restarts | dev 2e3290e4 | USB CLI mute | no |
 | FW-06 | An RPC session that ends while a message is half received logs "Received empty message (tag=0)": the cut-off message is decoded as a whole, empty one | dev 2e3290e4 | false error in the log | no |
+| FW-07 | The CLI's `power consumption` sets up the five INA4230s anew, with full scales of its own, while Flipper OS's driver, which set them up from the device tree's, goes on reading them: two of Linux's channels then read on another scale (`vcc_3v3_control` at two thirds of its current), with nothing logged | dev d3422c98, with Flipper OS 2522 | wrong readings in Linux | no |
 | OS-01 | Past a thermal zone's last trip, Linux cannot set the TSADC's alarm ("Failed to set trips: -34") and leaves it armed below the temperature, so it goes off at every sample until the chip is off | Flipper OS 2501 | log errors, alarm left on | no |
 | OS-02 | With no computer on the USB gadget, the getty on its serial port (flipserial0) blocks while holding the console's lock, and now and then the debug UART's and tty1's gettys never start: no login | Flipper OS 2501 | no console login | no |
 | OS-03 | The image's boot entries for the 6.1.172 kernel (one per profile) cannot boot: their `vmlinuz` is the kernel's configuration, and their device-tree directory has no Flipper One tree. U-Boot lists them in its boot menu, and picking one fails ("Bad Linux ARM64 Image magic!") | Flipper OS 2501 | four of nine boot entries do not boot | no |
@@ -39,7 +40,7 @@ keeps its row, with the build that fixed it.
 | OS-09 | A monitor on the HDMI or DP port stays black: the boot entries still map every console to fb1 (`fbcon=map:1`), but the Flipper's own screen no longer has a framebuffer, so HDMI/DP's is fb0 and there is no fb1 | Flipper OS 2505 | no console on HDMI/DP | no |
 | OS-10 | A Bluetooth speaker or headphones never connect (`br-connection-profile-unavailable`): WirePlumber registers no A2DP endpoints, because its Bluetooth monitor waits for the user's seat to be active, and since FlipCTL runs outside a login session no session has a seat | Flipper OS 2505 | no Bluetooth audio | no |
 | OS-11 | FlipCTL's monitor for the Wi-Fi Scanner hears nothing on most channels: its claim makes NetworkManager's Wi-Fi interface the monitor, and that interface keeps the channel it was last connected on, so mac80211 drops every frame heard on any other | Flipper OS 2505 | an app's monitor deaf | no |
-| OS-12 | U-Boot on build 2512's image never boots Flipper OS: it is built without its boot menu, so its boot command's `bootflow menu` fails ("Menu not supported") and the command runs itself again, for ever, until U-Boot's heap runs out ("ERROR : xrealloc failed") | Flipper OS 2512 to 2517 | no boot through U-Boot | no |
+| OS-12 | U-Boot on build 2512's image never boots Flipper OS: it is built without its boot menu, so its boot command's `bootflow menu` fails ("Menu not supported") and the command runs itself again, for ever, until U-Boot's heap runs out ("ERROR : xrealloc failed") | Flipper OS 2512 to 2522 | no boot through U-Boot | no |
 
 ### FW-01: the main bus after a NACK, with words still queued
 
@@ -200,8 +201,13 @@ keeps its row, with the build that fixed it.
   tried on a real Flipper One.
 - **A fix, for the firmware:** clear the flag in the `Disconnected` handler, and
   where `cli_vcp_maybe_send_data()` finds no pipe.
+- **A fix proposed upstream:** the firmware's #351 (open since 12 December, not
+  merged as of 14 December) clears the flag in the `Connected` handler, with the same
+  cause: a late TxDone after `Disconnected`, or a transfer that never completes.
+  Tested by its author in Flipper's own MCU emulator. When it is in a build, this
+  entry gets that build.
 - **Seen on:** dev-25112026-2e3290e4, in the emulator.
-- **Log:** entry 84.
+- **Log:** entries 84 and 179.
 
 ### FW-06: a message cut off by the session's end, decoded as an empty one
 
@@ -227,6 +233,43 @@ keeps its row, with the build that fixed it.
   while it ends). Or log the empty message only when the session is not ending.
   scripts/fo_rpc.py reads a stream to its end before it sends a close request.
 - **Log:** entry 84.
+
+### FW-07: `power consumption` sets up the power monitors that Linux has set up
+
+- **What happens:** with Flipper OS running, the CLI's `power consumption`
+  (`applications/services/power/power_consumption_cli.c`) sets up the five INA4230s
+  on the main bus anew: CONFIG1 (all four channels, 1100 µs, 64 samples, continuous),
+  CONFIG2, and each channel's CALIBRATION, from its own table of shunts and full-scale
+  currents. Flipper OS's `ina4230` driver set the same chips up at its probe, from the
+  device tree's table, and goes on reading them with its own scale (its current LSB,
+  which the driver keeps) and its cached configuration. Where the two tables differ,
+  Linux's hwmon then reads on another scale. On build 2522, in the emulator:
+  `vcc_3v3_control` (0x40, input 1: the tree's full scale 4 A, the MCU's 6 A) reads
+  27 mA where the rail takes 41, two thirds; `vdd_0v75_s3` (0x40, input 0: 0.3 A and
+  the 4× gain range in the tree, 0.5 A and the 1× range in the MCU's table) about
+  half; and all five average 64 samples where Linux set 4. Nothing is logged: the
+  driver looks at the chip again only when a reading is 0 and the chip's calibration
+  reads 0 (a chip that was reset), not for another calibration. It lasts until the
+  driver sets the chips up again (its next probe: the next boot).
+- **Why:** the main bus has two masters, the MCU and the RK3576's I2C2, and the
+  device tree gives the INA4230s to Linux's driver; the CLI's command writes them as
+  if they were the MCU's alone. Its table and the tree's agree on the shunts and
+  differ on two full scales (VDD_0V75_S3 0.5 A against 0.3 A, VCC3V3_CONTROL 6 A
+  against 4 A); the other channels' calibrations come out the same but for rounding.
+- **What of the emulator is in its path:** the model (`ina4230.c`) keeps what each
+  master writes and measures with it, as the chip does, and the bus lets both through
+  as the board does. The currents are the model's; the factors are the two tables'.
+- **When:** whenever the command runs on the MCU's CLI while Flipper OS runs: on its
+  UART (the USB-C port's USB is the RK3576's then, not the MCU's), as it ran here.
+  Not tried on a real Flipper One; both sources say it should do the same there.
+- **A fix:** in the firmware, leave the chips' setup alone while the Linux side is
+  powered, as it leaves the main expander to the CPU then (read what is there, at
+  the calibration the chip holds; or say the command is the host's while it runs),
+  and take the device tree's full scales. In the driver, compare its cached
+  calibration with the chip's, not only with 0.
+- **Seen on:** MCU firmware dev-09122026-d3422c98 with Flipper OS 2522 (its `ina4230`
+  driver as build 2517's), in the emulator.
+- **Log:** entry 179.
 
 ### OS-01: the TSADC's alarm, past the last trip, with a sensor's trim
 
@@ -610,9 +653,9 @@ keeps its row, with the build that fixed it.
   emulator; and build 2514, whose U-Boot is the same, as is 2513's (log 172); and
   builds 2515 and 2516, whose U-Boot (75340132e0f9, then 0095ca0bfcb5) changed only
   its device tree (logs 175, 176); and build 2517, whose U-Boot (d799c067ba1b) is
-  rebased on v2027.01-rc4, its configuration still without the menu (log 177). Not
-  tried on a real Flipper One; a card made from the image should loop the same way
-  there.
+  rebased on v2027.01-rc4, its configuration still without the menu (log 177); and
+  build 2522, whose U-Boot is 2517's (log 179). Not tried on a real Flipper One; a
+  card made from the image should loop the same way there.
 - **A fix, for the image's U-Boot:** build it with CONFIG_EXPO (and what its menu
   needs), as build 2505's was; or a boot command that does not run itself again when
   the menu fails (`bootflow scan -lb` boots the first entry it finds).
@@ -620,4 +663,4 @@ keeps its row, with the build that fixed it.
   when the menu is not supported it boots the entry from U-Boot's shell (`bootflow
   select`, `bootflow boot`), and after a reboot it stops U-Boot at its start (`s`) to
   do the same, so the rest of the chain is still checked.
-- **Log:** entry 155.
+- **Log:** entries 155 and 179.

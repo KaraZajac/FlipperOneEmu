@@ -125,9 +125,9 @@ U-Boot from the card's u-boot.itb as SPL would, and U-Boot sees the board's
 revision and the 4 GiB of DRAM the DDR blob left word of (or the
 --memory model's: 8, or 16 and a 128 GB UFS); it finds the
 card's boot entries and shows its boot menu on the Flipper's screen; the
-Flipper's keys pick the Minimal profile of the build's kernel (a U-Boot
-built without its menu, Flipper OS's OS-12, has it picked from its shell
-instead), and U-Boot boots it with the entry's own options, a seed for KASLR (from the TRNG) and
+Flipper's keys pick the Basic profile (Minimal before build 2519) of the
+build's kernel (a U-Boot built without its menu, Flipper OS's OS-12, has it
+picked from its shell instead), and U-Boot boots it with the entry's own options, a seed for KASLR (from the TRNG) and
 all of the DRAM past TF-A's 2 MiB; Flipper OS reaches its login. A 5G modem
 is in the M.2 slot (`run --modem`; the default check has an NVMe there): a
 Quectel RM520N-GL on USB 3 (the hub's port 4) once Linux's tree powers the

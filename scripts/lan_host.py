@@ -13,7 +13,7 @@ what happens, a line each:
 - by default it is the LAN's DHCP server and gateway, 192.168.77.1: it
   offers 192.168.77.10, answers ARP and ping for itself, and once the
   Flipper has the address pings it (Flipper OS a DHCP client on the port,
-  as its Minimal profile is);
+  as its Basic profile, Minimal before build 2519, is);
 - with --client it is a DHCP client: it asks for an address, and pings the
   router it is given (Flipper OS the LAN's router, as its Router profile
   is), and answers ping for itself after.

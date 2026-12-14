@@ -177,7 +177,9 @@ Samba, Wi-Fi and Bluetooth up, FlipCTL and its web server).
   sectors. Partitions: `loader` (from 32 KiB; `u-boot-rockchip.bin` at sector 64),
   `metadata` (60–64 MiB, CBOR), `root` (btrfs `flipperos`, zstd). In the root, one
   subvolume per profile: `@Desktop` (KDE, the default), `@TV-Media-Box` (Kodi),
-  `@Router`, `@Minimal`, `@No-Graphics`; `@home` and the logs shared. Built with debos
+  `@Router`, `@Minimal`, `@No-Graphics`; `@home` and the logs shared (since build 2519
+  `@Basic`, the first and the default, `@Desktop-Computer`, `@TV-Media-Box` and
+  `@Router`: Minimal renamed, No Graphics folded into Basic). Built with debos
   and mmdebstrap in a Debian container; a Flipper apt repository has rebuilt cog, mesa,
   ffmpeg, kodi, kwin, sddm.
 - **Boot chain:** boot ROM → `boost.bin` (built from U-Boot) → the closed DDR blob

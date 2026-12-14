@@ -4,12 +4,13 @@
 """Fetch a Flipper OS build for the RK3576: a profile's kernel, its initrd and
 the device trees, for `./flipperoneemu run --linux`.
 
-    scripts/fetch_os.py [--build N] [--profile Minimal]
+    scripts/fetch_os.py [--build N] [--profile Basic]
 
 Downloads the Flipper One image of a build (the newest unless told) from
 Flipper Devices' builds, checks it against the build's manifest, and takes out
-of its btrfs root what a direct boot needs: the boot entry (BLS) of a profile,
-the kernel and initrd it names, and the device trees beside the kernel. That
+of its btrfs root what a direct boot needs: the boot entry (BLS) of a profile
+(Basic unless told; Minimal in the builds before 2519, which named it so), the
+kernel and initrd it names, and the device trees beside the kernel. That
 needs no mount and no root: `btrfs restore` reads the filesystem from a file.
 Everything goes into firmware/os/BUILD/, with os.json saying what is where;
 the compressed image stays there too (the storage to come will use it).
@@ -31,6 +32,10 @@ OS_DIR = ROOT / "firmware" / "os"
 BUILDS = "https://dl-linux-images.flipp.dev/full-img/"
 BOARD = "flipper-one"
 AGENT = {"User-Agent": "fetch/1.0"}     # (Python's own is turned away)
+# the profile taken unless told, by either of its names: Basic since build 2519
+# (Flipper's build scripts 8c0b63cf, which also made it the first, the one that
+# boots by itself), Minimal before
+DEFAULT_PROFILES = ("Basic", "Minimal")
 
 
 def die(msg):
@@ -119,8 +124,10 @@ def regex_for(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", type=int, help="the build (default: newest)")
-    ap.add_argument("--profile", default="Minimal",
-                    help="Minimal, Desktop, Router, TV-Media-Box, No-Graphics")
+    ap.add_argument("--profile",
+                    help="the profile, one of the image's subvolumes without "
+                    "its @ (default: Basic, or Minimal in a build before "
+                    "2519, which named it so)")
     args = ap.parse_args()
     for tool in ("zstd", "btrfs"):
         if not shutil.which(tool):
@@ -155,6 +162,9 @@ def main():
                         "conv=sparse", "status=none"], check=True)
         img.unlink()
         vols = subvolumes(root_img)
+        if not args.profile:        # (the first profile, by either name)
+            args.profile = next((p for p in DEFAULT_PROFILES
+                                 if "@" + p in vols), DEFAULT_PROFILES[0])
         profile = "@" + args.profile
         if "boot" not in vols or profile not in vols:
             die(f"subvolumes: {', '.join(sorted(vols))}: no boot or {profile}")

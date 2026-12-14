@@ -6153,3 +6153,62 @@ register headers.
        their state's reader tripped on the other port's missing connector label (a
        redirect's error in its output), and run before the plain charger's they left the
        battery too full for its warm range, as above; both fixed.
+179. **Flipper OS 2522: its first profile renamed Basic, the suite on it, and the power
+     monitors that the MCU and Linux both set up (FW-07).** Four nightly builds came
+     after 2517 (2518 was a branch's test build), with nothing for the emulator to
+     model; but what the fetch takes unless told was renamed.
+     - **What moved:** 2522 is 2520's and 2521's but for OP-TEE. Its kernel,
+       7.4.0-rc6-gdca9d97fa144, is 2517's patches rebased on rc6: of the drivers of the
+       emulated parts only the NAU8822's changed (a NAKed reset write is tried once
+       more, since a codec powered below its I2C pull-up's voltage NAKs its first
+       access; the PLL's settings cleared when it stops; its supplies managed), and the
+       model answers every access, so nothing for it. Flipper's device trees and the
+       RK3576's are 2517's. FlipCTL dfb60940 has a `bt-le` claim for apps, a System
+       Update tab in its remote view, and its update channels and installers from the
+       update directory; U-Boot is 2517's (d799c067: OS-12 still, docs/FIRMWARE_BUGS.md
+       has 2522 now). The MCU firmware has no build past dev-09122026-d3422c98; its #351
+       (open) proposes FW-05's fix, with the same cause.
+     - **The profiles renamed:** the build scripts' 8c0b63cf (10 December): Minimal is
+       Basic (`@Basic`, its boot entries `900-flipperos-Basic-*`, first in the menu, the
+       one that boots by itself), Desktop is Desktop Computer
+       (`800-flipperos-Desktop-Computer-*`), and No Graphics is gone (Basic with Video
+       Out off). `scripts/fetch_os.py` took Minimal unless told, which 2519 on does not
+       have: it takes Basic now, or Minimal where an image has no Basic. On 2522 it took
+       Basic; 2517, fetched again from its kept image, took Minimal, its `os.json` byte
+       for byte as before. `linux_check` picks U-Boot's entry by `os.json`'s profile, so
+       it follows.
+     - **The suite on 2522 and the MCU firmware of 9 December:** `linux_check` PASS in
+       643 s (a first boot, 96 checks; its card kept), `--uboot` 531 s, `--mcu-update`
+       167 s, `--lora` 210 s, `--maskrom` 16 s, `sdr_scene_check` 82 s, the Wi-Fi checks
+       (air 129 s, AP 95, WPA2 113, EAP 125, WPA3 187, portal 136, red and blue 146) and
+       `bt_air_check` 200 s; the smoke test 46 s on F0B1C2, and on F0B0C1 one run of
+       seven failed (below). Before the sync, on 2517 with the PC quiet: `--lora` PASS
+       in 257 s, the check that log 177's loaded PC had failed once.
+     - **FW-07, the power monitors set up twice:** the main bus's five INA4230s are
+       Linux's in the device tree, and its `ina4230` driver set them up at its probe.
+       The MCU CLI's `power consumption`, run while Flipper OS runs, sets them up again
+       from its own table: CONFIG1 (64 samples where Linux set 4), CONFIG2 and every
+       CALIBRATION. Read by Linux before and after (its hwmon, and the chips' registers
+       with `i2ctransfer -f`): `vcc_3v3_control` 40 mA, then 27 (the tree's full scale
+       4 A, the MCU's 6 A: its calibration 0x1043, then 0x0ade); `vdd_0v75_s3` -2 mA,
+       then -1 (0.3 A and the 4× gain range in the tree, 0.5 A and the 1× range in the
+       MCU's table); the other channels as before but for rounding. Linux logs nothing:
+       its driver looks again only at a reading of 0 with a calibration of 0.
+       docs/FIRMWARE_BUGS.md has it as FW-07.
+     - **A hang, once:** the F0B0C1 smoke test's `otp program OTP1` printed "Programming
+       OTP..." and then nothing for 60 s, and the CLI answered no more; after the
+       restart, page 3 (block 1) read locked and pages 16 and 17 (the white label) not,
+       so the firmware stopped between the block and the label. One run of seven of the
+       whole test that day; the six after it passed, and 15 new devices that only
+       programmed their OTP did so in about a second each. The run's device went with it
+       (`--keep` keeps it only after its BOOTSEL start). Open: a watch that keeps a
+       device whose programming stalls, and where its cores are then.
+     - **72ced25 (11 December), without an entry until now:** `scripts/wifi_air.py
+       --client-probe SSID`, from POMEGRANATE's work: a client that probes for one
+       network by its name and joins it only when that SSID is offered open, as a device
+       that remembers a network does, for a Karma or MANA responder to answer; the other
+       clients still probe with no name.
+     - **firmware/os:** builds 2514 to 2516 removed, nothing used them (`fetch_os.py
+       --build N` fetches one again); 2501, 2505 and 2512 stay for the devices made from
+       them (`qp`, `app1`, `linux-3500276`: a direct boot takes a build's kernel, and
+       the card has that kernel's modules), and 2517 as the build before.
