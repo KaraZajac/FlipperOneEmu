@@ -73,6 +73,10 @@ It runs Flipper's newest builds, checked as they come out: the MCU firmware
 dev-09122026-d3422c98 and Flipper OS build 2522. [Firmware bugs](docs/FIRMWARE_BUGS.md)
 lists the bugs in them that the emulator turned up.
 
+## Community
+
+Questions and ideas are welcome in this project's thread in [The Abyss](https://discord.gg/TGh8Ww2acj), my Discord server for cybersecurity, geopolitics, elections and privacy.
+
 ## License
 
 BSD-3-Clause ([LICENSE](LICENSE)). The firmware the emulator runs is not part of this
