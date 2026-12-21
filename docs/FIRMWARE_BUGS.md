@@ -10,8 +10,8 @@ source, and the entry says what of the emulator, if anything, is in its path.
 - **None has been tried on a real Flipper One.** Where the cause is in the source, a
   real one should do the same; where it rests on how the chip behaves, the entry says
   what the datasheet gives and that it was not tried.
-- **None has been reported upstream.** Whether to report is Kara's decision; the
-  "Reported" column is there for it.
+- **Reported upstream: FW-08 alone.** Whether to report is Kara's decision; the
+  "Reported" column has the issue.
 - Each bug has a number that stays its own (`FW-01`, `OS-01`), the firmware builds it
   was seen on, and the entry of `BRINGUP_LOG.md` that has the whole story.
 
@@ -29,7 +29,7 @@ keeps its row, with the build that fixed it.
 | FW-05 | The USB serial port closed while the firmware is still sending leaves every later session there mute (no banner, no answers) until the MCU restarts | dev 2e3290e4 | USB CLI mute | no |
 | FW-06 | An RPC session that ends while a message is half received logs "Received empty message (tag=0)": the cut-off message is decoded as a whole, empty one | dev 2e3290e4 | false error in the log | no |
 | FW-07 | The CLI's `power consumption` sets up the five INA4230s anew, with full scales of its own, while Flipper OS's driver, which set them up from the device tree's, goes on reading them: two of Linux's channels then read on another scale (`vcc_3v3_control` at two thirds of its current), with nothing logged | dev d3422c98, with Flipper OS 2522 | wrong readings in Linux | no |
-| FW-08 | `otp program` can crash the MCU partway, block written and white label not, when another thread writes the flash meanwhile (a setting saved): both use the boot ROM, which counts its steps in one counter a core | 0.2.0 (dev d3422c98) | crash, OTP left half written | no |
+| FW-08 | `otp program` can crash the MCU partway, block written and white label not, when another thread writes the flash meanwhile (a setting saved): both use the boot ROM, which counts its steps in one counter a core | 0.2.0 (dev d3422c98) | crash, OTP left half written | [#367](https://github.com/flipperdevices/flipperone-mcu-firmware/issues/367) |
 | OS-01 | Past a thermal zone's last trip, Linux cannot set the TSADC's alarm ("Failed to set trips: -34") and leaves it armed below the temperature, so it goes off at every sample until the chip is off | Flipper OS 2501 | log errors, alarm left on | no |
 | OS-02 | With no computer on the USB gadget, the getty on its serial port (flipserial0) blocks while holding the console's lock, and now and then the debug UART's and tty1's gettys never start: no login | Flipper OS 2501 | no console login | no |
 | OS-03 | The image's boot entries for the 6.1.172 kernel (one per profile) cannot boot: their `vmlinuz` is the kernel's configuration, and their device-tree directory has no Flipper One tree. U-Boot lists them in its boot menu, and picking one fails ("Bad Linux ARM64 Image magic!") | Flipper OS 2501 | four of nine boot entries do not boot | no |
@@ -294,10 +294,10 @@ keeps its row, with the build that fixed it.
   `flash_select_xip_read_mode` and others). A switch to such a thread during the
   wait, and the check finds another's count. The mutex keeps two OTP calls apart, not
   an OTP call and a flash write. Any two ROM calls that count their steps can meet so.
-- **When:** in the emulator, 2 of 3 runs with the host writing the link LEDs'
+- **When:** in the emulator, 7 of 8 runs with the host writing the link LEDs'
   brightness (0x0300, which the firmware saves) over and over while the OTP was
-  programmed; none of 4 with it writing an LED's colour, which is not saved, and none
-  of 3 with it writing nothing. Without any of that, twice in the smoke test and once
+  programmed; none of 9 with it writing an LED's colour, which is not saved, and none
+  of 8 with it writing nothing. Without any of that, twice in the smoke test and once
   in its last steps run by themselves, which programmed the OTP as soon as the
   firmware had started (850 ms after, in the one looked at; which thread was in the ROM
   then was not found).
@@ -312,6 +312,7 @@ keeps its row, with the build that fixed it.
   0.2.0 does.
 - **Seen on:** MCU firmware 0.2.0 (the same source as dev-09122026-d3422c98), on both
   boards, in the emulator.
+- **Reported:** 21 December 2026, flipperdevices/flipperone-mcu-firmware#367.
 - **Log:** entries 179 (the hang, not understood then) and 180.
 
 ### OS-01: the TSADC's alarm, past the last trip, with a sensor's trim
