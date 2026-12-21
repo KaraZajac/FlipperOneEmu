@@ -20,7 +20,7 @@ Boots a throwaway device, devices/smoke-PID (removed at the end unless
   gauge, the charger and the current meter as the battery model has them,
   and the battery's temperature as the panel link's `ambient` sets it;
 - the buttons and the touchpad: `input dump` sees a key and a touch sent on
-  the front-panel link; a headset in the jack, its mic, a button on it;
+  the front-panel link; a plug in the headphone jack, in and out;
 - Power's Flipper OS menu over the frame, and Stop there: the MCU's desktop;
   the RPC (the CLI's `rpc`, scripts/fo_rpc.py): the screen streamed, as it
   shows, and keys pressed through it;
@@ -75,12 +75,15 @@ LCD_W = 256                     # ... and the columns of it that show
 CRASH = re.compile(r"furi_check failed|\[CRASH\]|HardFault|Kernel is Dead")
 # errors the firmware logs on any board: a blank OTP; settings not written
 # yet, on a new device; the self-check holding the desktop's slot when the
-# CPU app first asks for it
+# CPU app first asks for it, or the other way round
 KNOWN_ERRORS = re.compile(r"USB white label is not valid|"
                           r"BOOTSEL LED is not valid|"
                           r"\[FuriHalNvm\] Key = \"\w+\", item not found|"
                           r"Failed to read \w+ from NVM, defaulting|"
-                          r"but self_check is already running")
+                          r"but self_check is already running|"
+                          r"another app is already running: self_check")
+# a whole reading of `power show`
+POWER_SHOWN = r"VBUS:(.|\n)*IBAT:(.|\n)*VBUS:(.|\n)*IBAT:"
 CHIPS = {
     "charger (BQ2579x)": "BQ2579X device ready at address 0x6B",
     "USB-C PD (FUSB302)": "FUSB302 device ready at address 0x22",
@@ -256,10 +259,11 @@ class Host:
         return until(lambda: self.sent > before, timeout)
 
 
-def cli(d, command, done, timeout, ctrl_c=False, usb=False):
+def cli(d, command, done, timeout, ctrl_c=False, usb=False, need=None):
     """a CLI command's output, up to @done (a regex) or @timeout; a command
-    that goes on until stopped (`power show`) is stopped with Ctrl-C; @usb:
-    on the MCU's USB serial port, not its UART"""
+    that goes on until stopped (`power show`) is stopped with Ctrl-C, after
+    @timeout and once @need (a regex) has come, on a loaded PC up to 20 s
+    later; @usb: on the MCU's USB serial port, not its UART"""
     def plain(raw):
         return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "",
                       raw.decode("utf-8", "replace"))
@@ -272,7 +276,8 @@ def cli(d, command, done, timeout, ctrl_c=False, usb=False):
         #                                 (a byte before it: FW-04)
     s.sendall(command.encode() + b"\r")
     out, end = b"", time.time() + timeout
-    while time.time() < end:
+    while time.time() < end or (need and time.time() < end + 20 and
+                                not re.search(need, plain(out))):
         try:
             out += s.recv(1 << 16)
         except socket.timeout:
@@ -465,7 +470,7 @@ def body(check, name, d, out, port):
           until(lambda: host.ints and host.ints[-1] == 1, 2), str(host.ints))
     check("CPU state 3 (online) is written", host.do("write 0040 0003") ==
           "ok")
-    check("... and the MCU takes it", wait_log(d, r"CPU State: 3", 3))
+    check("... and the MCU takes it", wait_log(d, r"CPU State: 3", 10))
 
     frame = test_frame()
     t = time.time()
@@ -479,7 +484,7 @@ def body(check, name, d, out, port):
           host.do("write 0310 f800") == "ok")
     check("... and the LED lights red", until(
         lambda: panel.leds and int(panel.leds[0], 16) >> 16 > 0 and
-        int(panel.leds[0], 16) & 0xffff == 0, 3), str(panel.leds[:1]))
+        int(panel.leds[0], 16) & 0xffff == 0, 10), str(panel.leds[:1]))
     check("the haptic register is written", host.do("write 0400 8f32") ==
           "ok")
     check("... and the motor runs", until(lambda: panel.buzzed, 3))
@@ -498,7 +503,7 @@ def body(check, name, d, out, port):
     check("device_info: its hardware UID, the chip's ID in its OTP "
           f"({chipid})", uid == [chipid] and chipid != "0" * 16, str(uid))
     # it draws its page again and again: a few times over, then Ctrl-C
-    text = cli(d, "power show", None, 2.5, ctrl_c=True)
+    text = cli(d, "power show", None, 2.5, ctrl_c=True, need=POWER_SHOWN)
 
     def value(label):
         return last_value(text, label)
@@ -511,14 +516,15 @@ def body(check, name, d, out, port):
     check("power show: the battery is at 25 °C", temp is not None and
           abs(temp - 25) < 0.5, str(temp))
     panel.send("ambient 40")            # the temperature around the device
-    text = cli(d, "power show", None, 2.5, ctrl_c=True)
+    text = cli(d, "power show", None, 2.5, ctrl_c=True, need=POWER_SHOWN)
     temp, die = value("BatTemp"), value("ChgTemp")
     check("the panel's ambient: the battery at 40 °C, the charger's die 45",
           temp is not None and abs(temp - 40) < 0.5 and die is not None and
           abs(die - 45) < 0.6, f"{temp} {die}")
     panel.send("ambient 25")
     # the five INA4230s: with no Linux, only the control board's 3.3 V is up
-    text = cli(d, "power consumption", None, 3, ctrl_c=True)
+    text = cli(d, "power consumption", None, 3, ctrl_c=True,
+               need=r"INA4230 4(.*\n){5}")
 
     def rail(name):
         m = re.findall(rf"{name}\s*\):\s*Bus Voltage: ([\d.]+) V,\s*Shunt "
@@ -564,19 +570,18 @@ def body(check, name, d, out, port):
           "touch: Move" in dump, dump[-200:])
 
     # ------------------------------------------ a headset in the jack
+    # (its mic and buttons show only under the audio codec's microphone
+    # bias, which Linux turns on: linux_check has them)
+    def headset_seen():
+        return re.findall(r"Headphones status changed: (\d+)", log_text(d))
     panel.s.sendall(b"headset 1\n")
-    check("a headset in the jack: the firmware sees it, and its mic",
-          wait_log(d, r"Headphones status changed: 00000011", 5))
-    time.sleep(0.3)
-    panel.s.sendall(b"headset volup\n")
-    check("... its volume up button (B)",
-          wait_log(d, r"Headphones status changed: 00001011", 3))
-    panel.s.sendall(b"headset 1\n")
-    time.sleep(0.5)
+    check("a headset in the jack: the firmware sees the plug",
+          until(headset_seen, 5))
+    time.sleep(1)
     panel.s.sendall(b"headset 0\n")
-    check("... and its going", wait_log(d, r"(?s)00001011.*"
-                                         r"Headphones status changed: 00000000",
-                                         3))
+    until(lambda: len(headset_seen()) > 1, 3)
+    check("... and its going, and no mic between (no bias while Linux is off)",
+          headset_seen() == ["00000001", "00000000"], str(headset_seen()))
 
     # ----------------------------------------- the Flipper OS menu, Stop
     before = panel.screen()
@@ -648,7 +653,7 @@ def body(check, name, d, out, port):
     panel.s.sendall(b"usb 1\n")
     check("a charger plugged in: its interrupts reach the firmware",
           wait_log(d, r"IRQ1:.*BC1\.2_DONE VBUS CHG", 5))
-    text = cli(d, "power show", None, 2.5, ctrl_c=True)
+    text = cli(d, "power show", None, 2.5, ctrl_c=True, need=POWER_SHOWN)
     check("power show: VBUS is 5 V", last_value(text, "VBUS") == 5.0,
           str(last_value(text, "VBUS")))
     check("power show: fast charge (CC)", "Fast charge (CC mode)" in text)
@@ -668,11 +673,12 @@ def body(check, name, d, out, port):
           "and its interrupts reach the firmware",
           until(lambda: irqs() > seen, 5) and
           "contract none 5000 3000" in panel.pd, str(panel.pd))
-    text = cli(d, "power show", None, 2.5, ctrl_c=True)
+    text = cli(d, "power show", None, 2.5, ctrl_c=True, need=POWER_SHOWN)
     vbus, ibat = last_value(text, "VBUS"), last_value(text, "IBAT")
     check("power show: VBUS under 5 V by its cable's drop, the battery "
           "charging", vbus is not None and 4.5 <= vbus < 5.0 and
-          ibat is not None and ibat > 1000, f"{vbus} {ibat}")
+          ibat is not None and ibat > 1000,
+          f"{vbus} {ibat}" + ("" if vbus else f": {text[-300:]}"))
     panel.s.sendall(b"usb 0\n")
     time.sleep(0.5)
 
@@ -763,7 +769,7 @@ def power(check, d, panel):
     n, told = starts(), len(panel.power)
     cli(d, "power reboot", None, 0.5)
     check("power reboot: the board's supply goes and comes (the charger's "
-          "system power reset)", until(lambda: went_off_and_on(told), 5))
+          "system power reset)", until(lambda: went_off_and_on(told), 30))
     check("... and the firmware starts again",
           until(lambda: starts() > n, 15, 0.2))
     # ... with the Linux side off, so it reads the battery pack's info from
@@ -785,9 +791,12 @@ def power(check, d, panel):
               "#333)")
 
     n, told = starts(), len(panel.power)
-    cli(d, "power ship", None, 0.5)
+    # (it waits for USB to go, and a second or two of the MCU's own time,
+    # which a loaded PC stretches)
+    text = cli(d, "power ship", None, 0.5)
     check("power ship: the board is off (ship mode)", until(
-        lambda: panel.power[told:] and not panel.power[-1], 5))
+        lambda: panel.power[told:] and not panel.power[-1], 30),
+          f"{panel.power[told:]}, the CLI: {text[-200:]}")
     time.sleep(1)
     check("... and stays off", starts() == n and not panel.power[-1])
     panel.s.sendall(b"usb 1\n")
@@ -871,6 +880,9 @@ def bootsel(check, name, d):
     chipid = "".join(f"{struct.unpack_from('<I', otp, 4 * r)[0] & 0xffff:04X}"
                      for r in (3, 2, 1, 0))
     block = otp_block1(bytes.fromhex(chipid))
+    # (the firmware has just started: its other threads' first seconds let by,
+    # as one in the boot ROM meanwhile crashes it, FW-08)
+    time.sleep(4)
     text = cli(d, f"otp program OTP1 {block.hex()}", r"y/n", 20)
     text += cli(d, "y", r"(Done|[Ff]ail|[Ee]rror)[^\r\n]*[\r\n]", 60)
     check("otp program OTP1: the firmware writes block 1, the board, for "

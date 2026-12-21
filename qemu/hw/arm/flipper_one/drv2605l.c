@@ -19,8 +19,12 @@
  * or bump 60 ms, a double 150 ms, a triple or long double 250 ms, a buzz
  * or hum 400 ms, pulsing 500 ms, the alerts as named (750 ms, 1000 ms),
  * the ramps by their length (1000, 500, 250 ms), and effect 118 until GO
- * is cleared. Not modelled: the external triggers, PWM and audio inputs,
- * the supply's measure (VBAT reads 0) and the LRA's resonance period.
+ * is cleared. A motor set as an LRA (FEEDBACK_CTRL's N_ERM_LRA) has its
+ * resonance measured as it runs: LRA_PERIOD, in steps of 98.46 us, 0 until
+ * then: 43, 236 Hz, from the drive time that Flipper measured on theirs (16,
+ * half a period of 2.1 ms: the MCU firmware's #358). Not modelled: the
+ * external triggers, PWM and audio inputs and the supply's measure (VBAT
+ * reads 0).
  *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
@@ -36,7 +40,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Drv2605lState, DRV2605L)
 
 enum {
     R_STATUS = 0x00, R_MODE = 0x01, R_RTP_INPUT = 0x02, R_WAV_FRM_SEQ1 = 0x04,
-    R_GO = 0x0c, R_CONTROL4 = 0x1e, R_VBAT = 0x21, R_LRA_PERIOD = 0x22,
+    R_GO = 0x0c, R_FEEDBACK = 0x1a, R_CONTROL4 = 0x1e, R_VBAT = 0x21,
+    R_LRA_PERIOD = 0x22,
     R_NUM
 };
 
@@ -47,6 +52,8 @@ enum {
 #define MODE_DIAGNOSTICS    6
 #define MODE_AUTO_CAL       7
 #define STATUS_DIAG_RESULT  0x08
+#define FEEDBACK_LRA        0x80
+#define LRA_PERIOD          43
 
 /* the registers as the chip starts (the datasheet's reset values) */
 static const uint8_t drv_reset_values[R_NUM] = {
@@ -111,6 +118,9 @@ static void drv_motor(Drv2605lState *s)
 
     if (on != s->motor) {
         s->motor = on;
+        if (on && (s->r[R_FEEDBACK] & FEEDBACK_LRA)) {
+            s->r[R_LRA_PERIOD] = LRA_PERIOD;
+        }
         qemu_set_irq(s->motor_out, on);
     }
 }

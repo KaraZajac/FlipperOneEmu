@@ -29,6 +29,7 @@ keeps its row, with the build that fixed it.
 | FW-05 | The USB serial port closed while the firmware is still sending leaves every later session there mute (no banner, no answers) until the MCU restarts | dev 2e3290e4 | USB CLI mute | no |
 | FW-06 | An RPC session that ends while a message is half received logs "Received empty message (tag=0)": the cut-off message is decoded as a whole, empty one | dev 2e3290e4 | false error in the log | no |
 | FW-07 | The CLI's `power consumption` sets up the five INA4230s anew, with full scales of its own, while Flipper OS's driver, which set them up from the device tree's, goes on reading them: two of Linux's channels then read on another scale (`vcc_3v3_control` at two thirds of its current), with nothing logged | dev d3422c98, with Flipper OS 2522 | wrong readings in Linux | no |
+| FW-08 | `otp program` can crash the MCU partway, block written and white label not, when another thread writes the flash meanwhile (a setting saved): both use the boot ROM, which counts its steps in one counter a core | 0.2.0 (dev d3422c98) | crash, OTP left half written | no |
 | OS-01 | Past a thermal zone's last trip, Linux cannot set the TSADC's alarm ("Failed to set trips: -34") and leaves it armed below the temperature, so it goes off at every sample until the chip is off | Flipper OS 2501 | log errors, alarm left on | no |
 | OS-02 | With no computer on the USB gadget, the getty on its serial port (flipserial0) blocks while holding the console's lock, and now and then the debug UART's and tty1's gettys never start: no login | Flipper OS 2501 | no console login | no |
 | OS-03 | The image's boot entries for the 6.1.172 kernel (one per profile) cannot boot: their `vmlinuz` is the kernel's configuration, and their device-tree directory has no Flipper One tree. U-Boot lists them in its boot menu, and picking one fails ("Bad Linux ARM64 Image magic!") | Flipper OS 2501 | four of nine boot entries do not boot | no |
@@ -140,7 +141,10 @@ keeps its row, with the build that fixed it.
   stream buffer read with that timeout), so that the loop looks at the flag every
   50 ms as meant. A computer can meanwhile send one byte after the request, half a
   second on: scripts/fo_rpc.py does, and reads to the prompt.
-- **Log:** entry 84.
+- **A fix proposed upstream:** the firmware's #278 (approved, not merged as of 21
+  December) reads the pipe from an event loop of the session's own, with the same
+  cause found.
+- **Log:** entries 84 and 180.
 
 ### FW-04: the USB serial port loses input that comes before its session
 
@@ -270,6 +274,45 @@ keeps its row, with the build that fixed it.
 - **Seen on:** MCU firmware dev-09122026-d3422c98 with Flipper OS 2522 (its `ina4230`
   driver as build 2517's), in the emulator.
 - **Log:** entry 179.
+
+### FW-08: a setting saved while the OTP is programmed crashes the MCU
+
+- **What happens:** the CLI's `otp program` prints "Programming OTP..." and the MCU
+  crashes: a UsageFault in the boot ROM, at 0x7ff6, in the task `otp`. The log has the
+  registers and "System halted"; the CLI is silent until a restart. The OTP is left
+  as far as it came, each row for good: in the runs seen, block 1 was written and its
+  page locked, and the USB white label not. (The same command again after a restart is
+  there to finish one cut short.)
+- **Why:** the boot ROM guards itself with the RP2350's redundancy coprocessor, which
+  has one step counter a core. `s_varm_otp_wait_sbpi_done` (its `varm_otp.c`), which
+  waits for the OTP's programmer at each command, sets the counter before it waits and
+  checks it after; a check that fails faults the core. The firmware calls the ROM's
+  `otp_access` from a thread with interrupts on, under a mutex of its own
+  (`furi_hal_otp.c`), and its settings store writes the flash from any other thread
+  (`furi_hal_nvm_storage.c`: `flash_range_erase`, `flash_range_program`), by ROM
+  functions that set the same counter (`connect_internal_flash`,
+  `flash_select_xip_read_mode` and others). A switch to such a thread during the
+  wait, and the check finds another's count. The mutex keeps two OTP calls apart, not
+  an OTP call and a flash write. Any two ROM calls that count their steps can meet so.
+- **When:** in the emulator, 2 of 3 runs with the host writing the link LEDs'
+  brightness (0x0300, which the firmware saves) over and over while the OTP was
+  programmed; none of 4 with it writing an LED's colour, which is not saved, and none
+  of 3 with it writing nothing. Without any of that, twice in the smoke test and once
+  in its last steps run by themselves, which programmed the OTP as soon as the
+  firmware had started (850 ms after, in the one looked at; which thread was in the ROM
+  then was not found).
+- **What of the emulator is in its path:** the coprocessor's model (`rp2350_coproc.c`),
+  whose counter is one a core, as the Pico SDK's `hardware/rcp.h` has it; and the
+  length of the wait: the model's OTP is done at once, so the window here is a few
+  instructions wide. A real one takes its time over each row, so it should be wider
+  there. Not tried on a real Flipper One.
+- **A fix, for the firmware:** keep the ROM's calls apart: one mutex for the OTP and
+  the flash store (and the other ROM calls), or the scheduler suspended around
+  `rom_func_otp_access`. The firmware's open #337, which reworks the OTP, calls it as
+  0.2.0 does.
+- **Seen on:** MCU firmware 0.2.0 (the same source as dev-09122026-d3422c98), on both
+  boards, in the emulator.
+- **Log:** entries 179 (the hang, not understood then) and 180.
 
 ### OS-01: the TSADC's alarm, past the last trip, with a sensor's trim
 

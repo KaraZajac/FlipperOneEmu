@@ -272,6 +272,9 @@ void nau8822_dac(void *opaque, const int16_t *lr, int frames);
 void nau8822_adc(void *opaque, int16_t *lr, int frames);
 /* a headset's microphone on its RMICP, or none */
 void nau8822_headset_mic(DeviceState *dev, bool present);
+/* ... and its microphone bias, in mV (0: off): now, and at each change */
+void nau8822_micbias(DeviceState *dev, void (*bias)(void *opaque, int mv),
+                     void *opaque);
 
 /* iqs7211e.c: the finger on the touchpad (0 ... 1000 across and down) and
  * its pressure (0 ... 255), or none */

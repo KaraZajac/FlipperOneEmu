@@ -65,7 +65,9 @@ import time
 import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent
-QEMU = ROOT / "build" / "qemu" / "qemu-system-aarch64"
+# ($FLIPPERONEEMU_QEMU: another build of it, to try one while devices run on this)
+QEMU = pathlib.Path(os.environ.get("FLIPPERONEEMU_QEMU") or
+                    ROOT / "build" / "qemu" / "qemu-system-aarch64")
 BOOTROM = ROOT / "firmware" / "bootrom" / "A4" / "bootrom-combined.bin"
 OS_DIR = ROOT / "firmware" / "os"
 SCRIPTS = ROOT / "scripts"

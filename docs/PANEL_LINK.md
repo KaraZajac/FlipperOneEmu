@@ -208,9 +208,11 @@ A headset in the 3.5 mm jack (a four-pole one, with a mic), a button on its cabl
 down (`play`, `volup`, `voldown`, `assist`: the standard's 0, 240, 470 and 135 Ω across
 the mic line) and let go, and the headset pulled out. The firmware looks at the jack
 every 100 ms and takes a second after a plug goes in to look for the mic; a button
-shorter than that is not seen. The window's Device menu has them (The headphone jack).
-While a headset is in (and no button held), its microphone hears what the internal
-one does (`run --mic`).
+shorter than that is not seen. The mic and its buttons show only while the audio codec
+biases the mic line, which is Linux's to turn on: Flipper OS does for a plug in the jack
+(build 2529 on), an older one only while it records, and with Linux off the MCU sees the
+plug alone. The window's Device menu has them (The headphone jack). While a headset is in
+(and no button held), its microphone hears what the internal one does (`run --mic`).
 
 ```
 hdmi 1

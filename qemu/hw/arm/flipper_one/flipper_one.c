@@ -131,6 +131,7 @@ struct FlipperOneState {
     bool dram_up;               /* ... which has run the DDR blob */
     int headset;                /* in the jack: FO_HEADSET_... */
     DeviceState *codec;         /* ... its mic on the NAU8822's RMICP */
+    int mic_bias_mv;            /* ... and that codec's bias for it */
     struct USBDevice *mt7921;   /* Wi-Fi and Bluetooth, on USB1 */
     bool modem;                 /* a 5G modem in the M.2 slot (property) */
     bool ufs_factory;           /* its UFS as its maker ships it, until it
@@ -279,9 +280,12 @@ static void flipper_one_ambient(FlipperOneState *s, int dc)
 /*
  * The 3.5 mm jack: its switch on GPIO42 (F0B1C2: GPIO45; pulled high with a
  * plug in), the mic line on GPIO47 (ADC input 7). A four-pole headset's mic
- * is biased at 2.2 V through 2.2 kΩ (the firmware's figures) and loads it as
- * 6.8 kΩ (assumed): 1.66 V, above the 1.5 V the firmware takes for a mic
- * present.
+ * is biased by the audio codec, the Linux side's (nau8822_micbias), through
+ * 2.2 kΩ (the firmware's figure) and loads it as 6.8 kΩ (assumed): 2.24 V
+ * at the codec's default level, 2.97 V, above the 1.5 V the firmware takes
+ * for a mic present. With the bias off, as it is until Linux turns it on
+ * (its headset driver for a plug in the jack, any driver for a recording),
+ * the line is at 0 V: the firmware sees the plug, no mic and no buttons.
  * A button on its cable puts its resistor across the mic, as the standard
  * has them: play 0 Ω (10, its switch and the cable's wires: the firmware
  * takes exactly nothing for no button), assistant 135 Ω, volume up 240 Ω,
@@ -299,7 +303,8 @@ static void flipper_one_headset(FlipperOneState *s, int what)
             ohms[what] * 6800 / (ohms[what] + 6800);
 
     s->headset = what;
-    s->mcu.adc_mv[7] = what == FO_HEADSET_NONE ? 0 : 2200 * r / (r + 2200);
+    s->mcu.adc_mv[7] = what == FO_HEADSET_NONE ? 0 :
+                       s->mic_bias_mv * r / (r + 2200);
     /* the mic to the codec too, which a button held shorts or swamps */
     if (s->codec) {
         nau8822_headset_mic(s->codec, what == FO_HEADSET_IN);
@@ -308,6 +313,15 @@ static void flipper_one_headset(FlipperOneState *s, int what)
     s->mcu.ext_pullup = deposit64(s->mcu.ext_pullup, FO_HP_DETECT(s), 1,
                                   what != FO_HEADSET_NONE);
     rp2350_pins_update(&s->mcu, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+/* the codec's microphone bias, on the jack's mic line */
+static void flipper_one_mic_bias(void *opaque, int mv)
+{
+    FlipperOneState *s = opaque;
+
+    s->mic_bias_mv = mv;
+    flipper_one_headset(s, s->headset);
 }
 
 /* what a computer plugged in reaches: the USB mux (USB20_SEL, the main
@@ -2260,7 +2274,7 @@ static void flipper_one_rk3576(FlipperOneState *s, MachineState *ms)
         nau8822_link(codec, rk_sai_lrck, sai);
         rk_sai_set_sink(sai, nau8822_dac, codec);
         rk_sai_set_source(sai, nau8822_adc, codec);
-        nau8822_headset_mic(codec, s->headset == FO_HEADSET_IN);
+        nau8822_micbias(codec, flipper_one_mic_bias, s);
     }
     if ((s->uboot != 0) + (ms->kernel_filename != NULL) +
         (s->falcon != NULL) > 1) {

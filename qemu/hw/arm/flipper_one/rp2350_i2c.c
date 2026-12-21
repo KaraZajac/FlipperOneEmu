@@ -31,6 +31,15 @@
  * the RX FIFO, one written for it, the FIFOs flushed): the bus goes on then,
  * without the master having to look again and again.
  *
+ * On the chip the CPU's handler has taken a START, or a STOP, long before the
+ * next comes (a byte is 9 us at 1 MHz). An emulated CPU, on a thread of its
+ * own, can come after a whole transfer, on a loaded PC does, and would find
+ * its START and STOP at once: as the firmware's driver has it, a STOP before
+ * a START, and so each transfer from then on taken at the next one's end. So
+ * a STOP shows once the CPU has taken the START and the bytes before it, and
+ * a START once it has taken the STOP, SCL held meanwhile; 10 ms later at the
+ * most, for a CPU that takes nothing.
+ *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -85,6 +94,10 @@ enum {
 #define FIRST_DATA_BYTE (1u << 11)
 
 #define FIFO_DEPTH      16
+
+/* slave mode: what the bus did, to be shown */
+enum { EV_STOP, EV_WRITE, EV_READ, EV_RESTART = 0x80 };
+#define EV_PATIENCE_NS  (10 * SCALE_MS)
 
 static RP2I2c *i2c_of(RP2Block *b)
 {
@@ -213,6 +226,66 @@ static void i2c_release(RP2I2c *c)
     }
 }
 
+/* the events the CPU is ready for (@all: every one) go into RAW_INTR_STAT */
+static void i2c_show(RP2I2c *c, bool all)
+{
+    bool shown = false;
+
+    while (c->ev_n) {
+        uint8_t ev = c->ev[0];
+        uint32_t todo = ev == EV_STOP ? START_DET | RESTART_DET | RX_FULL
+                                      : STOP_DET;
+
+        if (!all && (raw_intr(c) & reg(c, R_INTR_MASK) & todo)) {
+            break;
+        }
+        memmove(c->ev, c->ev + 1, --c->ev_n);
+        shown = true;
+        if (ev == EV_STOP) {
+            c->raw |= STOP_DET;
+            continue;
+        }
+        c->raw |= START_DET | (ev & EV_RESTART ? RESTART_DET : 0);
+        if ((ev & ~EV_RESTART) == EV_READ) {
+            if (c->tx_n) {              /* left from a read before: flushed */
+                c->tx_n = 0;
+                c->abrt |= ABRT_SLVFLUSH_TXFIFO;
+                c->raw |= TX_ABRT;
+            }
+            c->raw |= RD_REQ;
+            c->rd_requested = true;
+        }
+    }
+    if (!c->ev_n) {
+        timer_del(c->ev_timer);
+        if (shown) {
+            i2c_release(c);
+        }
+    }
+}
+
+static void i2c_impatient(void *opaque)
+{
+    RP2I2c *c = opaque;
+
+    i2c_show(c, true);
+    i2c_irq(c);
+}
+
+static void i2c_event(RP2I2c *c, uint8_t ev)
+{
+    if (c->ev_n == ARRAY_SIZE(c->ev)) {
+        i2c_show(c, true);
+    }
+    if (!c->ev_n) {
+        timer_mod(c->ev_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                               EV_PATIENCE_NS);
+    }
+    c->ev[c->ev_n++] = ev;
+    i2c_show(c, false);
+    i2c_irq(c);
+}
+
 void rp2350_i2c_target_on_release(RP2350State *s, int n,
                                   void (*release)(void *opaque), void *opaque)
 {
@@ -227,20 +300,12 @@ bool rp2350_i2c_target_start(RP2350State *s, int n, uint8_t addr, bool read)
     if (!slave_mode(c) || addr != (reg(c, R_SAR) & 0x7f)) {
         return false;                   /* no ACK */
     }
-    c->raw |= START_DET | ACTIVITY | (c->addressed ? RESTART_DET : 0);
-    c->addressed = true;
+    c->raw |= ACTIVITY;
     c->recv = read;
     c->first = true;
-    if (read) {
-        if (c->tx_n) {                  /* left from a read before: flushed */
-            c->tx_n = 0;
-            c->abrt |= ABRT_SLVFLUSH_TXFIFO;
-            c->raw |= TX_ABRT;
-        }
-        c->raw |= RD_REQ;
-        c->rd_requested = true;
-    }
-    i2c_irq(c);
+    i2c_event(c, (read ? EV_READ : EV_WRITE) |
+                 (c->addressed ? EV_RESTART : 0));
+    c->addressed = true;
     return true;
 }
 
@@ -250,6 +315,10 @@ int rp2350_i2c_target_write(RP2350State *s, int n, uint8_t byte)
 
     if (!c->addressed || c->recv) {
         return 1;                       /* not ours to take: let it go */
+    }
+    if (c->ev_n) {
+        c->master_held = true;          /* its START is still to be shown */
+        return 0;
     }
     if (!rx_push(c, byte | (c->first ? FIRST_DATA_BYTE : 0))) {
         c->master_held = true;          /* full: SCL held */
@@ -267,6 +336,10 @@ int rp2350_i2c_target_read(RP2350State *s, int n, uint8_t *byte)
     if (!c->addressed || !c->recv) {
         *byte = 0xff;
         return 1;
+    }
+    if (c->ev_n) {
+        c->master_held = true;
+        return 0;
     }
     if (!c->tx_n) {
         if (!c->rd_requested) {         /* once a byte: SCL held meanwhile */
@@ -302,8 +375,7 @@ void rp2350_i2c_target_stop(RP2350State *s, int n)
     if (c->addressed) {
         c->addressed = false;
         c->rd_requested = false;
-        c->raw |= STOP_DET;
-        i2c_irq(c);
+        i2c_event(c, EV_STOP);
     }
 }
 
@@ -406,6 +478,9 @@ static uint32_t i2c_read(RP2Block *b, hwaddr offset)
     default:
         v = offset < RP2_REGS * 4 ? b->regs[offset / 4] : 0;
     }
+    if (c->ev_n) {
+        i2c_show(c, false);
+    }
     i2c_irq(c);
     return v;
 }
@@ -431,6 +506,7 @@ static void i2c_write(RP2Block *b, hwaddr offset, uint32_t value)
         }
         b->regs[R_ENABLE / 4] = value & 5;
         if (!(value & 1)) {
+            i2c_show(c, true);
             c->rx_n = 0;                        /* the FIFOs flushed */
             c->tx_n = 0;
             i2c_release(c);
@@ -460,6 +536,7 @@ void rp2350_i2c_realize(RP2350State *s)
 
         c->bus = i2c_init_bus(DEVICE(s), name);
         c->irq = rp2350_irq(s, IRQ_I2C0 + n);
+        c->ev_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, i2c_impatient, c);
         rp2_block_init(s, &c->regs, name, 0x40090000 + n * 0x8000, i2c_read,
                        i2c_write);
     }
@@ -491,6 +568,8 @@ void rp2350_i2c_reset(RP2350State *s)
         c->tx_n = c->tx_head = 0;
         c->active = c->recv = c->first = c->addressed = false;
         c->rd_requested = false;
+        c->ev_n = 0;
+        timer_del(c->ev_timer);
         c->raw = 0;
         c->abrt = 0;
         i2c_irq(c);

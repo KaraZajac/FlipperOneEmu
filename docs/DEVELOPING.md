@@ -12,7 +12,10 @@
 | `docs/` | These pages, and the ones below |
 
 `scripts/setup_qemu.sh --build` rebuilds QEMU after a change to the machine; never while a
-device runs. Run the checks afterwards: [TESTING.md](TESTING.md).
+device runs. To try a change while one does, build in a copy of the build folder
+(`cp -a build/qemu build/qemu-next`, `ninja -C build/qemu-next qemu-system-aarch64`) and
+start devices with `FLIPPERONEEMU_QEMU` set to that `qemu-system-aarch64`. Run the checks
+afterwards: [TESTING.md](TESTING.md).
 
 ## How it was built
 

@@ -31,6 +31,11 @@
  *   the ADC), not connected (R44), muted (R45/R46) or at volume 0, and with
  *   no file. The file starts from its beginning whenever an ADC is powered
  *   on with neither on before.
+ * - Its microphone bias (R1's MICBIASEN; its level R44's MICBIASV and R58's
+ *   MICBIASM, as a fraction of VDDA, 3.3 V here), which the headset's
+ *   microphone runs on: told to the board (nau8822_micbias), whose jack's
+ *   mic line the MCU measures. Off, as from a reset, a headset's
+ *   microphone gives nothing.
  * The rest (the line and auxiliary inputs, EQ, ALC, the limiter, the
  * high-pass filter) is registers only.
  *
@@ -51,6 +56,7 @@
 #define NAU_REGS        0x50
 #define RING            9600            /* frames: 200 ms at 48 kHz */
 #define IDLE_NS         200000000       /* the voice stays on, after */
+#define VDDA_MV         3300            /* vcca_3v3_s0 */
 
 #define R_PM1           0x01
 #define R_PM2           0x02
@@ -72,6 +78,7 @@
 #define R_HP_VOL_R      0x35
 #define R_SPK_VOL_L     0x36
 #define R_SPK_VOL_R     0x37
+#define R_PM4           0x3a
 #define R_REVISION      0x3e
 #define R_ID            0x3f
 
@@ -101,6 +108,9 @@ struct Nau8822State {
     uint32_t mic_rate;
     double mic_pos;                     /* ... where it is in them */
     bool headset_mic;                   /* a headset's in the jack (board) */
+    int bias_mv;                        /* its microphone bias (0: off) */
+    void (*bias)(void *opaque, int mv);
+    void *bias_opaque;
 };
 
 /* the driver's defaults (nau8822.c), which a reset gives */
@@ -172,6 +182,35 @@ static void nau_clock_update(Nau8822State *s)
     if (s->lrck) {
         s->lrck(s->lrck_opaque, fs);
     }
+}
+
+/* ------------------------------------------------ the microphone bias */
+
+static void nau_bias_update(Nau8822State *s)
+{
+    /* MICBIASV's levels, in % of VDDA: as is, and in the low noise mode */
+    static const uint8_t level[2][4] = { { 90, 65, 75, 50 },
+                                         { 85, 60, 70, 50 } };
+    int mv = !(s->regs[R_PM1] & BIT(4)) ? 0 :
+             VDDA_MV * level[(s->regs[R_PM4] >> 4) & 1]
+                            [(s->regs[R_INPUT] >> 7) & 3] / 100;
+
+    if (mv != s->bias_mv) {
+        s->bias_mv = mv;
+        if (s->bias) {
+            s->bias(s->bias_opaque, mv);
+        }
+    }
+}
+
+void nau8822_micbias(DeviceState *dev, void (*bias)(void *opaque, int mv),
+                     void *opaque)
+{
+    Nau8822State *s = NAU8822(dev);
+
+    s->bias = bias;
+    s->bias_opaque = opaque;
+    bias(opaque, s->bias_mv);
 }
 
 /* ------------------------------------------------------------ the DAC */
@@ -255,7 +294,7 @@ static void nau_audio_out(void *opaque, int free_b)
 
 /* a channel's capture gain (1.0: 65536) on the microphone's file, which
  * is what the ADC gives at the defaults: 0 while that path is off, and on
- * the right while no headset's microphone is there */
+ * the right while no headset's microphone is there, or has no bias */
 static int nau_adc_gain(Nau8822State *s, bool right)
 {
     uint16_t pm2 = s->regs[R_PM2], pga = s->regs[R_PGA_L + right];
@@ -266,7 +305,7 @@ static int nau_adc_gain(Nau8822State *s, bool right)
     /* its ADC, input PGA and boost stage on; its MICP or MICN to the PGA
      * (R44: the left's bits 0-1, the right's 4-5); the PGA not muted, the
      * ADC's volume not 0 */
-    if ((right && !s->headset_mic) || (pm2 & on) != on ||
+    if ((right && !(s->headset_mic && s->bias_mv)) || (pm2 & on) != on ||
         !(s->regs[R_INPUT] & ((BIT(0) | BIT(1)) << (right * 4))) ||
         (pga & BIT(6)) || !adc) {
         return 0;
@@ -369,6 +408,7 @@ static void nau_reset_regs(Nau8822State *s)
 {
     memcpy(s->regs, nau_defaults, sizeof(s->regs));
     nau_clock_update(s);
+    nau_bias_update(s);
 }
 
 static void nau_write(Nau8822State *s, int reg, uint16_t v)
@@ -391,6 +431,7 @@ static void nau_write(Nau8822State *s, int reg, uint16_t v)
         nau_clock_update(s);
         break;
     }
+    nau_bias_update(s);
 }
 
 static int nau_event(I2CSlave *i2c, enum i2c_event event)

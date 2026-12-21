@@ -288,6 +288,9 @@ typedef struct RP2I2c {
     bool master_held;                   /* ... its SCL held: the master waits */
     void (*release)(void *opaque);      /* ... and is told when it's let go */
     void *release_opaque;
+    uint8_t ev[4];                      /* ... STARTs and STOPs to be shown */
+    int ev_n;
+    QEMUTimer *ev_timer;                /* ... at the latest */
     uint32_t raw;                       /* RAW_INTR_STAT's latched bits */
     uint32_t abrt;                      /* TX_ABRT_SOURCE */
 } RP2I2c;

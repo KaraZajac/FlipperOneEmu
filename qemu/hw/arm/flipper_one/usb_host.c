@@ -4,16 +4,18 @@
  *
  * QEMU has no USB wire that leaves the machine, so this is the host. The
  * cable's data lines reach one device controller (fo_usb.h), as the board
- * says: the MCU's (rp2350_usb.c), or, when the main board's USB mux has
- * them on the Linux side, the RK3576's USB0 (rk_dwc3.c). When the device
- * pulls D+ up, it waits 100 ms, resets the bus for 10 ms, and enumerates
- * what it finds as a PC would: the device descriptor at address 0,
- * SET_ADDRESS (1), the device descriptor again, the configuration, the
- * strings, SET_CONFIGURATION; and reports it in QEMU's log. A CDC ACM
- * function it bridges to a character device (the launcher's
- * devices/NAME/usb.sock): DTR and RTS up while a program is connected there
- * (the firmware's CLI starts its session then), what the program writes to
- * the bulk OUT endpoint, what the bulk IN endpoint gives to the program.
+ * says: the MCU's (rp2350_usb.c), or, when the main board's USB mux has them
+ * on the Linux side, the RK3576's USB0 (rk_dwc3.c). When the device pulls D+
+ * up, it waits 100 ms, resets the bus for 10 ms, and enumerates what it finds
+ * as a PC would: the device descriptor at address 0, SET_ADDRESS (1), the
+ * device descriptor again, the configuration, the strings, SET_CONFIGURATION;
+ * and reports it in QEMU's log. A device that does not answer some of it, or
+ * not within 5 s, has the bus reset and is asked anew, four times in all, as
+ * Linux's hub driver does. A CDC ACM function it bridges to a character
+ * device (the launcher's devices/NAME/usb.sock): DTR and RTS up while a
+ * program is connected there (the firmware's CLI starts its session then),
+ * what the program writes to the bulk OUT endpoint, what the bulk IN endpoint
+ * gives to the program.
  *
  * It can also give the device to the PC's own kernel, over USB/IP (Linux's
  * usbip protocol, on the usbip chardev: the launcher's --usbip PORT): there
@@ -25,16 +27,17 @@
  * transfer above, a bulk or interrupt one on its endpoint, done when the
  * firmware gives or takes the data. Meanwhile the CDC bridge stands aside.
  *
- * It drives the controller a transaction at a time, on a timer of the
- * virtual clock. The firmware relies on being fast next to the bus: on the
- * chip its interrupt handler has taken a packet (and, say, a control
- * transfer's end) long before the host sends the next; an emulated CPU, on
- * its own thread, can be slower than the bus's time. So the host sends
- * nothing while the device's CPU still has events to take (10 ms at most),
- * and otherwise one about every 20 µs while they are taken, a NAKed one
- * again after 50 µs, and a bulk IN endpoint that has nothing looked at less
- * and less often, down to every 2 ms, until something comes from the
- * program or the endpoint gives something again.
+ * It drives the controller a transaction at a time, on a timer of the virtual
+ * clock. The firmware relies on being fast next to the bus: on the chip its
+ * interrupt handler has taken a packet (and, say, a control transfer's end)
+ * long before the host sends the next; an emulated CPU, on its own thread,
+ * can be slower than the bus's time. So the host sends nothing while the
+ * device's CPU still has events to take (10 ms at most; half a second while
+ * it enumerates: a bus reset that a loaded PC's vCPU takes after the first
+ * request came loses that request), and otherwise one about every 20 µs while
+ * they are taken, a NAKed one again after 50 µs, and a bulk IN endpoint that
+ * has nothing looked at less and less often, down to every 2 ms, until
+ * something comes from the program or the endpoint gives something again.
  *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
@@ -42,6 +45,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
 #include "qemu/queue.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
@@ -55,8 +59,12 @@
 #define IDLE_MAX_NS     2000000
 #define ATTACH_NS       100000000       /* the pull-up to the bus reset */
 #define RESET_NS        10000000
-#define SET_ADDRESS_NS  2000000         /* the device's recovery */
+#define SET_ADDRESS_NS  10000000        /* the device's recovery: 2 ms by
+                                           the standard, 10 as Linux has it */
 #define PATIENCE_NS     10000000        /* the most it waits for the CPU */
+#define ENUM_PATIENCE_NS 500000000      /* ... while it enumerates */
+#define ENUM_TRIES      4               /* (Linux's PORT_INIT_TRIES) */
+#define ENUM_TIMEOUT_NS 5000000000      /* a request's (its default too) */
 #define ADDRESS         1
 #define CTL_MAX         4096            /* (the maskrom protocol's) */
 #define TO_DEV_MAX      4096
@@ -100,6 +108,8 @@ typedef struct FoUsbHost {
     int trail_n;
 
     int step;                           /* enumeration */
+    int tries;                          /* ... how often it was started */
+    int64_t asked;                      /* ... its request, since */
     int ep0_size;
     uint8_t dev_desc[18];
     uint8_t config[CTL_MAX];
@@ -932,6 +942,9 @@ static bool enum_took(FoUsbHost *h)
         static const char *const how[] = { "ACK", "NAK", "a STALL",
                                            "no answer" };
 
+        if (h->tries < ENUM_TRIES) {
+            return false;               /* (asked anew) */
+        }
         warn_report("flipper-one: USB: the device did not answer the "
                     "enumeration: request %02x %02x %02x%02x, at its %s "
                     "stage, %s (step %d)", h->setup[0], h->setup[1],
@@ -984,7 +997,8 @@ static bool host_waits(FoUsbHost *h)
         if (!h->waiting_since) {
             h->waiting_since = now;
         }
-        if (now - h->waiting_since < PATIENCE_NS) {
+        if (now - h->waiting_since <
+            (h->state == H_ENUM ? ENUM_PATIENCE_NS : PATIENCE_NS)) {
             host_after(h, STEP_NS);
             return true;
         }
@@ -1014,19 +1028,37 @@ static void host_step(void *opaque)
         h->ep0_size = 64;               /* until it says: a first read of
                                            64 takes one packet, as a PC's */
         h->step = E_DEV8;
+        h->tries++;
         memset(h->strings, 0, sizeof(h->strings));
+        h->asked = now_ns();
         enum_next(h);
         host_after(h, STEP_NS);
         return;
     case H_ENUM:
         if (!ctl_step(h, &wait)) {
-            host_after(h, wait);
-            return;
+            if (now_ns() - h->asked < ENUM_TIMEOUT_NS) {
+                host_after(h, wait);
+                return;
+            }
+            h->ctl_failed = h->ctl;     /* NAKed all along */
+            h->ctl_result = FO_USB_NAK;
+            h->ctl = C_IDLE;
+            h->ctl_ok = false;
         }
         if (!enum_took(h)) {
-            h->state = H_FAILED;
+            /* (a firmware slow to take its new address, say, on a loaded PC) */
+            if (h->tries < ENUM_TRIES) {
+                qemu_log("flipper-one: %" PRId64 " ms: USB: no answer to the "
+                         "enumeration's step %d: asked anew\n",
+                         qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), h->step);
+                h->state = H_ATTACHING;
+                host_after(h, ATTACH_NS);
+            } else {
+                h->state = H_FAILED;
+            }
             return;
         }
+        h->asked = now_ns();
         enum_next(h);
         host_after(h, h->step == E_DEV ? SET_ADDRESS_NS : STEP_NS);
         return;
@@ -1063,6 +1095,7 @@ static void host_look(FoUsbHost *h)
     bool attached = h->ops && h->ops->pulled_up(h->dev);
 
     if (attached && h->state == H_OFF) {
+        h->tries = 0;
         h->state = H_ATTACHING;
         host_after(h, ATTACH_NS);
     } else if (!attached && h->state != H_OFF) {
