@@ -14,9 +14,9 @@ scripts/fetch_os.py          # a Flipper OS build (2 GB), for the Linux side
 ```
 
 `setup_qemu.sh --build` rebuilds QEMU after a change to the machine. `fetch_os.py` needs
-`zstd` and `btrfs-progs`, and takes `--build N` for a build other than the newest. The
-window needs PySide6, and the network options need [passt](https://passt.top/) (podman
-installs it).
+`zstd` and `btrfs-progs`, and takes `--build N` for a build other than the newest;
+`fetch_firmware.py --build 0.2.0` takes a release's MCU firmware. The window needs
+PySide6, and the network options need [passt](https://passt.top/) (podman installs it).
 
 ## The window
 

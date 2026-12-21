@@ -3,7 +3,7 @@
 Bugs in the Flipper One's firmware that turned up while FlipperOneEmu was built and
 checked: in its MCU firmware (flipperdevices/flipperone-mcu-firmware), numbered `FW-`,
 and in Flipper OS (its kernel, flipperdevices/flipper-linux-kernel, and its interface,
-FlipCTL, flipperdevices/flipctl-slint), numbered `OS-`.
+FlipCTL, flipperdevices/flipctl, flipctl-slint until 18 December 2026), numbered `OS-`.
 They are the firmware's, not the emulator's: each one is read in the firmware's
 source, and the entry says what of the emulator, if anything, is in its path.
 

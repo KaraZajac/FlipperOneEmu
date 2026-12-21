@@ -72,7 +72,7 @@ testing program yet.
 | `flipperone-linux-build-scripts` | debos recipes for the images: the Flipper One and six RK3576 boards. Builds at `dl-linux-images.flipp.dev`; build 2501 (2026-11-24) has a `manifest.json` with every source's revision |
 | `flipper-linux-kernel` | The kernel: branch `flipper-devel`, 7.4-rc4 and about 358 commits, the Flipper One device trees and drivers |
 | `u-boot` | U-Boot 2026.10 (branch `rk3576`) with Flipper display and button drivers and a BLS boot method |
-| `flipctl-slint` | The UI, FlipCTL: Rust and Slint |
+| `flipctl` (`flipctl-slint` until 18 December 2026) | The UI, FlipCTL: Rust and Slint; its apps are in `flipctl-apps` |
 | `flipperone-python` | The `flipperone` pip package: the MCU's CLI over its USB port or the probe, SSH to Linux, picotool and rockusb |
 | `flipperone-debug-probe` | An RP2350 probe: CMSIS-DAP SWD for the MCU; four serial ports (CPU console, MCU CLI, MCU log, the probe's CLI); CPU and MCU reset |
 | `flipperone-docs` | The developer portal's sources |
