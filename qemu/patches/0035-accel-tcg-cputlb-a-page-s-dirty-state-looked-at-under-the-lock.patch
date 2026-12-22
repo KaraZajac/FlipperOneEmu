@@ -1,0 +1,99 @@
+From: FlipperOneEmu
+Subject: [PATCH] accel/tcg/cputlb: a page's dirty state looked at under the lock
+
+A page of RAM with TBs in it is written through the slow path, which
+invalidates them: its TLB entries have TLB_NOTDIRTY. The vCPU that makes the
+page's first TB sees to that. It clears the page's dirty flag, then goes
+through every vCPU's TLB, each under its lock, and marks the entries for the
+page (tlb_reset_dirty()).
+
+But tlb_set_page_full() looked at the flag before it took that lock. If the
+other vCPU came between, its clearing after the look and its round before
+the new entry was in, the entry went without TLB_NOTDIRTY. What this vCPU
+wrote through it from then on left the page's TBs alone, and once the page
+had other contents, code in it ran as what it had been before. notdirty_write()
+had the same gap before tlb_set_dirty(), which takes the mark away.
+
+Seen as ModemManager's "stack smashing detected" at each start, for as long
+as glibc's UTF-16 converter stayed where it was in the page cache: its bytes
+were right, a copy of it worked, and so did the page itself with fresh TBs
+(one-insn-per-tb). It came on a PC with more to do than CPUs, where the host
+stops a vCPU's thread in the gap for milliseconds.
+
+Look at the flag with the lock held. Then either the clearing is seen, or
+the round that follows it finds the entry.
+
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1153,7 +1153,7 @@
+ 
+ /* update the TLB corresponding to virtual page vaddr
+    so that it is no longer dirty */
+-static void tlb_set_dirty(CPUState *cpu, vaddr addr)
++static void tlb_set_dirty(CPUState *cpu, vaddr addr, ram_addr_t ram_addr)
+ {
+     int mmu_idx;
+ 
+@@ -1161,6 +1161,11 @@
+ 
+     addr &= TARGET_PAGE_MASK;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    /* (it may have got a TB since the caller looked: as tlb_set_page_full()) */
++    if (physical_memory_is_clean(ram_addr)) {
++        qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++        return;
++    }
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
+     }
+@@ -1280,16 +1285,8 @@
+     if (is_ram) {
+         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
+         assert(!(iotlb & ~TARGET_PAGE_MASK));
+-        /*
+-         * Computing is_clean is expensive; avoid all that unless
+-         * the page is actually writable.
+-         */
+-        if (prot & PAGE_WRITE) {
+-            if (section->readonly) {
+-                write_flags |= TLB_DISCARD_WRITE;
+-            } else if (physical_memory_is_clean(iotlb)) {
+-                write_flags |= TLB_NOTDIRTY;
+-            }
++        if ((prot & PAGE_WRITE) && section->readonly) {
++            write_flags |= TLB_DISCARD_WRITE;
+         }
+     } else {
+         /* I/O or ROMD */
+@@ -1320,6 +1317,21 @@
+      */
+     qemu_spin_lock(&tlb->c.lock);
+ 
++    /*
++     * Whether the page has TBs that a write must invalidate.  Not before the
++     * lock is held: a vCPU that makes the page's first TB clears the page's
++     * dirty flag and then has each TLB's entries for it reset, under this
++     * lock (tlb_reset_dirty()).  Had we looked before that and put our entry
++     * in after, it would go without TLB_NOTDIRTY, and the page's TBs would
++     * outlive what is written through it.
++     * Computing is_clean is expensive; avoid all that unless the page is
++     * actually writable.
++     */
++    if (is_ram && (prot & PAGE_WRITE) && !section->readonly &&
++        physical_memory_is_clean(iotlb)) {
++        write_flags |= TLB_NOTDIRTY;
++    }
++
+     /* Note that the tlb is no longer clean.  */
+     tlb->c.dirty |= 1 << mmu_idx;
+ 
+@@ -1561,7 +1573,7 @@
+     /* We remove the notdirty callback only if the code has been flushed. */
+     if (!physical_memory_is_clean(ram_addr)) {
+         trace_memory_notdirty_set_dirty(mem_vaddr);
+-        tlb_set_dirty(cpu, mem_vaddr);
++        tlb_set_dirty(cpu, mem_vaddr, ram_addr);
+     }
+ }
+ 
