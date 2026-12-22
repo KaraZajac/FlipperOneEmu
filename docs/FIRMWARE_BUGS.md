@@ -41,7 +41,8 @@ keeps its row, with the build that fixed it.
 | OS-09 | A monitor on the HDMI or DP port stays black: the boot entries still map every console to fb1 (`fbcon=map:1`), but the Flipper's own screen no longer has a framebuffer, so HDMI/DP's is fb0 and there is no fb1 | Flipper OS 2505 | no console on HDMI/DP | no |
 | OS-10 | A Bluetooth speaker or headphones never connect (`br-connection-profile-unavailable`): WirePlumber registers no A2DP endpoints, because its Bluetooth monitor waits for the user's seat to be active, and since FlipCTL runs outside a login session no session has a seat | Flipper OS 2505 | no Bluetooth audio | no |
 | OS-11 | FlipCTL's monitor for the Wi-Fi Scanner hears nothing on most channels: its claim makes NetworkManager's Wi-Fi interface the monitor, and that interface keeps the channel it was last connected on, so mac80211 drops every frame heard on any other | Flipper OS 2505 | an app's monitor deaf | no |
-| OS-12 | U-Boot on build 2512's image never boots Flipper OS: it is built without its boot menu, so its boot command's `bootflow menu` fails ("Menu not supported") and the command runs itself again, for ever, until U-Boot's heap runs out ("ERROR : xrealloc failed") | Flipper OS 2512 to 2522 | no boot through U-Boot | no |
+| OS-12 | U-Boot on build 2512's image never boots Flipper OS: it is built without its boot menu, so its boot command's `bootflow menu` fails ("Menu not supported") and the command runs itself again, for ever, until U-Boot's heap runs out ("ERROR : xrealloc failed") | Flipper OS 2512 to 2529 | no boot through U-Boot | no |
+| OS-13 | A microphone's volume, once it is changed, counts twice: PipeWire sets it in the codec and applies it again in software, so a recording comes out up to 20 dB louder than it should | Flipper OS 2529 | recordings too loud | no |
 
 ### FW-01: the main bus after a NACK, with words still queued
 
@@ -698,8 +699,8 @@ keeps its row, with the build that fixed it.
   builds 2515 and 2516, whose U-Boot (75340132e0f9, then 0095ca0bfcb5) changed only
   its device tree (logs 175, 176); and build 2517, whose U-Boot (d799c067ba1b) is
   rebased on v2027.01-rc4, its configuration still without the menu (log 177); and
-  build 2522, whose U-Boot is 2517's (log 179). Not tried on a real Flipper One; a
-  card made from the image should loop the same way there.
+  builds 2522 and 2529, whose U-Boot is 2517's (logs 179, 180). Not tried on a real
+  Flipper One; a card made from the image should loop the same way there.
 - **A fix, for the image's U-Boot:** build it with CONFIG_EXPO (and what its menu
   needs), as build 2505's was; or a boot command that does not run itself again when
   the menu fails (`bootflow scan -lb` boots the first entry it finds).
@@ -707,4 +708,51 @@ keeps its row, with the build that fixed it.
   when the menu is not supported it boots the entry from U-Boot's shell (`bootflow
   select`, `bootflow boot`), and after a reboot it stops U-Boot at its start (`s`) to
   do the same, so the rest of the chain is still checked.
-- **Log:** entries 155 and 179.
+- **Log:** entries 155, 179 and 180.
+
+### OS-13: a microphone's volume applied twice
+
+- **What happens:** since build 2529 PipeWire has the Flipper's two microphones as mono
+  sources of their own, with the codec's input gain ("PGA Volume", -12 to +35.25 dB)
+  for their volume. Once that volume is changed (`wpctl set-volume`, a slider), a
+  recording has it twice: from the codec, and again in software. A 440 Hz tone at the
+  internal microphone, against its level at 0 dB:
+
+  | Volume | The gain it stands for | The codec's | From the card (`arecord`) | Through PipeWire (`pw-record`) |
+  | --- | --- | --- | --- | --- |
+  | 0.25 | -0.87 dB | -1.50 dB | -1.50 dB | -2.38 dB |
+  | 0.30 | +3.88 dB | +3.75 dB | +3.75 dB | +7.62 dB |
+  | 0.35 | +7.89 dB | +7.50 dB | +7.50 dB | +15.39 dB |
+  | 0.60 | +21.94 dB | +21.75 dB | +21.8 dB | +41.8 dB |
+  | 1.00 | +35.25 dB | +35.25 dB | +35.2 dB | +55.2 dB |
+
+  - Software's part is 20 dB at most, as much as PipeWire's mixer gives.
+  - A new device starts at 100 %, and until its volume is first changed a recording has
+    the codec's part alone: +35.25 dB. (Build 2522 left the codec at 0 dB.)
+  - It stays so when PipeWire and WirePlumber start again.
+- **Why:** the card's new UCM profile (flipperone-linux-build-scripts be93c812,
+  `overlays/usr/share/alsa/ucm2/Rockchip/flipper-one/HiFi.conf`) splits its stereo
+  capture into two mono devices. Their one channel's position is MONO, and both have
+  `CaptureVolume "PGA Volume"`, a control with a left and a right channel.
+  - PipeWire's mixer code (1.4.2, `spa/plugins/alsa/acp/alsa-mixer.c`,
+    `element_set_volume`) sets such a control for a position it does not have all the
+    same, to the loudest volume asked for, and then reports that position's hardware
+    volume as 0 dB.
+  - `set_volume` (`acp.c`) leaves to software what the hardware did not do: here, all
+    of it. PipeWire's main branch still does the same (21 December 2026).
+- **Tried:** with left and right positions in the profile in place of MONO (the card's
+  channels FL and FR, the internal microphone FL, the headset's FR), recordings at 0.25,
+  0.30 and 0.35 are at -0.88, +3.75 and +7.89 dB. With the profile as it was, twice
+  again.
+- **What of the emulator is in its path:** the codec's gain, in the datasheet's steps
+  of 0.75 dB, as `arecord` has it above. The second one is software's.
+- **Seen on:** Flipper OS build 2529 (PipeWire 1.4.2, WirePlumber 0.5.8), in the
+  emulator. Not tried on a real Flipper One. Build 2522 has no such profile, and its
+  microphone's volume counts once.
+- **A fix, for the profile:** no `CaptureVolume`, and the gain set once by the
+  profile's own sequence (the volume is then software's alone, and the sources stay
+  mono); or left and right positions, as tried, which an application sees as one side
+  of a stereo pair. For PipeWire: report the volume it set.
+- **In the checks:** `linux_check` records at a gain of 0 dB, where software's part is
+  none.
+- **Log:** entry 180.

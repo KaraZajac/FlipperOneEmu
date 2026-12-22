@@ -6212,3 +6212,105 @@ register headers.
        --build N` fetches one again); 2501, 2505 and 2512 stay for the devices made from
        them (`qp`, `app1`, `linux-3500276`: a direct boot takes a build's kernel, and
        the card has that kernel's modules), and 2517 as the build before.
+180. **Flipper OS 2529 and MCU 0.2.0: the headset's mic bias, what a loaded PC did to
+     the USB, the I2C and the charger, the OTP's crash found (FW-08), and a microphone's
+     volume applied twice (OS-13).** Seven nightly builds came after 2522, and Flipper's
+     first release of the MCU firmware since 0.1.0.
+     - **What moved:** MCU 0.2.0 (18 December) is dev-09122026-d3422c98's source, file
+       for file, with a tag; it is on the update server in a folder of its own, as its
+       candidates and Flipper's branch builds are, which `fetch_firmware.py` did not
+       look at: `--build 0.2.0` takes a release's, `--list` names them. 2529's kernel,
+       7.4.0-rc6-g008639948085, differs from 2522's in the emulated parts' drivers only
+       by the headset (below); U-Boot is the same (d799c067). FlipCTL's repository is
+       `flipctl` now, its apps in `flipctl-apps`. The images have no
+       `/flipperone-testing` any more, and a UCM profile for the sound card, "Flipper
+       One NAU8822" (its ALSA id is still NAU8822): below.
+     - **The headset:** since 2529 the jack is a driver of its own
+       (`flipper-one-headset`, an auxiliary device of the sound card) and not an input
+       device of the MCU's: on a plug, which the MCU reports, it turns on the NAU8822's
+       microphone bias, "The MCU senses the headset mic line, biased by the codec". The
+       model had that line biased always. Now the codec drives it (`nau8822_micbias`:
+       R1's MICBIASEN, off at reset; R44's MICBIASV and R58's MICBIASM, 0.9 × 3.3 V at
+       the defaults, by the datasheet), and a headset's microphone records only with it.
+       So with Linux off the MCU sees a plug and no mic, as the smoke test has it now;
+       on 2529 it sees the plug, Linux turns the bias on, and the mic follows 0.8 s
+       later. `linux_check` has a check of it: the plug, the mic, the volume button held
+       and let go, as Linux's input device gives them.
+     - **The microphones' volume, twice (OS-13):** by the new profile PipeWire has the
+       codec's input gain (its PGA) for the microphones' volume, and at 100 %, where it
+       starts, that is +35.25 dB: `linux_check`'s tone clipped. It sets the gain to the
+       codec's default, 0 dB, for its recordings now, and records through PipeWire too.
+       On the way: once the volume is changed, PipeWire gives it twice, by the codec and
+       once more in software (0.3, +3.88 dB, came out at +7.62; 20 dB more at most),
+       since the profile's microphones are mono and the PGA's control is left and right:
+       its mixer code sets the control, then reports 0 dB for the mono channel. With
+       left and right positions in the profile it is given once. docs/FIRMWARE_BUGS.md
+       has it.
+     - **The haptic driver:** the DRV2605L gives an LRA's resonance period (0x22) once
+       it has run: 43 steps, 236 Hz, from the drive time Flipper measured on theirs. The
+       firmware's #358 calibrates by it and logged an error without.
+     - **USB, on a loaded PC:** the PC that ran this had a load of 40 to 80 on its 16
+       threads that day, and the smoke test lost the MCU's USB now and then. Two causes,
+       both the host model's (`usb_host.c`): it gave up for good on the first request
+       without an answer (the firmware takes its new address a little after
+       SET_ADDRESS's status stage, and the host allowed 2 ms), and it sent the first
+       request 10 ms after the bus reset whether the CPU had taken the reset or not; the
+       boot ROM, which had not, lost it, and the host asked for the answer for ever
+       (274,397 times, in the one looked at). Now it allows 10 ms after SET_ADDRESS,
+       waits up to half a second for the CPU while it enumerates, gives a request 5 s,
+       and starts again from a bus reset, four times in all, as Linux's hub driver does.
+     - **The link's I2C, the same:** a host's write to the MCU that came whole before
+       the emulated CPU ran showed it a START and a STOP at once. The firmware's driver
+       takes that for the last transfer's STOP and a new START, and from then on it
+       applied each write when the next one came. The slave's model (`rp2350_i2c.c`)
+       shows a STOP once the CPU has taken the START and the bytes before it, and a
+       START once it has taken the STOP, SCL held meanwhile, 10 ms at the most. Host
+       writes right after the firmware's start: 0 of 4 runs applied before, 9 of 9
+       after.
+     - **The USB PD charger, the same:** it gave the kernel 100 ms for its Request, and
+       hard reset without one. At a load of 28 the kernel took longer, again and again:
+       46 hard resets in a run, and FlipCTL, whose switch to PPS failed meanwhile
+       ("Transport endpoint is not connected"), stayed on a fixed supply. `usb_pd.c`
+       gives 250 ms now, from when the port's chip has had its message read, for which
+       the CPU has 5 s.
+     - **The checks, on a loaded PC:** their limits were in the PC's seconds, and one
+       run's steps took up to 15 times as long. They count the seconds the emulator had
+       now (`smoke_test.pace`): the kernel says for each thread how long it ran and how
+       long it waited for a CPU (`/proc/PID/task/TID/schedstat`; over that run, 4,789
+       and 7,029 s). On an idle PC nothing changes. Also: a kernel message in the middle
+       of a terminal escape hid a command's answer from the console's reader (dw_mmc's
+       "Interrupt latency" warning, 1,133 times in that run), which takes the kernel's
+       messages out before the escapes now; the monitor's listener waits for the laptop
+       to join, however late it starts, and in `wifi_redblue_check` blue listens before
+       red attacks; a tone's frequency is its median period's, which a gap in the sound
+       does not move; and after an rfkill Bluetooth has to stay powered, since
+       `bluetoothctl` shows the controller that left for a moment more. And one boot
+       through U-Boot stopped in systemd's emergency mode: the card showed up later than
+       its 90 s (the launcher's own command line has 300). `linux_check` presses Enter
+       there, as it asks, and the boot goes on; docs/BOOTING.md says so too.
+     - **FW-08, the hang of log 179:** `otp program` had stopped partway once in seven
+       runs, not understood. It is a crash: the boot ROM's OTP code sets the redundancy
+       coprocessor's step counter and checks it after a wait, and another thread's flash
+       write (a setting saved), through the ROM too, sets it meanwhile. With settings
+       saved during the programming 7 of 8 runs crashed; without, 17 of 17 went through.
+       docs/FIRMWARE_BUGS.md has it, and Kara had it reported: flipperone-mcu-firmware's
+       issue 367, the first of these bugs that is. The smoke test lets the firmware's
+       start settle for 4 s before it programs.
+     - **Flipper's open pull requests:** their branch builds through the smoke test:
+       #345 (unified CLI), #348 (the settings' store), #349 (toolchain) and, with the
+       haptic driver's period, #358 pass. #337 (the OTP's layout) refuses the test's
+       block, whose layout it changes: the test follows when it is merged. #141 (USB PD
+       on the MCU, a draft; its runs were stopped before the end) negotiates 20 V with
+       the emulated charger, on the FUSB302's model as it is; what failed until then are
+       the checks that expect 5 V and the old driver's log lines. #278 (approved) fixes
+       FW-03.
+     - **Trying a build while devices run:** `FLIPPERONEEMU_QEMU` names another QEMU
+       binary for the launcher (docs/DEVELOPING.md).
+     - **The checks:** `linux_check` on 2529 and MCU 0.2.0 PASS in 858 s (a first boot,
+       98 checks; its card kept), the smoke test 51 s on each board, `--maskrom` 17 s,
+       `--mcu-update` 504 s, `--uboot` 1,382 s (OS-12 still; one of its boots needed its
+       Enter), `sdr_scene_check` 211 s, the Wi-Fi checks (air 275 s, AP 203, WPA2 225,
+       EAP 359, WPA3 436, portal 229, red and blue 804) and `bt_air_check` 331 s, at
+       loads from 5 to 94: up to 5.5 times as long as log 179's. `--lora` failed at a
+       load of 20 as log 177's did, the bot's ack to a direct message lost on the way:
+       older than 2529, and the next entry's.
