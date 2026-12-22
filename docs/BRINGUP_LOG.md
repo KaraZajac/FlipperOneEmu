@@ -6314,3 +6314,60 @@ register headers.
        loads from 5 to 94: up to 5.5 times as long as log 179's. `--lora` failed at a
        load of 20 as log 177's did, the bot's ack to a direct message lost on the way:
        older than 2529, and the next entry's.
+181. **The LoRa module's lost messages: a register read under QEMU's lock 125,000 times
+     a second (patch 0032), and a radio that waits for its CPU.** `linux_check --lora`
+     had lost an ack or an answer now and then since log 177, put down to a loaded PC. A
+     quiet one did it too: of 24 messages sent one after another on one device, 12 to
+     the channel and 12 direct ones, 4 failed, and a message took 54 s on average (with
+     the radio keeping what comes late, below, already).
+     - **What it was:** in a trace of the SX1262 the module's CPU left a packet it had
+       received for 14 s, for 30 s, once for 48 s. The module's GPIO registers showed
+       its interrupt taken, and FreeRTOS's lists and stacks, read through QEMU's
+       monitor, its main task at work all the while: Meshtastic writes its log to the
+       USB serial port a character at a time, each through a mutex and TinyUSB
+       (`SerialUSB::write` under `log_to_serial`), and FreeRTOS's SMP port reads SIO's
+       CPUID (which core am I) several times in each critical section. The two cores
+       read it 125,000 times a second, 70 % of all their register accesses, each under
+       QEMU's big lock, and waited for that lock 60 to 90 % of a CPU between them.
+     - **The register:** `rp2350_sio.c` reads CPUID with no lock and takes it for the
+       rest. QEMU has a flag for such a region (`memory_region_enable_lockless_io`), but
+       its TCG path did not look at it, and made each access that was not its
+       translation block's last twice over: patch 0032. The main MCU reads the same
+       register.
+     - **The radio (`sx1262.c`):** what came while it was not receiving was lost, though
+       on the device it would have been receiving again in a few milliseconds; here that
+       took a second after each packet sent, and more on a loaded PC. Now it hears a
+       packet whose preamble still has 6 symbols to go, as the chip does. What comes
+       once it was done (TxDone, RxDone, a CAD, a timeout) it keeps until its CPU has it
+       receiving again, 8 packets for up to 30 s, and for a second what comes while it
+       stands by or sleeps, since Meshtastic resets its AGC by a nap now and then. And a
+       packet it received whole after its CPU had read the one before, and before it
+       started the next receive, is handed over again: the firmware clears the
+       interrupts at that start, and with them went one never looked at. What comes
+       while it sends is lost still.
+     - **The mesh (`lora_air.py`):** its nodes wait until the channel is free of a
+       module's packet too, as Meshtastic's look for activity before they send: the
+       bot's answer had gone out over one.
+     - **Its check:** `lora_mesh.py send --answer WORDS` listens until the message is
+       acknowledged and an answer with these words has come, or it is refused;
+       `linux_check --lora` gives it 180 s where it had waited 45 and 50 s whatever
+       came, and sends a direct message again that was refused for want of the bot's
+       key.
+     - **Messages one after another:** with the register read free of the lock 24 of 24,
+       21 s each on average (load 5). With other work beside it (load 8 to 40) 25 of 30,
+       and with the emulator held to 4.5 CPUs (`systemd-run --user --scope -p
+       CPUQuota=450%`: a busy PC without busying one) 22 of 23, the trace of that one
+       showing the packet cleared unread. With that mended, held so and at loads of 14
+       to 42, 21 of 23: the other two the module gave up by itself, its retries over
+       before it came to the acks.
+     - **The charger, again:** at a load of 40 the kernel took over 5 s to read the USB
+       PD charger's capabilities. `usb_pd.c` gives 15 s for that now, and a second for
+       the Request after it; and `linux_check` counts the hard resets of a standing PPS
+       contract alone, which are the ones FlipCTL's asking again every 5 s is to
+       prevent. Its SDR read asks for 100 packets in 3 s, not a million samples: how
+       many come, the PC decides.
+     - **The checks:** `linux_check` 964 s (from the kept card, 98 checks), the smoke
+       test 72 s on f2 and 80 s on f1 at a load of 20, `--lora` 225 s: PASS. Before the
+       packet cleared unread was handed over again `--lora` had passed four times in
+       four, two of them held to 5 CPUs and to 3.5 (428 and 502 s), where it had failed
+       both times it was tried without the register's change.
