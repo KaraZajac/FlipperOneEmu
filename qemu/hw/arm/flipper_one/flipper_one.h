@@ -288,6 +288,8 @@ void iqs7211e_touch(struct I2CSlave *dev, bool touching, int x, int y, int p);
  * connects with it); whether a device is plugged in there, VBUS or not; and
  * what is plugged in or pulled out, as it happens */
 #define TYPE_SL6341 "sl6341"
+/* ... and a GPIO module's hub, a Microchip USB2514B, the same way */
+#define TYPE_USB2514B "usb2514b"
 struct USBDevice;
 void sl6341_vbus(struct USBDevice *dev, int port, bool on);
 bool sl6341_plugged(struct USBDevice *dev, int port);

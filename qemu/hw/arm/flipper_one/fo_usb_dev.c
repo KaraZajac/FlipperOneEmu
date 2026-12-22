@@ -25,8 +25,9 @@
  *
  * It drives the controller a transaction at a time, on a timer of the
  * virtual clock, with usb_host.c's rules: nothing while the chip's CPU has
- * events still to take (10 ms at most), a transaction about every 20 us
- * otherwise, a NAKed one again after 50 us, and an IN endpoint that has
+ * events still to take (10 ms at most), a transaction for as long as it takes
+ * on the wire otherwise (usb_wire.c: a packet of 64 bytes, 52 us; 1.2 MB/s at
+ * the most), a NAKed one again after 50 us, and an IN endpoint that has
  * nothing looked at less and less often, down to every 2 ms, until the
  * host sends something or the endpoint gives something again. The device
  * is on the bus while its firmware pulls D+ up (fo_usb_dev_pullup()).
@@ -45,10 +46,11 @@
 #include "hw/usb/usb.h"
 #include "flipper_one.h"
 #include "fo_usb.h"
+#include "usb_wire.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(FoUsbDev, FO_USB_DEV)
 
-#define STEP_NS         20000           /* after a transaction taken */
+#define STEP_NS         20000           /* after a transaction, at least */
 #define NAK_NS          50000           /* a NAKed one again */
 #define IDLE_MAX_NS     2000000         /* an IN endpoint with nothing */
 #define PATIENCE_NS     10000000        /* the most it waits for the CPU */
@@ -77,6 +79,7 @@ struct FoUsbDev {
     uint8_t mps0;
     QTAILQ_HEAD(, FoUsbXfer) xfers;
     int64_t waiting;            /* since when the CPU has had events */
+    unsigned carried;           /* the last transaction's data, bytes */
     uint8_t conf[CONF_MAX];     /* the configuration descriptor, as read */
     uint32_t conf_len;
 };
@@ -224,6 +227,7 @@ static bool ctl_step(FoUsbDev *d, FoUsbXfer *x, FoUsbResult *r)
     int len = 0;
     uint32_t n;
 
+    d->carried = 8;                             /* (a SETUP's) */
     switch (x->stage) {
     case C_SETUP:
         *r = d->ops->setup(d->opaque, d->addr, x->setup);
@@ -234,6 +238,7 @@ static bool ctl_step(FoUsbDev *d, FoUsbXfer *x, FoUsbResult *r)
     case C_DATA:
         if (x->in) {
             *r = d->ops->in(d->opaque, d->addr, 0, buf, &len);
+            d->carried = len;
             if (*r == FO_USB_ACK) {
                 n = MIN((uint32_t)len, x->len - x->done);
                 memcpy(x->data + x->done, buf, n);
@@ -244,6 +249,7 @@ static bool ctl_step(FoUsbDev *d, FoUsbXfer *x, FoUsbResult *r)
             }
         } else {
             n = MIN((uint32_t)d->mps0, x->len - x->done);
+            d->carried = n;
             *r = d->ops->out(d->opaque, d->addr, 0, x->data + x->done, n);
             if (*r == FO_USB_ACK) {
                 x->done += n;
@@ -291,6 +297,7 @@ static bool data_step(FoUsbDev *d, FoUsbXfer *x, FoUsbResult *r)
     mps = MIN(mps, FO_USB_MAX_PACKET);
     if (x->in) {
         *r = d->ops->in(d->opaque, d->addr, x->ep, buf, &len);
+        d->carried = len;
         if (*r == FO_USB_ACK) {
             n = MIN((uint32_t)len, (uint32_t)p->iov.size - x->done);
             usb_packet_copy(p, buf, n);
@@ -302,6 +309,7 @@ static bool data_step(FoUsbDev *d, FoUsbXfer *x, FoUsbResult *r)
         }
     } else {
         n = MIN(mps, (uint32_t)p->iov.size - x->done);
+        d->carried = n;
         iov_to_buf(p->iov.iov, p->iov.niov, x->done, buf, n);
         *r = d->ops->out(d->opaque, d->addr, x->ep, buf, n);
         if (*r == FO_USB_ACK) {
@@ -325,7 +333,7 @@ static bool data_step(FoUsbDev *d, FoUsbXfer *x, FoUsbResult *r)
 static void dev_step(void *opaque)
 {
     FoUsbDev *d = opaque;
-    int64_t now = now_ns(), next = INT64_MAX;
+    int64_t now = now_ns(), next = INT64_MAX, step = STEP_NS;
     bool ctl_seen = false;
     FoUsbXfer *x, *pick = NULL;
     FoUsbResult r = FO_USB_NAK;
@@ -359,10 +367,17 @@ static void dev_step(void *opaque)
     if (pick) {
         bool ep0 = !pick->ep, in = pick->in;
 
-        if (!(ep0 ? ctl_step(d, pick, &r) : data_step(d, pick, &r))) {
+        bool over = ep0 ? ctl_step(d, pick, &r) : data_step(d, pick, &r);
+
+        if (r == FO_USB_ACK) {                  /* (its time on the wire) */
+            step = MAX(step, usb_wire_full_ns(d->carried));
+            step = MAX(step, usb_wire_split(USB_DEVICE(d), now,
+                                            d->carried) - now);
+        }
+        if (!over) {
             if (r == FO_USB_ACK) {
                 pick->backoff = NAK_NS;
-                pick->due = now + STEP_NS;
+                pick->due = now + step;
             } else {                            /* (NAKed) */
                 pick->due = now + pick->backoff;
                 if (in && !ep0) {
@@ -377,7 +392,7 @@ static void dev_step(void *opaque)
         if (r == FO_USB_ACK && !in) {
             ins_wake(d, now);
         }
-        next = now + STEP_NS;
+        next = now + step;
     }
     if (!QTAILQ_EMPTY(&d->xfers)) {
         int64_t first = INT64_MAX;
@@ -385,7 +400,7 @@ static void dev_step(void *opaque)
         QTAILQ_FOREACH(x, &d->xfers, next) {
             first = MIN(first, x->due);
         }
-        dev_kick(d, MAX(MIN(next, first), now + STEP_NS));
+        dev_kick(d, MAX(MIN(next, first), now + step));
     }
 }
 

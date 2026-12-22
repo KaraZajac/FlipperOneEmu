@@ -26,6 +26,12 @@
  * IDs is not the chip's, which is not published: no strings, its
  * bcdDevice 1.00, its delays.
  *
+ * A GPIO module's hub (gpio_module.c) is here too, the same USB 2.0 hub by
+ * another maker: a Microchip USB2514B, 0424:2514, four ports with a
+ * transaction translator each, which Linux turns on (its interface's other
+ * setting). As with the SL6341, a port's device is there while the port's
+ * VBUS is: for a device whose supply the module switches.
+ *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -113,6 +119,7 @@ typedef struct Sl6341Port {
 typedef struct Sl6341State {
     USBDevice dev;
     bool super;                 /* the SuperSpeed hub, else the USB 2.0 one */
+    bool module;                /* a GPIO module's: a USB2514B */
     USBEndpoint *intr;
     Sl6341Port ports[NPORTS];
     void (*plug)(void *opaque, USBDevice *hub, int port, bool in);
@@ -154,6 +161,28 @@ static const USBDescIface iface_ss = {
     } },
 };
 
+/* a translator a port: one for all of them until Linux picks the other
+ * setting */
+static const USBDescIface iface_mtt[] = {
+    {
+        .bInterfaceNumber = 0, .bNumEndpoints = 1,
+        .bInterfaceClass = USB_CLASS_HUB, .bInterfaceProtocol = 1,
+        .eps = (USBDescEndpoint[]) { {
+            .bEndpointAddress = USB_DIR_IN | 1,
+            .bmAttributes = USB_ENDPOINT_XFER_INT,
+            .wMaxPacketSize = 1, .bInterval = 12,
+        } },
+    }, {
+        .bInterfaceNumber = 0, .bAlternateSetting = 1, .bNumEndpoints = 1,
+        .bInterfaceClass = USB_CLASS_HUB, .bInterfaceProtocol = 2,
+        .eps = (USBDescEndpoint[]) { {
+            .bEndpointAddress = USB_DIR_IN | 1,
+            .bmAttributes = USB_ENDPOINT_XFER_INT,
+            .wMaxPacketSize = 1, .bInterval = 12,
+        } },
+    },
+};
+
 #define HUB_CONF(ifp) (USBDescConfig[]) { {                             \
         .bNumInterfaces = 1, .bConfigurationValue = 1,                  \
         .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_SELFPOWER |       \
@@ -179,6 +208,32 @@ static const USBDescDevice dev_ss = {
     .bDeviceProtocol = 3,
     .bMaxPacketSize0 = 9, .bNumConfigurations = 1,
     .confs = HUB_CONF(&iface_ss),
+};
+
+/* (the USB2514B's, as its straps leave it: self-powered) */
+static const USBDescDevice dev_mtt = {
+    .bcdUSB = 0x0200, .bDeviceClass = USB_CLASS_HUB,
+    .bDeviceProtocol = 2,
+    .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
+    .confs = (USBDescConfig[]) { {
+        .bNumInterfaces = 1, .bConfigurationValue = 1,
+        .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_SELFPOWER |
+                        USB_CFG_ATT_WAKEUP,
+        .bMaxPower = 1,
+        .nif = 2, .ifs = iface_mtt,
+    } },
+};
+
+static const USBDescDevice dev_mtt_fs = {
+    .bcdUSB = 0x0200, .bDeviceClass = USB_CLASS_HUB,
+    .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
+    .confs = HUB_CONF(&iface_fs),
+};
+
+static const USBDesc desc_module = {
+    .id = { .idVendor = 0x0424, .idProduct = 0x2514, .bcdDevice = 0x0bb3 },
+    .full = &dev_mtt_fs,
+    .high = &dev_mtt,
 };
 
 static const USBDesc desc_usb2 = {
@@ -389,6 +444,14 @@ static int hub_descriptor(Sl6341State *s, uint8_t *d)
 
         memcpy(d, ss, sizeof(ss));
         return sizeof(ss);
+    } else if (s->module) {
+        /* (any port's device can go; its ports are good after 100 ms) */
+        static const uint8_t hs[9] = {
+            9, 0x29, NPORTS, 0x09, 0x00, 50, 1, 0x00, 0xff,
+        };
+
+        memcpy(d, hs, sizeof(hs));
+        return sizeof(hs);
     } else {
         static const uint8_t hs[9] = {
             9, 0x29, NPORTS, 0x09, 0x00, 10, 0, 0x02, 0xff,
@@ -587,13 +650,14 @@ static void sl6341_realize(USBDevice *dev, Error **errp)
 {
     Sl6341State *s = SL6341(dev);
 
-    dev->usb_desc = s->super ? &desc_usb3 : &desc_usb2;
+    dev->usb_desc = s->module ? &desc_module :
+                    s->super ? &desc_usb3 : &desc_usb2;
     usb_desc_init(dev);
     s->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
     for (int k = 0; k < NPORTS; k++) {
         /* (the USB 2.0 hub's port 1, the GPIO header's, after the others:
          * a device given no port goes to the first free) */
-        int i = s->super ? k : (k + 1) % NPORTS;
+        int i = s->super || s->module ? k : (k + 1) % NPORTS;
 
         if (!PORT_WIRED(i + 1)) {
             continue;           /* (nothing can be plugged in there) */
@@ -685,9 +749,33 @@ static const TypeInfo sl6341_info = {
     .class_init = sl6341_class_init,
 };
 
+static void usb2514b_instance_init(Object *obj)
+{
+    SL6341(obj)->module = true;
+}
+
+static void usb2514b_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
+
+    uc->product_desc = "Microchip USB2514B USB 2.0 hub";
+    uc->usb_desc = &desc_module;
+    dc->desc = "a USB 2.0 hub, four ports, as a GPIO module has one";
+}
+
+static const TypeInfo usb2514b_info = {
+    .name = TYPE_USB2514B,
+    .parent = TYPE_SL6341,
+    .instance_size = sizeof(Sl6341State),
+    .instance_init = usb2514b_instance_init,
+    .class_init = usb2514b_class_init,
+};
+
 static void sl6341_register_types(void)
 {
     type_register_static(&sl6341_info);
+    type_register_static(&usb2514b_info);
 }
 
 type_init(sl6341_register_types)

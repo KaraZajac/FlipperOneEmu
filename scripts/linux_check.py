@@ -166,6 +166,15 @@ implicit ack) and whose bot answers, and the answer reaches Flipper OS; and a te
 the bot alone, which Meshtastic sends with PKI only (X25519, AES-256-CCM: the nodes'
 keys from their node info), gets the bot's ack, and its answer.
 
+With --module it checks a module of one's own there instead (`run --module
+examples/module-hub.json`, from the kept card; needs passt and
+scripts/fetch_module.py's MicroPython): a USB hub at 1-1.1, and behind it an RP2350
+with MicroPython, whose prompt has its pins, its ADC and the power monitor on its
+I2C; a u-blox receiver; and a HackRF Pro and a Proxmark 5 that come to USB when the
+RP2350 switches their supplies on, and go when it is reset. scripts/module_usb.py
+(sent in over port 1's network) talks to each, then to all of them at once: the
+HackRF at 10 MSps, the Proxmark's own speed test, 25 GNSS solutions a second.
+
 With --maskrom it checks the RK3576's boot ROM in its USB download instead,
 on a blank device (`run --uboot`, `--usbip`): the boot ROM finds nothing to
 boot on the UFS's boot LU or the card, and waits in its MaskROM; a computer
@@ -3159,6 +3168,117 @@ def loader_checks(check, d, port, rock, enumerated):
           wait_text(qlog, r"the RK3576 starts", 10, mark), out)
 
 
+def module_checks(check, d):
+    """a module of one's own on the GPIO header (run --module, with
+    examples/module-hub.json): a hub, an RP2350 with MicroPython on it, a
+    u-blox receiver, and a HackRF Pro and a Proxmark 5 whose supplies the
+    RP2350 switches; Flipper OS talks to them with scripts/module_usb.py,
+    sent in through passt's gateway"""
+    linux, qlog = d / "linux.log", d / "qemu.log"
+    if not check("Flipper OS reaches its login",
+                 wait_text(linux, r"login:", 1200)):
+        return None
+    con = Console(d / "linux.sock")
+    if not check("its console answers", con.ready(300)):
+        return con
+    server = serve({"module_usb.py": ROOT / "scripts" / "module_usb.py"})
+    usb = "sudo python3 /tmp/module_usb.py"
+    got = con.run(
+        "G=$(ip route | awk '/default/{print $3; exit}'); curl -sS -o "
+        f"/tmp/module_usb.py http://$G:{server.server_address[1]}/"
+        "module_usb.py && for i in $(seq 60); do ls /dev/serial/by-id 2>"
+        "/dev/null | grep -q MicroPython && break; sleep 1; done; "
+        f"{usb} list | grep '^1-1.1'", 200) or []
+    server.shutdown()
+    hub = ["1-1.1 0424:2514 480",
+           "1-1.1.1 2e8a:0005 12 Board in FS mode",
+           "1-1.1.2 1546:01a9 12 u-blox GNSS receiver"]
+    check("a module's hub on the GPIO header's USB (a USB2514B at 1-1.1, "
+          "high speed), its RP2350 with MicroPython and its u-blox receiver "
+          "behind it (full speed); the HackRF and the Proxmark, whose "
+          "supplies are off, not there", [x.strip() for x in got] == hub,
+          str(got))
+
+    def python(*lines):
+        quoted = " ".join("'" + x + "'" for x in lines)
+        return [x.removeprefix("python ") for x in
+                con.run(f"{usb} python {quoted}", 120) or []]
+    ina = ("i = I2C(0, scl=Pin(1), sda=Pin(0)); print([(int.from_bytes("
+           "i.readfrom_mem(65, r, 2), \"big\") >> 3) * 40 // s for r, s in "
+           "((1, 20), (3, 50), (5, 50))])")
+    got = python("from machine import Pin, ADC, I2C",
+                 "print(Pin(5, Pin.IN).value(), ADC(0).read_u16() * 3300 // "
+                 "65535, ADC(4).read_u16() * 3300 // 65535)", ina)
+    check("... MicroPython's prompt on its port: the board's strap on GP5, "
+          "2.5 V on its first ADC input, an RP2350A's temperature sensor on "
+          "the fifth; the INA3221 on its I2C0: 122 mA in all, none to the "
+          "radios", got[:1] == ["1 2500 705"] and got[1:] == ["[122, 0, 0]"],
+          str(got))
+    on = "a = Pin(2, Pin.OUT, value=1); b = Pin(3, Pin.OUT, value=1)"
+    seen = "for i in $(seq 40); do [ $(" + usb + " list | grep -c " \
+        "'^1-1.1.[34] ') = {} ] && break; sleep 0.5; done; " + usb + \
+        " list | grep '^1-1.1.[34] '"
+    python(on)
+    got = con.run(seen.format(2), 120) or []
+    now = python(ina)
+    check("... its GP2 and GP3 up: the HackRF Pro there (1d50:6089, high "
+          "speed) and the Proxmark (9ac4:4b8f), 260 and 150 mA of 532",
+          got == ["1-1.1.3 1d50:6089 480 HackRF Pro",
+                  "1-1.1.4 9ac4:4b8f 12 proxmark3"] and
+          now == ["[532, 260, 150]"], str(got + now))
+    got = con.run(f"{usb} hackrf --rate 2 --freq 100 --seconds 1.5 --at 100 "
+                  "--at -400", 120) or []
+    levels = [float(x.split()[3]) for x in got
+              if x.startswith("hackrf level")]
+    check("... the HackRF receives at 2 MSps, 100 MHz: the scene's broadcast "
+          "station 100 kHz up, nothing 400 kHz down",
+          got[:1] == ["hackrf 2026.01.3 5"] and len(levels) == 2 and
+          -45 < levels[0] < -5 and levels[1] < levels[0] - 25, str(got))
+    got = con.run(f"{usb} proxmark --seconds 1; {usb} gnss --seconds 2.5",
+                  120) or []
+    text = "\n".join(got)
+    speed = re.search(r"^proxmark speed (\d+)$", text, re.M)
+    check("... the Proxmark answers its client's frames (a ping; its own "
+          "speed test: more than 50 kB/s; the NTAG on its antenna), the "
+          "GNSS receiver has its fix where --gnss put it, from 32 "
+          "satellites (NMEA; UBX-NAV-SAT)",
+          speed is not None and int(speed.group(1)) > 50000 and
+          "proxmark tag 04689571fa5c64" in got and
+          re.search(r"^gnss \d+ \d+ 1 5231\.20000N 01324\.30000E$", text,
+                    re.M) is not None and "gnss sky 32 32" in got, str(got))
+    mark = len(text_of(qlog))
+    got = con.run(f"{usb} all --rate 10 --hz 25 --seconds 4", 180) or []
+    text = "\n".join(got)
+    rx = re.search(r"^hackrf rx 10 100 ([\d.]+) ([\d.]+) ([\d.]+)$", text,
+                   re.M)
+    speed = re.search(r"^proxmark speed (\d+)$", text, re.M)
+    nav = re.search(r"^gnss (\d+) (\d+) 1 ", text, re.M)
+    check("... and all three at once: 10 MSps from the HackRF, the "
+          "Proxmark's speed test, 25 solutions a second",
+          rx is not None and float(rx.group(1)) > 5 and speed is not None and
+          nav is not None and int(nav.group(1)) > 400 and
+          wait_text(qlog, r"hackrf: received .* at 10 MSps", 5, mark),
+          str(got))
+    if rx and speed and nav:
+        said = re.findall(r"hackrf: received (.*)", text_of(qlog)[mark:])
+        print(f"      (the HackRF {rx.group(3)} MB/s of 20, the Proxmark "
+              f"{int(speed.group(1)) / 1e3:.0f} kB/s, the receiver "
+              f"{int(nav.group(2)) / 4e3:.0f} kB/s; {said[-1:]})")
+    up = guest_uptime(con)
+    con.run(f"{usb} python 'import machine; machine.reset()' > /dev/null 2>&1"
+            " & sleep 1; " + seen.format(0) + "; kill %1 2>/dev/null; for i in "
+            "$(seq 60); do ls /dev/serial/by-id | grep -q MicroPython && "
+            "break; sleep 0.5; done", 120)
+    got = con.run(f"{usb} list | grep '^1-1.1'", 60) or []
+    later = guest_uptime(con)
+    check("... its RP2350 reset (machine.reset()): its pins let go, so both "
+          "radios lose their supply; MicroPython back on USB, Linux up all "
+          "along", [x.strip() for x in got if x.startswith("1-1.1")] == hub
+          and up is not None and later is not None and later[0] > up[0],
+          str(got))
+    return con
+
+
 def log_checks(check, d):
     k = text_of(d / "linux.log")
     bad = re.findall(r"Oops|Kernel panic|BUG: |Unable to handle kernel|"
@@ -3195,6 +3315,11 @@ def main():
                     help="the LoRa module on the GPIO header instead (run "
                     "--lora: Meshtastic's firmware, scripts/fetch_lora.py), "
                     "from the kept card (needs passt)")
+    ap.add_argument("--module", action="store_true",
+                    help="a module of one's own on the GPIO header instead "
+                    "(run --module examples/module-hub.json, MicroPython on "
+                    "its RP2350: scripts/fetch_module.py), from the kept "
+                    "card (needs passt)")
     ap.add_argument("--maskrom", action="store_true",
                     help="a blank device's boot ROM in its USB download "
                     "instead (run --uboot, the maskrom protocol over USB/IP)")
@@ -3227,9 +3352,14 @@ def main():
     if d.exists():
         sys.exit(f"{d} is there already")
     first_boot = args.fresh or not template_ok()
-    if (args.uboot or args.mcu_update or args.lora) and first_boot:
-        sys.exit("--uboot, --mcu-update, --lora: from a kept card (run the "
-                 "check without them first)")
+    if (args.uboot or args.mcu_update or args.lora or args.module) and \
+            first_boot:
+        sys.exit("--uboot, --mcu-update, --lora, --module: from a kept card "
+                 "(run the check without them first)")
+    if args.module and not list((ROOT / "firmware" / "module").glob(
+            "micropython-*.uf2")):
+        sys.exit("--module: no firmware for the module: run "
+                 "scripts/fetch_module.py")
     if args.lora and not list((ROOT / "firmware" / "lora").glob(
             "meshtastic-pico2-*.uf2")):
         sys.exit("--lora: no firmware for the module: run "
@@ -3253,15 +3383,19 @@ def main():
     # goes to the device's audio.wav.
     mic_wav(d / "mic.wav")
     mask = ["--kernel-args", "systemd.mask=serial-getty@flipserial0.service"]
-    if (args.mcu_update or args.lora) and not net:
-        sys.exit("--mcu-update, --lora: Flipper OS fetches over the "
-                 "network: passt is needed")
+    if (args.mcu_update or args.lora or args.module) and not net:
+        sys.exit("--mcu-update, --lora, --module: Flipper OS fetches over "
+                 "the network: passt is needed")
     port = st.free_port()
     run = [sys.executable, str(st.LAUNCHER), "run", "-n", name, "--detach",
            "--linux"] + (["--uboot", "--usbip", str(port), "--modem"]
                          if args.uboot else
                          mask + ["--net"] if args.mcu_update else
-                         mask + ["--net", "--lora"] if args.lora else mask + [
+                         mask + ["--net", "--lora"] if args.lora else
+                         mask + ["--net", "--gnss", "52.52,13.405,34",
+                                 "--module", str(ROOT / "examples" /
+                                                 "module-hub.json")]
+                         if args.module else mask + [
            "--audio", str(d / "audio.wav"), "--mic", str(d / "mic.wav"),
            "--speaker", str(d / "speaker.sbc"), "--ufs-factory",
            "--nvme", "--hdmi", "--lan"] +
@@ -3295,7 +3429,8 @@ def main():
         air = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts" / "lora_air.py"), "-n", name],
             stdout=open(d / "air.log", "w"), stderr=subprocess.STDOUT)
-    elif not args.uboot and not args.maskrom:   # (port 2's other end)
+    elif not (args.uboot or args.maskrom or args.module):
+        # (port 2's other end)
         lan_host = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts" / "lan_host.py"), "-n", name],
             stdout=open(d / "lan.log", "w"), stderr=subprocess.STDOUT)
@@ -3314,6 +3449,8 @@ def main():
             mcu_update_checks(check, d, out, port, fw)
         elif args.lora:
             lora_checks(check, d)
+        elif args.module:
+            module_checks(check, d)
         else:
             checks(check, d, out, first_boot, off, net)
         log_checks(check, d)

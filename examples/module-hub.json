@@ -1,0 +1,21 @@
+{
+ "hub": true,
+ "draw": 80,
+ "ports": [
+  {"device": "mcu", "draw": 20},
+  {"device": "gnss", "draw": 22},
+  {"device": "hackrf", "power": 2, "reset": 4, "draw": 260},
+  {"device": "proxmark", "power": 3, "draw": 150}
+ ],
+ "mcu": {
+  "package": "a",
+  "pins": {"5": 1},
+  "adc": {"0": 2500, "1": 0, "2": 0, "3": 0},
+  "i2c": [
+   {"device": "ina3221", "bus": 0, "address": 65,
+    "channels": [{"port": 0, "shunt": 20000},
+                 {"port": 3, "shunt": 50000},
+                 {"port": 4, "shunt": 50000}]}
+  ]
+ }
+}
