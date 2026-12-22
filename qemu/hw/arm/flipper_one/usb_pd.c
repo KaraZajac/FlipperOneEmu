@@ -37,11 +37,11 @@
  * own packets; one gone unacknowledged (but its capabilities, as above)
  * ends in a hard reset. A message takes its time on CC (300 kbit/s), and an
  * answer comes 2 ms after what it answers. While it waits for a Request
- * after its capabilities it gives the sink 250 ms: tSenderResponse's 24 to
- * 30 ms relaxed, as Linux's TCPM relaxes its own to 60 ms, for a kernel the
- * emulator may run slower than the clock it keeps. They count from when the
- * port's CPU has read the capabilities out of the port's chip, for up to
- * 5 s: on a PC with more to run than CPUs that alone can take longer.
+ * after its capabilities it gives the sink a second: tSenderResponse's 24
+ * to 30 ms relaxed, as Linux's TCPM relaxes its own to 60 ms, for a kernel
+ * the emulator may run slower than the clock it keeps. It counts from when
+ * the port's CPU has read the capabilities out of the port's chip, for up
+ * to 15 s: on a PC with more to run than CPUs that alone has taken 5.
  *
  * Its output goes to the board (@vbus: the voltage, and the most current it
  * gives), and what it does to @report as text: "offer TEXT", "contract
@@ -64,8 +64,8 @@
 #define T_FIRST_CAPS    (150 * MS)      /* VBUS up to the first capabilities */
 #define T_SEND_CAPS     (150 * MS)      /* tTypeCSendSourceCap */
 #define N_CAPS          50              /* nCapsCount */
-#define T_SENDER_RESPONSE (250 * MS)    /* (relaxed: above) */
-#define T_UNREAD        (5000 * MS)     /* (the capabilities, by the CPU) */
+#define T_SENDER_RESPONSE (1000 * MS)   /* (relaxed: above) */
+#define T_UNREAD        (15000 * MS)    /* (the capabilities, by the CPU) */
 #define T_ANSWER        (2 * MS)
 #define T_SRC_TRANSITION (25 * MS)
 #define T_SLEW_PER_V    (10 * MS)

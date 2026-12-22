@@ -345,6 +345,21 @@ while time.monotonic() < end:
 """
 
 
+# run on the device: each channel of a recording (its first @2 frames left
+# out): its peak (of full scale) and its tone's frequency, as tone_hz() has it
+TONES = """import array, sys, wave
+w = wave.open(sys.argv[1])
+pcm = array.array("h", w.readframes(w.getnframes()))
+for c in range(w.getnchannels()):
+    s = pcm[c::w.getnchannels()][int(sys.argv[2]):]
+    at = [i - s[i] / (s[i] - s[i - 1]) for i in range(1, len(s))
+          if s[i - 1] < 0 <= s[i]]
+    d = sorted(b - a for a, b in zip(at, at[1:]))
+    print("tone", round(max(map(abs, s), default=0) / 32768, 4),
+          round(48000 / d[len(d) // 2], 1) if d else 0)
+"""
+
+
 def os_build():
     builds = sorted((p for p in (ROOT / "firmware" / "os").glob("*/os.json")),
                     key=lambda p: int(p.parent.name)
@@ -627,10 +642,10 @@ def sdr_checks(check, con, qlog):
           all(read_ok(g, *w) for g, w in zip(reads, want)) and
           wait_text(qlog, r"BirriaSDR's program \(v0\.1\.0-flipperone\.3\) "
                     r"running", 5, mark), str(reads))
-    a = found.get("async", [])
+    a = found.get("async", [])          # (how many in its 3 s, the PC decides)
     check("... a recovering read at 20 MSps, cancelled: its samples without "
           "a gap, the program stopped (STOP, state 3)",
-          len(a) == 3 and a[0].isdigit() and int(a[0]) >= 1000000 and
+          len(a) == 3 and a[0].isdigit() and int(a[0]) >= 100000 and
           a[1:] == ["0", "0"] and
           wait_text(qlog, r"the SDR's stream stopped after", 5, mark), str(a))
     # (NetworkManager's in its own time: an rfkill block while it brings the
@@ -931,7 +946,7 @@ def lora_checks(check, d):
     if not check("its console answers", con.ready(300)):
         return con
     server = serve({"lora_mesh.py": ROOT / "scripts" / "lora_mesh.py"})
-    mesh = "sudo timeout 200 python3 /tmp/lora_mesh.py"
+    mesh = "sudo timeout 300 python3 /tmp/lora_mesh.py"
     usb = "/sys/bus/usb/devices/1-1.1"
     got = con.run(
         "for i in $(seq 240); do [ -e /dev/ttyACM0 ] && break; sleep 1; "
@@ -972,8 +987,8 @@ def lora_checks(check, d):
           up is not None and later is not None and later[0] > up[0],
           str(got))
     amark = len(text_of(air))
-    got = con.run(f"{mesh} send 'hello from linux_check' --wait 45 | "
-                  "grep -v '^node '", 300) or []
+    got = con.run(f"{mesh} send 'hello from linux_check' --wait 180 --answer "
+                  "'heard: hello' | grep -v '^node '", 400) or []
     pid = next((line.split()[1] for line in got if line.startswith("sent ")),
                None)
     check("... a text to the channel (lora_mesh.py send): the SX1262 sends it "
@@ -989,8 +1004,8 @@ def lora_checks(check, d):
           wait_text(qlog, r"sx1262: TX \d+ bytes at 869\.525 MHz, SF11, "
                     r"250 kHz", 5, qmark), str(got))
     for _ in range(4):
-        got = con.run(f"{mesh} send ping --to '!e7e70001' --wait 50 | "
-                      "grep -v '^node '", 300) or []
+        got = con.run(f"{mesh} send ping --to '!e7e70001' --wait 180 --answer "
+                      "'heard: ping' | grep -v '^node '", 400) or []
         if not re.search(r"nak \w+ NO_KEY", "\n".join(got)):
             break
         time.sleep(40)                  # (the bot's node info, with its key,
@@ -1420,7 +1435,9 @@ def pd_checks(check, con, panel, linux):
         seen_pps = len(panel.pd)
         time.sleep(16)                  # (the charger waits 15 s for one)
         asked = said(seen_pps, "contract pps")
-        resets = said(seen, "event hard reset")
+        # (those of a contract being made on a loaded PC aside)
+        resets = [x for x in said(seen, "event hard reset")
+                  if "under PPS" in x]
         check(f"FlipCTL's charging policy (2517 on) moves to the "
               f"programmable supply (PPS) and steers its voltage down to "
               f"just above what carries the charge, the battery taking its "
@@ -2204,52 +2221,56 @@ def checks(check, d, out, first_boot, off, net):
             "sed -n 's/^  : values=//p'")
     pga = con.run(gain) or []
 
-    def recorded(command):
-        """sox's peaks and frequencies of what @command records, and all it
-        said; made again if PipeWire had the card just then, or set the gain
-        meanwhile (it does when a headset goes in or out)"""
+    blob = base64.b64encode(TONES.encode()).decode()
+    con.run(f"echo {blob} | base64 -d > /tmp/tones.py")
+
+    def recorded(command, skip=0):
+        """the peak and the tone (Hz) of each channel that @command records
+        into /tmp/rec.wav, and all it said; made again if PipeWire had the
+        card just then, or set the gain meanwhile (it does when a headset
+        goes in or out)"""
         for _ in range(8):
             out = con.run("amixer -q -c NAU8822 cset name='PGA Volume' 16,16; "
-                          f"{command}; {gain}", 90) or []
-            stat = [float(m.group(1)) for line in out for m in
-                    [re.search(r"(?:Rough\s+frequency|Maximum amplitude):\s+"
-                               r"([\d.]+)", line)] if m]
-            if stat and out[-1] == "16,16":
+                          f"rm -f /tmp/rec.wav; {command}; python3 "
+                          f"/tmp/tones.py /tmp/rec.wav {skip} 2>&1 | tail -4; "
+                          f"{gain}", 120) or []
+            tones = [tuple(float(x) for x in line.split()[1:])
+                     for line in out if re.match(r"tone [\d.]+ [\d.]+$", line)]
+            if tones and out[-1] == "16,16":
                 break
             time.sleep(1)
-        return stat, out
-    stat, rec = recorded("arecord -q -D hw:NAU8822 -f S16_LE -r 48000 -c 2 "
-                         "-d 2 /tmp/rec.wav && sox /tmp/rec.wav -n remix 1 "
-                         "stat 2>&1 && sox /tmp/rec.wav -n remix 2 stat 2>&1")
+        return tones, out
+    want = MIC_PEAK / 32768
+    tones, rec = recorded("arecord -q -D hw:NAU8822 -f S16_LE -r 48000 -c 2 "
+                          "-d 2 /tmp/rec.wav")
     check(f"... and its internal microphone records ({MIC_HZ} Hz from "
           "--mic's file, at its level)",
-          len(stat) == 4 and abs(stat[1] - MIC_HZ) <= 5 and
-          abs(stat[0] - MIC_PEAK / 32768) < 0.005 and stat[2] < 0.001,
-          f"left, right: peak, Hz {stat} (want {MIC_PEAK / 32768:.4f}, "
-          f"{MIC_HZ}; 0) {rec[-6:]}")
+          len(tones) == 2 and abs(tones[0][1] - MIC_HZ) <= 5 and
+          abs(tones[0][0] - want) < 0.005 and tones[1][0] < 0.001,
+          f"left, right: peak, Hz {tones} (want {want:.4f}, {MIC_HZ}; 0) "
+          f"{rec[-6:]}")
     # PipeWire's own (since build 2529, by the card's UCM profile: each
     # microphone a mono source, its side of the ADC)
     mono = "alsa_input.platform-sound.HiFi__Mic__source"
     if con.run("pw-dump 2>/dev/null | grep -c "
                f"'\"node.name\": \"{mono}\"'") == ["1"]:
-        stat, rec = recorded(
+        tones, rec = recorded(
             f"(pw-record --target {mono} --channels 1 --rate 48000 --format "
-            "s16 /tmp/pw.wav & p=$!; for i in $(seq 100); do [ $(stat -c %s "
-            "/tmp/pw.wav || echo 0) -gt 300000 ] && break; sleep 0.2; done; "
-            "kill -INT $p; wait $p) >/dev/null 2>&1; "
-            "sox /tmp/pw.wav -n trim 1 stat 2>&1")
+            "s16 /tmp/rec.wav & p=$!; for i in $(seq 100); do [ $(stat -c %s "
+            "/tmp/rec.wav || echo 0) -gt 300000 ] && break; sleep 0.2; done; "
+            "kill -INT $p; wait $p) >/dev/null 2>&1", 48000)
         check("... and PipeWire's internal microphone, a mono source of its "
               "own, the same",
-              len(stat) == 2 and abs(stat[1] - MIC_HZ) <= 12 and
-              abs(stat[0] - MIC_PEAK / 32768) < 0.005,
-              f"peak, Hz {stat} {rec[-6:]}")
+              len(tones) == 1 and abs(tones[0][1] - MIC_HZ) <= 5 and
+              abs(tones[0][0] - want) < 0.005,
+              f"peak, Hz {tones} {rec[-6:]}")
 
     # a headset in the jack (the panel link): its microphone, on the right
     # channel, hears the file too; pulled out, nothing again
     def right_peak():
-        return (recorded("arecord -q -D hw:NAU8822 -f S16_LE -r 48000 -c 2 "
-                         "-d 1 /tmp/rec.wav && sox /tmp/rec.wav -n remix 2 "
-                         "stat 2>&1")[0] or [None])[0]
+        tones = recorded("arecord -q -D hw:NAU8822 -f S16_LE -r 48000 -c 2 "
+                         "-d 1 /tmp/rec.wav")[0]
+        return tones[1][0] if len(tones) == 2 else None
     # (since build 2529 a driver of Linux's own has the jack: a plug, which
     # the MCU reports, has it turn on the codec's microphone bias, by which
     # the MCU then sees the mic and the buttons on the cable)

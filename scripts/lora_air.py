@@ -371,7 +371,7 @@ class Air:
         self.seen = set()
         self.flooding = set()           # (the repeater's floods on their way)
         self.greeted = set()
-        self.air_free = 0.0             # (the mesh's packets one at a time)
+        self.air_free = 0.0             # (the channel busy until then)
 
     def say(self, line):
         if not self.quiet:
@@ -393,13 +393,17 @@ class Air:
         return hashlib.sha256(x25519(node["priv"], self.keys[theirs])).digest()
 
     def send(self, pkt, label="mesh TX", key=None):
-        """a packet of the mesh's on the air, after the mesh's last one
-        (two at once would collide: a radio hears the first)"""
-        with self.lock:
-            now = time.monotonic()
-            start = max(now, self.air_free)
-            self.air_free = start + self.airtime(len(pkt)) + 0.3
-        time.sleep(start - now)
+        """a packet of the mesh's on the air, once it is free: a node looks
+        for activity on the channel before it sends (two packets at once
+        collide: a radio hears the first, and one that sends hears none)"""
+        while True:
+            with self.lock:
+                wait = self.air_free - time.monotonic()
+                if wait <= 0:
+                    self.air_free = (time.monotonic() +
+                                     self.airtime(len(pkt)) + 0.3)
+                    break
+            time.sleep(wait)
         self.say("%s %s" % (label, describe(mesh_parse(pkt,
                                                        lambda s, t: key))))
         self.deliver(pkt)
@@ -452,6 +456,8 @@ class Air:
             for k in DEFAULT_RADIO:
                 if k in tx:
                     self.radio[k] = tx[k]
+            self.air_free = max(self.air_free, time.monotonic() +
+                                self.airtime(len(payload)) + 0.3)
         self.deliver(payload, from_dev=dev, rssi=-65, snr=10.0)
         if self.mesh and p:
             threading.Thread(target=self.answer, args=(p,), daemon=True).start()

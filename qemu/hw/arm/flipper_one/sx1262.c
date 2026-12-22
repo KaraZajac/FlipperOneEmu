@@ -29,6 +29,21 @@
  * air), standby and sleep as the chip's. Without the air, it sends into
  * nothing and hears nothing, its noise floor -118 dBm.
  *
+ * What comes while it is not receiving is lost, but where a CPU as quick
+ * as the device's would have had it receiving in time:
+ * - one whose preamble still has the symbols a radio locks on when it comes
+ *   to receive is heard, as on the chip;
+ * - one that came once the radio was done (it sent, received, looked for
+ *   activity, ran out of time) and before its CPU had it receiving again is
+ *   kept until then, for 30 s: a few ms on the device, a second here and,
+ *   on a PC with more to run than CPUs, several, just when an ack comes;
+ *   so is one it received whole meanwhile, still in its continuous receive,
+ *   and that its CPU has not read as it starts the next one;
+ * - so is, for a second, one that comes while it stands by or sleeps, or
+ *   that it had just begun to hear as it went to sleep: Meshtastic resets
+ *   its AGC by a nap now and then, a few ms again.
+ * What comes while it sends is lost.
+ *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -56,6 +71,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SX1262State, SX1262)
 #define SX_CMD_MAX      (4 + SX_BUF)
 #define AIR_LINE_MAX    2048
 #define NOISE_DBM       (-118)
+#define LOCK_SYMBOLS    6               /* of a preamble, to lock on it */
+#define T_LATE_NS       (30 * NANOSECONDS_PER_SECOND)   /* its CPU's */
+#define T_NAP_NS        NANOSECONDS_PER_SECOND  /* ... for a nap */
+#define T_ARM_NS        (200 * SCALE_MS)    /* ... for its interrupt's
+                                               handler, after SetRx */
+#define N_KEPT          8
 
 /* the status byte's chip modes */
 enum { M_SLEEP = 0, M_STBY_RC = 2, M_STBY_XOSC = 3, M_FS = 4, M_RX = 5,
@@ -73,6 +94,20 @@ enum { M_SLEEP = 0, M_STBY_RC = 2, M_STBY_XOSC = 3, M_FS = 4, M_RX = 5,
 #define REG_VERSION         0x0320
 #define REG_RANDOM          0x0819
 #define REG_SYNC_LORA       0x0740
+
+/* a packet on the air: what a radio has to be set to, to hear it */
+typedef struct SxPacket {
+    uint8_t data[SX_BUF];
+    int n;
+    int64_t freq;
+    uint32_t bw;
+    int sf, sync;                       /* (its sync word, -1 any) */
+    bool iq;
+    int8_t rssi, snr;
+    int64_t end;                        /* of its time on air */
+    int64_t lock;                       /* the last a radio can lock on it */
+    int64_t by;                         /* kept until then, below */
+} SxPacket;
 
 struct SX1262State {
     SSIPeripheral parent_obj;
@@ -100,13 +135,17 @@ struct SX1262State {
     uint16_t stats[3];                  /* received, CRC errors, header */
     bool rx_continuous;
     QEMUTimer *busy_timer, *tx_timer, *rx_timer, *cad_timer, *pkt_timer;
-    /* a packet heard: on the air until pkt_end; what it carries */
-    bool hearing;
+    /* a packet being heard (or one kept until now) */
+    bool hearing, behind;
+    SxPacket pkt;
     int64_t air_busy_until;
     int air_rssi;
-    uint8_t pkt[SX_BUF];
-    int pkt_n;
-    int8_t pkt_rssi_in, pkt_snr_in;
+    /* those that came while it was not receiving, the first first; done, its
+     * CPU not yet at what it does next */
+    SxPacket kept[N_KEPT];
+    int nkept;
+    bool turning;
+    bool unread;                        /* pkt received, not yet read */
     /* the air's line being read */
     char line[AIR_LINE_MAX];
     int line_len;
@@ -216,52 +255,152 @@ static void air_send(SX1262State *s, const uint8_t *p, int n)
     }
 }
 
+/* the radio listens, and has nothing in it that its CPU has not taken */
+static bool sx_listening(SX1262State *s)
+{
+    return s->mode == M_RX && !timer_pending(s->cad_timer) && !s->hearing &&
+           !(s->irq & IRQ_RX_DONE);
+}
+
+/* @p on the radio's channel, with what it is set to: heard, to its end; one
+ * kept until now, @behind its time, with time for the CPU to arm its
+ * interrupt (Meshtastic does after SetRx: no packet ends that soon) */
+static void sx_hear(SX1262State *s, const SxPacket *p, bool behind)
+{
+    if (s->pkt_type != 1 ||
+        llabs(p->freq - (int64_t)freq_hz(s)) > bw_hz(s->bw) / 4 ||
+        p->sf != s->sf || p->bw != bw_hz(s->bw) ||
+        (p->sync >= 0 && p->sync != sync_word(s)) || p->iq != !!s->iq_inv) {
+        return;
+    }
+    s->pkt = *p;
+    s->hearing = true;
+    s->behind = behind;
+    timer_del(s->rx_timer);             /* (its preamble found) */
+    sx_raise(s, IRQ_PREAMBLE | IRQ_HEADER_VALID);
+    timer_mod(s->pkt_timer, behind ? MAX(p->end, now_ns() + T_ARM_NS) :
+              p->end);
+}
+
+/* @p kept for when it receives again, until its time: after those that came
+ * before it, or @first of them */
+static void sx_keep(SX1262State *s, const SxPacket *p, bool first)
+{
+    int n = 0;
+
+    for (int i = 0; i < s->nkept; i++) {        /* (those out of time go) */
+        if (now_ns() <= s->kept[i].by) {
+            s->kept[n++] = s->kept[i];
+        }
+    }
+    if (first) {
+        n = MIN(n, N_KEPT - 1);
+        memmove(s->kept + 1, s->kept, n * sizeof(s->kept[0]));
+        s->kept[0] = *p;
+        n++;
+    } else if (n < N_KEPT) {
+        s->kept[n++] = *p;
+    }
+    s->nkept = n;
+}
+
+/* it receives again: the first of those kept that it can hear */
+static void sx_catch_up(SX1262State *s)
+{
+    while (s->nkept && !s->hearing) {
+        SxPacket p = s->kept[0];
+
+        memmove(s->kept, s->kept + 1, --s->nkept * sizeof(s->kept[0]));
+        if (now_ns() <= p.by) {
+            sx_hear(s, &p, true);
+        }
+    }
+}
+
+/* it stops receiving: what it was hearing, or has received unread, is kept,
+ * as its CPU may be about to have it receive again (RadioLib does so after
+ * each packet) */
+static void sx_pause(SX1262State *s)
+{
+    if (s->hearing || s->unread) {
+        s->hearing = s->unread = false;
+        timer_del(s->pkt_timer);
+        s->pkt.by = MAX(s->pkt.end, now_ns() + T_LATE_NS);
+        sx_keep(s, &s->pkt, true);
+    }
+}
+
+/* it sends, or starts anew: it hears nothing */
+static void sx_deaf(SX1262State *s)
+{
+    s->hearing = s->turning = s->unread = false;
+    s->nkept = 0;
+    timer_del(s->pkt_timer);
+}
+
+/* it sleeps: for a nap, maybe */
+static void sx_nap(SX1262State *s)
+{
+    SxPacket p = s->pkt;
+    bool begun = s->hearing && now_ns() <= p.lock;
+
+    sx_deaf(s);
+    if (begun) {
+        p.by = now_ns() + T_NAP_NS;
+        sx_keep(s, &p, true);
+    }
+}
+
 /* a packet the air brings: heard if the radio is on it */
 static void air_heard(SX1262State *s, QDict *rx)
 {
     const char *hex = qdict_get_try_str(rx, "payload");
-    int64_t f = qdict_get_try_int(rx, "freq", 0);
-    uint32_t bw = qdict_get_try_int(rx, "bw", 0);
-    int sf = qdict_get_try_int(rx, "sf", 0);
     int cr = qdict_get_try_int(rx, "cr", 5);
     int preamble = qdict_get_try_int(rx, "preamble", 16);
     bool crc = qdict_get_try_bool(rx, "crc", true);
-    int n = hex ? strlen(hex) / 2 : 0;
-    int64_t toa;
+    int64_t now = now_ns();
+    SxPacket p = {
+        .n = hex ? strlen(hex) / 2 : 0,
+        .freq = qdict_get_try_int(rx, "freq", 0),
+        .bw = qdict_get_try_int(rx, "bw", 0),
+        .sf = qdict_get_try_int(rx, "sf", 0),
+        .sync = qdict_get_try_int(rx, "sync", -1),
+        .iq = qdict_get_try_bool(rx, "iq", false),
+        .rssi = MAX(MIN(qdict_get_try_int(rx, "rssi", -80), 0), -127),
+        .snr = MAX(MIN(qdict_get_try_int(rx, "snr", 8), 31), -32),
+    };
+    int sf = p.sf ?: 7;
+    uint32_t bw = p.bw ?: 125000;
 
-    if (!hex || n > SX_BUF || n == 0) {
+    if (!hex || p.n > SX_BUF || p.n == 0) {
         return;
     }
-    toa = time_on_air(sf ?: 7, bw ?: 125000, cr - 4, preamble,
-                      qdict_get_try_bool(rx, "implicit", false), crc,
-                      sf >= 11 && (bw ?: 125000) <= 125000, n);
-    /* (on its channel: the channel's busy for RSSI and CAD) */
-    if (llabs(f - (int64_t)freq_hz(s)) <= bw_hz(s->bw) / 4) {
-        s->air_busy_until = now_ns() + toa;
-        s->air_rssi = qdict_get_try_int(rx, "rssi", -80);
-    }
-    if (s->mode != M_RX || s->hearing || s->pkt_type != 1 ||
-        llabs(f - (int64_t)freq_hz(s)) > bw_hz(s->bw) / 4 ||
-        sf != s->sf || bw != bw_hz(s->bw) ||
-        qdict_get_try_int(rx, "sync", sync_word(s)) != sync_word(s) ||
-        qdict_get_try_bool(rx, "iq", false) != !!s->iq_inv) {
-        return;
-    }
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < p.n; i++) {
         unsigned v;
 
         if (sscanf(hex + 2 * i, "%2x", &v) != 1) {
             return;
         }
-        s->pkt[i] = v;
+        p.data[i] = v;
     }
-    s->pkt_n = n;
-    s->pkt_rssi_in = MAX(MIN(qdict_get_try_int(rx, "rssi", -80), 0), -127);
-    s->pkt_snr_in = MAX(MIN(qdict_get_try_int(rx, "snr", 8), 31), -32);
-    s->hearing = true;
-    timer_del(s->rx_timer);             /* (its preamble found) */
-    sx_raise(s, IRQ_PREAMBLE | IRQ_HEADER_VALID);
-    timer_mod(s->pkt_timer, now_ns() + toa);
+    p.end = now + time_on_air(sf, bw, cr - 4, preamble,
+                              qdict_get_try_bool(rx, "implicit", false), crc,
+                              sf >= 11 && bw <= 125000, p.n);
+    p.lock = now + (int64_t)(MAX(preamble - LOCK_SYMBOLS, 0) *
+                             (double)(1 << sf) / bw * 1e9);
+    /* (on its channel: the channel's busy for RSSI and CAD) */
+    if (llabs(p.freq - (int64_t)freq_hz(s)) <= bw_hz(s->bw) / 4) {
+        s->air_busy_until = p.end;
+        s->air_rssi = qdict_get_try_int(rx, "rssi", -80);
+    }
+    if (sx_listening(s)) {
+        sx_hear(s, &p, false);
+    } else if (!s->hearing || s->behind) {      /* (else: over the other) */
+        p.by = s->turning || s->hearing || (s->irq & IRQ_RX_DONE) ?
+               now + T_LATE_NS :
+               s->mode == M_TX ? p.lock : MAX(p.lock, now + T_NAP_NS);
+        sx_keep(s, &p, false);
+    }
 }
 
 /* the packet's end: in the buffer, RxDone */
@@ -273,14 +412,15 @@ static void sx_pkt_done(void *opaque)
     if (s->mode != M_RX) {
         return;
     }
-    for (int i = 0; i < s->pkt_n; i++) {
-        s->buf[(s->rx_base + i) & 0xff] = s->pkt[i];
+    for (int i = 0; i < s->pkt.n; i++) {
+        s->buf[(s->rx_base + i) & 0xff] = s->pkt.data[i];
     }
-    s->rx_len = s->pkt_n;
+    s->rx_len = s->pkt.n;
     s->rx_start = s->rx_base;
-    s->pkt_rssi = s->pkt_rssi_in;
-    s->pkt_snr = s->pkt_snr_in;
+    s->pkt_rssi = s->pkt.rssi;
+    s->pkt_snr = s->pkt.snr;
     s->stats[0]++;
+    s->turning = s->unread = true;
     if (!s->rx_continuous) {
         sx_to_fallback(s);
     }
@@ -325,6 +465,7 @@ static void sx_tx_done(void *opaque)
     SX1262State *s = opaque;
 
     if (s->mode == M_TX) {
+        s->turning = true;
         sx_to_fallback(s);
         sx_raise(s, IRQ_TX_DONE);
     }
@@ -335,6 +476,7 @@ static void sx_rx_timeout(void *opaque)
     SX1262State *s = opaque;
 
     if (s->mode == M_RX && !s->hearing) {
+        s->turning = true;
         sx_to_fallback(s);
         sx_raise(s, IRQ_TIMEOUT);
     }
@@ -356,8 +498,7 @@ static void sx_defaults(SX1262State *s)
     timer_del(s->tx_timer);
     timer_del(s->rx_timer);
     timer_del(s->cad_timer);
-    timer_del(s->pkt_timer);
-    s->hearing = false;
+    sx_deaf(s);
     s->mode = M_STBY_RC;
     s->fallback = M_STBY_RC;
     s->pkt_type = 0;
@@ -400,6 +541,7 @@ static void sx_execute(SX1262State *s)
     }
     switch (c[0]) {
     case 0x80:                                  /* SetStandby */
+        sx_pause(s);
         sx_to_fallback(s);
         s->mode = n > 1 && c[1] ? M_STBY_XOSC : M_STBY_RC;
         timer_del(s->tx_timer);
@@ -407,14 +549,17 @@ static void sx_execute(SX1262State *s)
         break;
     case 0x84:                                  /* SetSleep */
         s->mode = M_SLEEP;
+        sx_nap(s);
         timer_del(s->rx_timer);
         timer_del(s->tx_timer);
         break;
     case 0xc1:                                  /* SetFs */
+        sx_pause(s);
         s->mode = M_FS;
         break;
     case 0x83:                                  /* SetTx */
         s->mode = M_TX;
+        sx_deaf(s);
         {
             uint8_t p[SX_BUF];
             int len = s->payload_len;
@@ -431,15 +576,20 @@ static void sx_execute(SX1262State *s)
         break;
     case 0x82:                                  /* SetRx */
         t = n >= 4 ? c[1] << 16 | c[2] << 8 | c[3] : 0;
+        sx_pause(s);
         s->mode = M_RX;
+        s->turning = false;
         s->rx_continuous = t == 0xffffff;
         timer_del(s->rx_timer);
         if (t && t != 0xffffff) {
             timer_mod(s->rx_timer, now_ns() + (int64_t)t * 15625);
         }
+        sx_catch_up(s);
         busy = 50000;
         break;
     case 0xc5:                                  /* SetCad */
+        sx_pause(s);
+        s->turning = true;
         s->mode = M_RX;
         timer_mod(s->cad_timer, now_ns() +
                   ((int64_t)(1 << s->cad_symbols) << s->sf) * 1000000000ll /
@@ -537,8 +687,11 @@ static void sx_execute(SX1262State *s)
          * the symbol timeout, the preamble timer, the device errors' clear,
          * the RX duty cycle, CW: taken) */
         break;
-    case 0x1d: case 0x1e: case 0x12: case 0x13: case 0x14: case 0x15:
-    case 0x11: case 0x17: case 0x10: case 0xc0:
+    case 0x13: case 0x1e:                       /* GetRxBufferStatus, */
+        s->unread = false;                      /* ReadBuffer (done) */
+        break;
+    case 0x1d: case 0x12: case 0x14: case 0x15: case 0x11: case 0x17:
+    case 0x10: case 0xc0:
         break;                                  /* (reads: done) */
     default:
         qemu_log_mask(LOG_UNIMP, "sx1262: command 0x%02x (%d bytes): "

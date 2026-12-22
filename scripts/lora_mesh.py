@@ -6,7 +6,8 @@ module's USB serial port), standard library only.
 
     lora_mesh.py [--port /dev/ttyACM0] info
     lora_mesh.py region EU_868|US|...          (the radio's region: LongFast)
-    lora_mesh.py send TEXT [--to !NODE]        (the channel's, or a node's)
+    lora_mesh.py send TEXT [--to !NODE] [--wait SECONDS [--answer WORDS]]
+                                               (the channel's, or a node's)
     lora_mesh.py listen SECONDS                (texts and nodes heard)
 
 The serial API: frames of 0x94 0xC3, a big-endian 16-bit length and a
@@ -222,12 +223,14 @@ class Module:
         d = pb_parse(first(mp, 4, b"")) if 4 in mp else {}
         port = first(d, 1, 0)
         if port == 1:
+            self.texts.append(first(d, 2, b"").decode("utf-8", "replace"))
             print("text %s > %s %s" % (
                 name(first(mp, 1, 0)), name(first(mp, 2, 0)),
-                first(d, 2, b"").decode("utf-8", "replace")), flush=True)
+                self.texts[-1]), flush=True)
         elif port == 5 and first(d, 6, 0) in sent:
             error = first(pb_parse(first(d, 2, b"")), 3, 0)
             if not error:
+                self.acked = True
                 print("ack %08x" % first(d, 6, 0), flush=True)
             else:
                 print("nak %08x %s" % (first(d, 6, 0),
@@ -240,15 +243,20 @@ class Module:
                 first(user, 2, b"").decode("utf-8", "replace"),
                 first(user, 3, b"").decode("utf-8", "replace")), flush=True)
 
-    def listen(self, seconds, sent=(), again=None):
-        """what comes for @seconds; @again(error) for a NAK of @sent's"""
+    def listen(self, seconds, sent=(), again=None, answer=None):
+        """what comes for @seconds; @again(error) for a NAK of @sent's: true
+        if it sent again; @answer: no longer than until @sent is acked and a
+        text with that in it has come, or it is refused"""
+        self.acked, self.texts = False, []
         for f in self.frames(seconds):
             if 2 in f:
                 error = self.packet(pb_parse(f[2][0]), sent)
-                if error and again:
-                    again(error)
+                if error and not (again and again(error)) and answer:
+                    break
             if 4 in f:
                 self.node(pb_parse(f[4][0]))
+            if answer and self.acked and any(answer in t for t in self.texts):
+                break
 
 
 def main():
@@ -259,6 +267,9 @@ def main():
     ap.add_argument("--to", help="a node (!xxxxxxxx); the channel unless")
     ap.add_argument("--wait", type=float, default=30,
                     help="send: seconds to listen afterwards")
+    ap.add_argument("--answer", metavar="WORDS",
+                    help="send: ... or until it is acknowledged and a text "
+                    "with WORDS in it has come, or it is refused")
     args = ap.parse_args()
     m = Module(args.port)
     m.config()
@@ -275,7 +286,8 @@ def main():
             if error == PKI_UNKNOWN_PUBKEY and len(sent) == 1:
                 time.sleep(5)
                 sent.append(m.text(args.arg, to))
-        m.listen(args.wait, sent=sent, again=again)
+                return True
+        m.listen(args.wait, sent=sent, again=again, answer=args.answer)
     elif args.what == "listen":
         m.listen(float(args.arg or 30))
     return 0
