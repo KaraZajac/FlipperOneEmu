@@ -37,9 +37,11 @@
  * own packets; one gone unacknowledged (but its capabilities, as above)
  * ends in a hard reset. A message takes its time on CC (300 kbit/s), and an
  * answer comes 2 ms after what it answers. While it waits for a Request
- * after its capabilities it gives the sink 100 ms: tSenderResponse's 24 to
+ * after its capabilities it gives the sink 250 ms: tSenderResponse's 24 to
  * 30 ms relaxed, as Linux's TCPM relaxes its own to 60 ms, for a kernel the
- * emulator may run slower than the clock it keeps.
+ * emulator may run slower than the clock it keeps. They count from when the
+ * port's CPU has read the capabilities out of the port's chip, for up to
+ * 5 s: on a PC with more to run than CPUs that alone can take longer.
  *
  * Its output goes to the board (@vbus: the voltage, and the most current it
  * gives), and what it does to @report as text: "offer TEXT", "contract
@@ -62,7 +64,8 @@
 #define T_FIRST_CAPS    (150 * MS)      /* VBUS up to the first capabilities */
 #define T_SEND_CAPS     (150 * MS)      /* tTypeCSendSourceCap */
 #define N_CAPS          50              /* nCapsCount */
-#define T_SENDER_RESPONSE (100 * MS)    /* (relaxed: above) */
+#define T_SENDER_RESPONSE (250 * MS)    /* (relaxed: above) */
+#define T_UNREAD        (5000 * MS)     /* (the capabilities, by the CPU) */
 #define T_ANSWER        (2 * MS)
 #define T_SRC_TRANSITION (25 * MS)
 #define T_SLEW_PER_V    (10 * MS)
@@ -123,6 +126,9 @@ struct FoPdCharger {
     int tx_id, rx_id;               /* MessageIDCounter; the last MessageID
                                        taken in, -1 none since a reset */
     int caps_count;
+    bool caps_read;                 /* the port's CPU has the last ones, or
+                                       has had its time for them: */
+    int64_t caps_by;                /* ... until then */
     int kind, obj, mv, ma;          /* the contract: CONTRACT_..., its
                                        object (1 ...), voltage, current */
     int new_kind, new_obj, new_mv, new_ma;      /* accepted, coming */
@@ -464,6 +470,8 @@ static void pd_sent(FoPdCharger *c, int then)
     case THEN_CAPS:                 /* SenderResponseTimer */
         c->state = PE_WAIT_REQUEST;
         c->caps_count = 0;
+        c->caps_read = false;
+        c->caps_by = pd_now() + T_UNREAD;
         c->pe_next = NEXT_NO_REQUEST;
         timer_mod(c->pe_timer, pd_now() + T_SENDER_RESPONSE);
         break;
@@ -684,6 +692,11 @@ static void pd_step(void *opaque)
         pd_send_caps(c);
         break;
     case NEXT_NO_REQUEST:
+        if (!c->caps_read) {        /* (its time from then on) */
+            c->caps_read = !fusb302_unread(c->phy) || pd_now() >= c->caps_by;
+            timer_mod(c->pe_timer, pd_now() + T_SENDER_RESPONSE);
+            break;
+        }
         pd_hard_reset(c, true, "no Request after the capabilities");
         break;
     case NEXT_VBUS:                 /* the supply at the new voltage */

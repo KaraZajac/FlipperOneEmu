@@ -380,11 +380,12 @@ void hd3ss3220_power(struct I2CSlave *dev, bool on);
 enum { FO_PD_SOP, FO_PD_SOP1, FO_PD_SOP2 };
 typedef struct FoPdCharger FoPdCharger;
 /* usb_c.c: the charger's message lands in the chip (true: acknowledged);
- * its Hard Reset signaling; the chip's transmitter is busy on CC; the
- * charger that hears the chip */
+ * its Hard Reset signaling; the chip's transmitter is busy on CC; a message
+ * in the chip that its CPU has not read; the charger that hears the chip */
 bool fusb302_cc_message(struct I2CSlave *dev, const uint8_t *msg, int len);
 void fusb302_cc_hard_reset(struct I2CSlave *dev);
 bool fusb302_cc_busy(struct I2CSlave *dev);
+bool fusb302_unread(struct I2CSlave *dev);
 void fusb302_partner(struct I2CSlave *dev, FoPdCharger *pd);
 
 /* usb_pd.c: a USB PD charger behind @phy (a FUSB302): plugged in or out;

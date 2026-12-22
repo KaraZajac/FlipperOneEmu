@@ -363,6 +363,11 @@ bool fusb302_cc_busy(I2CSlave *dev)
     return FUSB302(dev)->tx_busy;
 }
 
+bool fusb302_unread(I2CSlave *dev)
+{
+    return FUSB302(dev)->rx_len > 0;
+}
+
 static void fusb_tx_stop(Fusb302State *s)
 {
     timer_del(s->tx_timer);
