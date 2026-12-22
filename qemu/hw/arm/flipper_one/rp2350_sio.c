@@ -13,6 +13,11 @@
  *   spinlocks      32; doorbells, each core's SIO_IRQ_BELL (26) while one
  *                  is rung for it; PERI_NONSEC
  *
+ * CPUID is read without QEMU's lock, all else here with it: FreeRTOS's SMP
+ * port reads it several times at each critical section, a hundred thousand
+ * times a second when both cores idle, and the two cores waited for that
+ * lock more than they ran.
+ *
  * The NonSecure copy at 0xd0020000 is the same registers, as yet.  The
  * interpolators, the RISC-V timer and the TMDS encoder are not modelled:
  * logged.
@@ -22,6 +27,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
 #include "rp2350.h"
@@ -81,9 +87,11 @@ static uint64_t sio_read(void *opaque, hwaddr addr, unsigned size)
     hwaddr reg = addr & 0x1fffc;
     uint32_t v;
 
-    switch (reg) {
-    case 0x00:                                      /* CPUID */
+    if (reg == 0x00) {                              /* CPUID: no lock */
         return core;
+    }
+    BQL_LOCK_GUARD();
+    switch (reg) {
     case 0x04:                                      /* GPIO_IN */
         return rp2350_sio_in(s, 0);
     case 0x08:                                      /* GPIO_HI_IN */
@@ -142,6 +150,7 @@ static void sio_write(void *opaque, hwaddr addr, uint64_t value,
     uint32_t v = value;
     int hi = (reg >> 2) & 1;
 
+    BQL_LOCK_GUARD();
     switch (reg) {
     case 0x10: case 0x14:                           /* GPIO_OUT */
         o->out[hi] = v;
@@ -234,7 +243,7 @@ void rp2350_sio_realize(RP2350State *s)
     /* the Secure registers and their NonSecure copy */
     memory_region_init_io(&s->sio.mr, OBJECT(s), &sio_ops, s, "rp2350.sio",
                           0x40000);
-    s->sio.mr.disable_reentrancy_guard = true;
+    memory_region_enable_lockless_io(&s->sio.mr);   /* (locked above) */
     memory_region_add_subregion(&s->bus, RP2350_SIO_BASE, &s->sio.mr);
 }
 

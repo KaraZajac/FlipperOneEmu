@@ -63,6 +63,7 @@ afterwards: [TESTING.md](TESTING.md).
 | 0029 | accel/tcg, target/arm: exceptions and interrupts without the BQL (each system call, abort and interrupt took it, then again to clear EXITTB: in a boot a third of the vCPUs' busy time waited for it; now half the busy time) |
 | 0030 | hw/ufs: a written configuration, applied at the device's initialisation (fDeviceInit): its LUs carved anew, their drives sized to their allocation units, LUs disabled; the configuration kept in the device's own state; a capacity of its own, and a device as its maker ships it (the installer's Reprovision UFS) |
 | 0031 | hw/sd/sd: UHS-I: the switch to 1.8 V (CMD11) and the SDR50, SDR104 and DDR50 modes; QEMU's 4-bit tuning block corrected |
+| 0032 | accel/tcg/cputlb: an MMIO region that needs no BQL (memory_region_enable_lockless_io) accessed without it, and once, not twice when it is not its TB's last instruction: the RP2350's SIO, whose CPUID FreeRTOS's SMP port reads 125,000 times a second on the LoRa module |
 
 ## Contributing
 

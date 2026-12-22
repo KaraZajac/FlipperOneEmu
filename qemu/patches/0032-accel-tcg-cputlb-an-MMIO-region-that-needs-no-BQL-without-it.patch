@@ -1,0 +1,65 @@
+From: FlipperOneEmu
+Subject: [PATCH] accel/tcg/cputlb: an MMIO region that needs no BQL, without it
+
+memory_region_enable_lockless_io() lets a region's accesses come without
+the BQL, for a device that locks what needs it by itself. But only
+address_space_rw() heeded it (KVM's exits among its callers): a TCG vCPU
+took the BQL for every access all the same. And an access that was not
+its TB's last instruction was made twice over, the second time from a TB
+made to end with it (cpu_io_recompile()), since what it does may change
+the address space, or raise an interrupt to take at once.
+
+Neither for such a region now (but with icount, which counts on the
+latter). The RP2350's SIO is one: its CPUID, which FreeRTOS's SMP port
+reads several times at each critical section, needs no lock. The LoRa
+module's two cores read it 125,000 times a second, and waited for the BQL
+60 to 90 % of a CPU between them, while the module's radio went without
+attention for up to 48 s.
+
+---
+--- a/accel/tcg/cputlb.c	2026-12-21 22:06:50.813285422 -0500
++++ b/accel/tcg/cputlb.c	2026-12-21 22:12:32.111411813 -0500
+@@ -25,6 +25,7 @@
+ #include "accel/tcg/cpu-ops.h"
+ #include "accel/tcg/iommu.h"
+ #include "accel/tcg/probe.h"
++#include "exec/icount.h"
+ #include "exec/page-protection.h"
+ #include "system/memory.h"
+ #include "system/physmem.h"
+@@ -1481,7 +1482,12 @@
+     section = full->section;
+     mr_offset = full->xlat_offset + addr;
+     cpu->mem_io_pc = retaddr;
+-    if (!cpu->neg.can_do_io) {
++    /*
++     * An access that needs no BQL changes nothing the rest of the TB relies
++     * on (the address space among it): it may come in the middle of one.
++     */
++    if (!cpu->neg.can_do_io &&
++        (!section->mr->lockless_io || icount_enabled())) {
+         cpu_io_recompile(cpu, retaddr);
+     }
+ 
+@@ -2178,6 +2184,10 @@
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
++    if (mr->lockless_io) {
++        return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
++                               type, ra, mr, mr_offset);
++    }
+     BQL_LOCK_GUARD();
+     return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                            type, ra, mr, mr_offset);
+@@ -2692,6 +2702,10 @@
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
++    if (mr->lockless_io) {
++        return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
++                               ra, mr, mr_offset);
++    }
+     BQL_LOCK_GUARD();
+     return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                            ra, mr, mr_offset);
