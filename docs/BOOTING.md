@@ -19,6 +19,10 @@ Flipper OS 2512 and later have a U-Boot without its boot menu, which never boots
 (OS-12 in [FIRMWARE_BUGS.md](FIRMWARE_BUGS.md)); from its shell `bootflow select` and
 `bootflow boot` boot an entry.
 
+On a slow or busy PC a boot through U-Boot can stop at "Press Enter to continue": the card
+took longer to show up than the 90 s systemd gives it. Press Enter on Linux's console, and
+it goes on. (`run --linux` alone gives it five minutes.)
+
 ## A new device: the MaskROM and the installer
 
 `run --uboot` (without `--linux`) boots the device's own storage, as its boot ROM does: the

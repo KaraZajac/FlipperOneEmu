@@ -988,8 +988,13 @@ def lora_checks(check, d):
                     amark) and
           wait_text(qlog, r"sx1262: TX \d+ bytes at 869\.525 MHz, SF11, "
                     r"250 kHz", 5, qmark), str(got))
-    got = con.run(f"{mesh} send ping --to '!e7e70001' --wait 50 | "
-                  "grep -v '^node '", 300) or []
+    for _ in range(4):
+        got = con.run(f"{mesh} send ping --to '!e7e70001' --wait 50 | "
+                      "grep -v '^node '", 300) or []
+        if not re.search(r"nak \w+ NO_KEY", "\n".join(got)):
+            break
+        time.sleep(40)                  # (the bot's node info, with its key,
+        #                                 not heard yet: it comes every 2 min)
     pid = ([line.split()[1] for line in got if line.startswith("sent ")] or
            [None])[-1]                      # (sent again after a PKI NAK)
     # (Meshtastic sends a direct message with PKI alone: X25519 between the
@@ -2368,6 +2373,29 @@ def uboot_listed(linux, want, mark):
     return next((int(n) for n, f in listed if want in f), None)
 
 
+def reaches_login(d, timeout, after=0, con=None):
+    """Linux's login on its console, booted by U-Boot. On a loaded PC the
+    disk can take longer to show up than systemd's 90 s (300 on the
+    launcher's own command line, not on a boot entry's), and the boot stops
+    in its emergency mode: Enter, as it asks, and it goes on"""
+    linux, at = d / "linux.log", after
+    for _ in range(4):
+        if not wait_text(linux, r"login:|Press Enter to continue", timeout,
+                         at):
+            break
+        m = re.search(r"login:|Press Enter to continue", text_of(linux)[at:])
+        if m.group() == "login:":
+            return True
+        print("      (a slow PC: systemd gave up on the disk; Enter, and the "
+              "boot goes on)", flush=True)
+        at += m.end()
+        s = con.s if con else Console(d / "linux.sock").s
+        s.sendall(b"\r")
+        if not con:
+            s.close()
+    return False
+
+
 def uboot_stop(con, linux, mark, timeout=300):
     """U-Boot stopped at its shell: `s` from its start on, until its prompt
     comes after @mark in the console's log (the line cleared then)"""
@@ -2547,8 +2575,7 @@ def uboot_checks(check, d, out, port, net):
           wait_text(linux, r"KASLR enabled", 60))
     check("... and all of the DRAM past TF-A's 2 MiB",
           wait_text(linux, dram_range(), 30))
-    if not check("Flipper OS reaches its login",
-                 wait_text(linux, r"login:", 1200)):
+    if not check("Flipper OS reaches its login", reaches_login(d, 1200)):
         return None
     con = Console(d / "linux.sock")
     check("its console answers", con.ready(300))
@@ -2711,7 +2738,7 @@ def uboot_checks(check, d, out, port, net):
               wait_text(linux, r"Booting Linux", 300, lmark))
     lmark = len(text_of(linux))
     if not check("... to its login again",
-                 wait_text(linux, r"login:", 1200, lmark) and con.ready(300)):
+                 reaches_login(d, 1200, lmark, con) and con.ready(300)):
         return con
     # the device tree's reboot mode: BOOT_BROM_DOWNLOAD in PMU0_GRF, which
     # the boot ROM takes at the reset

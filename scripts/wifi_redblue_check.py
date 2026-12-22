@@ -32,6 +32,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import smoke_test as st                 # noqa: E402  (Checks, LAUNCHER, ROOT)
 from linux_check import Console, sniffed, os_build       # noqa: E402
+from wifi_air_check import send_script, sniffing         # noqa: E402
 
 ROOT = st.ROOT
 W = "wlx000ce7464f02"                   # the MT7921's interface (both have it)
@@ -137,13 +138,17 @@ def main():
         check("red has a monitor interface to transmit from",
               (cr.run(MON, 60) or []) == ["type monitor"])
 
-        # red attacks for 16 s in the background; blue listens for 12 s
+        # blue listens, for 12 s (or, on a loaded PC, until 3 s of red's
+        # flood); once it does, red attacks for 16 s in the background
         atk = send_text(cr, ATTACK, "attack.py")
-        cr.run(f"sudo timeout 18 python3 {atk} 16 >/tmp/atk.log 2>&1 & "
-               f"echo STARTED", 30)
-        sniff = send_text(cb, (ROOT / "scripts" / "wifi_sniff.py").read_text(),
-                          "wifi_sniff.py")
-        heard = sniffed(cb.run(f"sudo python3 {sniff} mon0 12", 60) or [])
+        sniff, rep = send_script(cb, "wifi_sniff.py"), "/tmp/redblue-air.txt"
+        cb.run(f"(sudo python3 {sniff} mon0 12 {TARGET_BSSID} deauth 150 > "
+               f"{rep} 2>&1 &)", 30)
+        sniffing(cb, rep)
+        cr.run(f"(sudo timeout 40 python3 {atk} 16 >/tmp/atk.log 2>&1 &)", 30)
+        st.until(lambda: any(x.startswith("frames ") for x in
+                             cb.run(f"cat {rep}", 30) or []), 200, 1)
+        heard = sniffed(cb.run(f"cat {rep}", 30) or [])
 
         check("blue flags red's rogue access point: its beacon "
               f"<{ROGUE_SSID}> (BSSID {ROGUE_BSSID}) on channel 6, which the "
