@@ -2,7 +2,8 @@
 
 Each check starts throwaway devices of its own, prints a line for each thing it checks,
 and ends with PASS or FAIL. Run them after a change to the machine. All of them, one after
-another, take about 45 minutes.
+another, take about 45 minutes; longer on a busy PC, where their time limits stretch too:
+they count the time the emulator had a CPU, not the clock's.
 
 | Script | What it checks | Time |
 |---|---|---|

@@ -97,8 +97,10 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   at 1 kHz, and the codec gives it out: the device's audio.wav, from QEMU's
   wav backend (`run --audio`), has 2 s of 1 kHz; its internal microphone
   hears the device's mic.wav (`run --mic`), 440 Hz, and arecord gets that
-  at its level; so does a headset's, plugged in on the panel link (and
-  pulled out: silence);
+  at its level, as does PipeWire's own source for it (build 2529 on); so
+  does a headset's, plugged in on the panel link (and pulled out: silence),
+  which Linux sees go in, with its mic and its volume up button, by the
+  codec's microphone bias (build 2529 on);
 - its clock keeps the host's time (the generic timer at 24 MHz exactly);
 - the UART between the chips: what Linux sends on ttyS1 (UART4) reaches
   the MCU's UART0 and comes back from its uart_echo, and linux4.sock sees
@@ -248,8 +250,8 @@ def text_of(path):
 
 def wait_text(path, pattern, timeout, after=0):
     """@pattern in the file (from byte @after on), within @timeout s"""
-    end = time.time() + timeout
-    while time.time() < end:
+    end = st.pace() + timeout
+    while st.pace() < end:
         if re.search(pattern, text_of(path)[after:]):
             return True
         time.sleep(0.5)
@@ -287,11 +289,12 @@ class Console:
         # the markers come out whole, but are not whole in the echo
         self.s.sendall(f'echo "@@"B{self.n}; {command}; '
                        f'echo "@@"E{self.n}\r'.encode())
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = st.pace() + timeout
+        while st.pace() < deadline:
             with self.lock:
-                text = ESC.sub("", self.buf[start:]).replace("\r", "")
-            text = KMSG_IN.sub("", text)
+                text = self.buf[start:].replace("\r", "")
+            # (the kernel's messages go first: one may split an escape)
+            text = ESC.sub("", KMSG_IN.sub("", text))
             lines = text.split("\n")
             if any(line.strip() == end for line in lines):
                 out, inside = [], False
@@ -312,11 +315,34 @@ class Console:
     def ready(self, timeout=60):
         """a shell that answers: what is typed before getty and the shell
         are up is thrown away"""
-        end = time.time() + timeout
-        while time.time() < end:
+        end = st.pace() + timeout
+        while st.pace() < end:
             if self.run("true", 3) is not None:
                 return True
         return False
+
+
+# what the MCU's log says of the headphone jack: a plug, its mic, its buttons
+MCU_HEADSET = re.compile(r"Headphones status changed: (\d+)")
+# run on the device: the states of the jack's input device in Linux (the one
+# with a headphone and a microphone switch) as they come, for 5 minutes: the
+# two switches, then the keys held on it (EVIOCGSW, EVIOCGKEY)
+JACK_WATCH = """import fcntl, glob, time
+for p in glob.glob("/sys/class/input/event*/device/capabilities/sw"):
+    if int(open(p).read().split()[-1], 16) & 0x14 == 0x14:
+        dev = open("/dev/input/" + p.split("/")[4], "rb")
+def bits(nr, size):
+    return int.from_bytes(fcntl.ioctl(dev, 0x80004500 | size << 16 | nr,
+                                      bytes(size)), "little")
+last, end = None, time.monotonic() + 300
+while time.monotonic() < end:
+    sw, keys = bits(0x1b, 8), bits(0x18, 96)
+    now = [sw >> 2 & 1, sw >> 4 & 1] + [k for k in range(768) if keys >> k & 1]
+    if now != last:
+        print(*now, flush=True)
+    last = now
+    time.sleep(0.05)
+"""
 
 
 def os_build():
@@ -348,8 +374,8 @@ def gadget_serial(con, path):
                 "stty raw -echo <&3; echo to-the-pc >&3; "
                 "timeout 30 head -c 11 <&3 > /tmp/from-pc' "
                 ">/dev/null 2>&1 &)")
-        got, end = b"", time.time() + 20
-        while b"to-the-pc" not in got and time.time() < end:
+        got, end = b"", st.pace() + 20
+        while b"to-the-pc" not in got and st.pace() < end:
             try:
                 got += s.recv(4096)
             except socket.timeout:
@@ -367,11 +393,20 @@ def gadget_serial(con, path):
         s.close()
 
 
+def tone_hz(pcm):
+    """a tone's frequency (48 kHz), by the median time between its rising
+    zero crossings: a gap, as a loaded PC makes in the sound, moves nothing"""
+    at = [i - pcm[i] / (pcm[i] - pcm[i - 1]) for i in range(1, len(pcm))
+          if pcm[i - 1] < 0 <= pcm[i]]
+    times = sorted(b - a for a, b in zip(at, at[1:]))
+    return round(48000 / times[len(times) // 2], 1) if times else 0
+
+
 def wav_tone(path):
     """the sound in a WAV file from QEMU's wav backend (S16 stereo, its data
     after a 44-byte header that is finished only at the end): (its seconds,
-    from the first sample above silence to the last; its frequency, from the
-    left channel's rising zero crossings), or None"""
+    from the first sample above silence to the last; the left channel's
+    frequency), or None"""
     try:
         data = path.read_bytes()
     except OSError:
@@ -384,9 +419,7 @@ def wav_tone(path):
     if not loud:
         return None
     a, b = loud[0], loud[-1]
-    ups = sum(1 for i in range(a + 1, b) if left[i - 1] < 0 <= left[i])
-    secs = (b - a) / 48000
-    return round(secs, 3), round(ups / secs, 1) if secs else 0
+    return round((b - a) / 48000, 3), tone_hz(left[a:b])
 
 
 def mic_wav(path):
@@ -491,8 +524,8 @@ def sniffed(lines):
 
 def sbc_tone(path):
     """the frequency (Hz) and the length (s) of the tone in an SBC stream:
-    decoded with ffmpeg, its loudest stretch, its zero crossings; or None
-    (no ffmpeg, no stream)"""
+    decoded with ffmpeg, its loudest stretch; or None (no ffmpeg, no
+    stream)"""
     if not shutil.which("ffmpeg") or not path.exists():
         return None
     out = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -507,9 +540,7 @@ def sbc_tone(path):
     seg = pcm[loud[0]:loud[-1]]
     if len(seg) < 4800:
         return None
-    crossings = sum(1 for i in range(1, len(seg))
-                    if (seg[i - 1] < 0) != (seg[i] < 0))
-    return round(crossings / 2 / (len(seg) / 48000), 1), round(len(seg) / 48000, 2)
+    return tone_hz(seg), round(len(seg) / 48000, 2)
 
 
 def serve(files):
@@ -1027,16 +1058,16 @@ def monitor(d, line):
 
     def prompt(until):
         buf = b""
-        while not buf.rstrip().endswith(b"(qemu)") and time.time() < until:
+        while not buf.rstrip().endswith(b"(qemu)") and st.pace() < until:
             try:
                 buf += s.recv(65536)
             except socket.timeout:
                 pass
         return buf.decode("latin1")
     try:
-        prompt(time.time() + 5)
+        prompt(st.pace() + 5)
         s.sendall(line.encode() + b"\n")
-        return prompt(time.time() + 5)
+        return prompt(st.pace() + 5)
     finally:
         s.close()
 
@@ -1456,7 +1487,7 @@ def copy_card(src, dst):
 def checks(check, d, out, first_boot, off, net):
     boot_s = 1200 if first_boot else 600
     linux, qlog, mcu = d / "linux.log", d / "qemu.log", d / "mcu.log"
-    t0 = time.time()
+    t0 = st.pace()
 
     panel = st.Panel(d / "panel.sock")
     check("the RK3576 starts when the MCU switches its rail on",
@@ -1473,10 +1504,11 @@ def checks(check, d, out, first_boot, off, net):
     if not check("Flipper OS reaches its login",
                  wait_text(linux, r"login:", boot_s)):
         return None                     # (nothing after it can pass)
-    # a slow PC (busy, or its clock down) stretches the waits from here on
-    # as much as it stretched this boot (200 s at most, from the kept card,
-    # on an idle one): the check is of what works, not of how fast
-    took = time.time() - t0
+    # a slow PC (its clock down; what it is busy with, st.pace() has) stretches
+    # the waits from here on as much as it stretched this boot (200 s at most,
+    # from the kept card, on a fast one): the check is of what works, not of
+    # how fast
+    took = st.pace() - t0
     slow = max(1.0, took / (400 if first_boot else 200))
     if slow > 1:
         print(f"      (a slow PC: the boot took {took:.0f} s, and the waits "
@@ -1919,9 +1951,10 @@ def checks(check, d, out, first_boot, off, net):
         # filter still drops unicast between other stations (DROP_OTHER_UC,
         # a scan's): the networks' beacons only, and group frames. Cleared,
         # as the claim does: the clients at their work (the laptop joins 15 s
-        # after the monitor comes up, within the 15 s heard however long the
-        # steps before took; each client probes every 10 s). Then 5 GHz at
-        # 80 MHz; mon0 gone, the sniffer off, and the interface
+        # after the monitor comes up, so it goes down and up again just
+        # before; listened to until then, or on a loaded PC until its next
+        # round, two minutes on; each client probes every 10 s). Then 5 GHz
+        # at 80 MHz; mon0 gone, the sniffer off, and the interface
         # NetworkManager's again, the networks joined forgotten (for a card
         # kept after this run)
         blob = base64.b64encode((ROOT / "scripts" / "wifi_sniff.py")
@@ -1957,9 +1990,12 @@ def checks(check, d, out, first_boot, off, net):
               all(14 <= first["beacons"].get(ap + x, 0) <= 26 for x in "01")
               and not [a for a in first["to"] if not int(a[:2], 16) & 1],
               str(mon[:14]))
-        out = con.run(f"v=$(sudo cat {dbg}/regval); echo $((v & ~0x40000)) "
-                      f"| sudo tee {dbg}/regval >/dev/null; sudo python3 "
-                      f"/tmp/wifi_sniff.py mon0 15", 60) or []
+        out = con.run(f"sudo ip link set mon0 down; sudo ip link set mon0 up; "
+                      f"sudo iw dev mon0 set channel 6; v=$(sudo cat "
+                      f"{dbg}/regval); echo $((v & ~0x40000)) | sudo tee "
+                      f"{dbg}/regval >/dev/null; sudo python3 "
+                      f"/tmp/wifi_sniff.py mon0 15 {laptop} assoc 140",
+                      200) or []
         air, got = sniffed(out), {}
         for a, v in ((ap + "0", -42), (phone, -55), (laptop, -63),
                      (speaker, -71)):
@@ -2015,14 +2051,18 @@ def checks(check, d, out, first_boot, off, net):
               back == [f"{w}:disconnected"] and
               wait_text(qlog, r"mt7921: the sniffer off", 10, mark), str(back))
         sdr_checks(check, con, qlog)
-    cycle = con.run("sudo rfkill block wlan; sleep 3; "
+    # (powered three times running: bluetoothd may still have the controller
+    # that left, as it was, when it is first asked)
+    cycle = con.run("sudo rfkill block wlan; sleep 3; for i in $(seq 40); do "
+                    "lsusb -d 0e8d:7961 >/dev/null || break; sleep 0.5; done; "
                     "lsusb -d 0e8d:7961 | wc -l; ls /sys/class/bluetooth | "
-                    "wc -l; sudo rfkill unblock wlan; "
-                    "for i in $(seq 40); do timeout 10 bluetoothctl show "
-                    "2>/dev/null | grep -q 'Powered: yes' && break; sleep 1; "
+                    "wc -l; sudo rfkill unblock wlan; n=0; "
+                    "for i in $(seq 90); do timeout 10 bluetoothctl show "
+                    "2>/dev/null | grep -q 'Powered: yes' && n=$((n+1)) || "
+                    "n=0; [ $n = 3 ] && break; sleep 1; "
                     "done; timeout 20 bluetoothctl show | grep -c "
                     "'Powered: yes'; sudo dmesg -t | grep -c "
-                    "'Loading BT firmware'", 120)
+                    "'Loading BT firmware'", 240)
     check("... rfkill blocked: the chip leaves USB; unblocked: back, its "
           "firmware loaded again, powered",
           cycle is not None and cycle[:3] == ["0", "0", "1"] and
@@ -2152,37 +2192,98 @@ def checks(check, d, out, first_boot, off, net):
           990 <= got[1] <= 1010, str(got))
     # its internal microphone hears mic.wav (MIC_HZ at MIC_PEAK), which
     # comes out of the ADC as it is at the codec's default gains; the
-    # headset's microphone hears nothing
-    rec = con.run("arecord -q -D hw:NAU8822 -f S16_LE -r 48000 -c 2 -d 2 "
-                  "/tmp/rec.wav && sox /tmp/rec.wav -n remix 1 stat 2>&1 && "
-                  "sox /tmp/rec.wav -n remix 2 stat 2>&1", 90) or []
-    stat = [float(m.group(1)) for line in rec for m in
-            [re.search(r"(?:Rough\s+frequency|Maximum amplitude):\s+"
-                       r"([\d.]+)", line)] if m]
+    # headset's microphone hears nothing. (Since build 2529 the codec's
+    # input gain is PipeWire's volume for both, 100 %: +35.25 dB. It is set
+    # to the default, 0 dB, for each recording here, and put back after.)
+    gain = ("amixer -c NAU8822 cget name='PGA Volume' | "
+            "sed -n 's/^  : values=//p'")
+    pga = con.run(gain) or []
+
+    def recorded(command):
+        """sox's peaks and frequencies of what @command records, and all it
+        said; made again if PipeWire had the card just then, or set the gain
+        meanwhile (it does when a headset goes in or out)"""
+        for _ in range(8):
+            out = con.run("amixer -q -c NAU8822 cset name='PGA Volume' 16,16; "
+                          f"{command}; {gain}", 90) or []
+            stat = [float(m.group(1)) for line in out for m in
+                    [re.search(r"(?:Rough\s+frequency|Maximum amplitude):\s+"
+                               r"([\d.]+)", line)] if m]
+            if stat and out[-1] == "16,16":
+                break
+            time.sleep(1)
+        return stat, out
+    stat, rec = recorded("arecord -q -D hw:NAU8822 -f S16_LE -r 48000 -c 2 "
+                         "-d 2 /tmp/rec.wav && sox /tmp/rec.wav -n remix 1 "
+                         "stat 2>&1 && sox /tmp/rec.wav -n remix 2 stat 2>&1")
     check(f"... and its internal microphone records ({MIC_HZ} Hz from "
           "--mic's file, at its level)",
           len(stat) == 4 and abs(stat[1] - MIC_HZ) <= 5 and
           abs(stat[0] - MIC_PEAK / 32768) < 0.005 and stat[2] < 0.001,
           f"left, right: peak, Hz {stat} (want {MIC_PEAK / 32768:.4f}, "
-          f"{MIC_HZ}; 0)" if stat else str(rec[-12:]))
+          f"{MIC_HZ}; 0) {rec[-6:]}")
+    # PipeWire's own (since build 2529, by the card's UCM profile: each
+    # microphone a mono source, its side of the ADC)
+    mono = "alsa_input.platform-sound.HiFi__Mic__source"
+    if con.run("pw-dump 2>/dev/null | grep -c "
+               f"'\"node.name\": \"{mono}\"'") == ["1"]:
+        stat, rec = recorded(
+            f"(pw-record --target {mono} --channels 1 --rate 48000 --format "
+            "s16 /tmp/pw.wav & p=$!; for i in $(seq 100); do [ $(stat -c %s "
+            "/tmp/pw.wav || echo 0) -gt 300000 ] && break; sleep 0.2; done; "
+            "kill -INT $p; wait $p) >/dev/null 2>&1; "
+            "sox /tmp/pw.wav -n trim 1 stat 2>&1")
+        check("... and PipeWire's internal microphone, a mono source of its "
+              "own, the same",
+              len(stat) == 2 and abs(stat[1] - MIC_HZ) <= 12 and
+              abs(stat[0] - MIC_PEAK / 32768) < 0.005,
+              f"peak, Hz {stat} {rec[-6:]}")
+
     # a headset in the jack (the panel link): its microphone, on the right
     # channel, hears the file too; pulled out, nothing again
     def right_peak():
-        out = con.run("arecord -q -D hw:NAU8822 -f S16_LE -r 48000 -c 2 -d 1 "
-                      "/tmp/rec.wav && sox /tmp/rec.wav -n remix 2 stat 2>&1",
-                      90) or []
-        m = [re.search(r"Maximum amplitude:\s+([\d.]+)", line) for line in out]
-        return next((float(x.group(1)) for x in m if x), None)
-    panel.s.sendall(b"headset 1\n")
-    time.sleep(1)
+        return (recorded("arecord -q -D hw:NAU8822 -f S16_LE -r 48000 -c 2 "
+                         "-d 1 /tmp/rec.wav && sox /tmp/rec.wav -n remix 2 "
+                         "stat 2>&1")[0] or [None])[0]
+    # (since build 2529 a driver of Linux's own has the jack: a plug, which
+    # the MCU reports, has it turn on the codec's microphone bias, by which
+    # the MCU then sees the mic and the buttons on the cable)
+    driver = con.run("ls -d /sys/bus/platform/drivers/flipper-one-headset "
+                     "2>/dev/null")
+    if driver:
+        blob = base64.b64encode(JACK_WATCH.encode()).decode()
+        con.run(f"echo {blob} | base64 -d > /tmp/jack.py; "
+                "(sudo python3 /tmp/jack.py > /tmp/jack.out 2>&1 &)", 30)
+        st.until(lambda: con.run("cat /tmp/jack.out"), 20 * slow, 1)
+    before = len(MCU_HEADSET.findall(st.log_text(d)))
+
+    def jack(what, state):
+        """@what in the jack, until the MCU has it as @state"""
+        panel.s.sendall(f"headset {what}\n".encode())
+        st.until(lambda: MCU_HEADSET.findall(st.log_text(d))[before:][-1:] ==
+                 [state], 10 * slow)
+        time.sleep(0.5)
+    jack("1", "00000011" if driver else "00000001")
     with_headset = right_peak()
-    panel.s.sendall(b"headset 0\n")
-    time.sleep(1)
+    if driver:
+        jack("volup", "00001011")
+        jack("1", "00000011")
+    jack("0", "00000000")
+    if driver:
+        want = ["0 0", "1 0", "1 1", "1 1 115", "1 1", "0 0"]
+        check("a headset in the jack: Linux has the plug from the MCU, then, "
+              "its mic's bias turned on, the mic; its volume up button "
+              "(KEY_VOLUMEUP) held and let go; and it pulled out",
+              st.until(lambda: con.run("cat /tmp/jack.out") == want,
+                       10 * slow, 1), str(con.run("cat /tmp/jack.out")))
+        con.run("sudo pkill -f /tmp/jack.py")
     without = right_peak()
     check("... and a headset's microphone, plugged in, and not once pulled out",
           with_headset is not None and without is not None and
           abs(with_headset - MIC_PEAK / 32768) < 0.005 and without < 0.001,
           f"{with_headset} {without}")
+    if pga and re.fullmatch(r"\d+,\d+", pga[-1]):
+        con.run(f"amixer -q -c NAU8822 cset name='PGA Volume' {pga[-1]}")
 
     # the guest's time against the host's, since its console first answered:
     # the generic timer counts at 24 MHz exactly (QEMU patch 0027; QEMU's own
@@ -2270,8 +2371,8 @@ def uboot_listed(linux, want, mark):
 def uboot_stop(con, linux, mark, timeout=300):
     """U-Boot stopped at its shell: `s` from its start on, until its prompt
     comes after @mark in the console's log (the line cleared then)"""
-    end = time.time() + timeout
-    while time.time() < end:
+    end = st.pace() + timeout
+    while st.pace() < end:
         if re.search(r"(?m)^=> ?", text_of(linux)[mark:]):
             time.sleep(0.5)
             con.s.sendall(b"\x03")      # (the `s` that came after: away)
@@ -2309,7 +2410,7 @@ def uboot_pick(panel, linux, want, mark, shot=None):
     seq = uboot_listed(linux, want, mark)
     if seq is None:
         return None
-    end, stable = time.time() + 120, 0
+    end, stable = st.pace() + 120, 0
     while True:
         cur = uboot_selected(panel)
         if cur == seq:                  # (and still, 1.5 s on: no repeat of
@@ -2319,12 +2420,12 @@ def uboot_pick(panel, linux, want, mark, shot=None):
             time.sleep(0.5)
             continue
         stable = 0
-        if time.time() > end:
+        if st.pace() > end:
             return None
         if cur is not None:
             panel.tap("down" if cur < seq else "up", 0.15)
-        moved = time.time() + 6
-        while time.time() < moved and uboot_selected(panel) == cur:
+        moved = st.pace() + 6
+        while st.pace() < moved and uboot_selected(panel) == cur:
             time.sleep(0.2)
     time.sleep(0.5)
     screen = panel.screen()
@@ -2344,8 +2445,8 @@ def uboot_rockusb_checks(check, d, port):
     import fo_rockusb
     qout = d / "qemu.out"
     con = Console(d / "linux.sock")
-    end, seen = time.time() + 120, ""
-    while time.time() < end:
+    end, seen = st.pace() + 120, ""
+    while st.pace() < end:
         with con.lock:
             seen = ESC.sub("", con.buf)
         if "=>" in seen:

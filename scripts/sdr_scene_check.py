@@ -21,6 +21,7 @@ scripts/fetch_birriasdr.py's release. Standard library only.
 """
 import argparse
 import math
+import os
 import pathlib
 import shutil
 import struct
@@ -88,7 +89,7 @@ def main():
     out = pathlib.Path(args.out or tempfile.mkdtemp(prefix="fo-sdrscene-"))
     out.mkdir(parents=True, exist_ok=True)
     scene = recordings(out)
-    name = f"sdrscene-{int(t0) % 100000}"
+    name = f"sdrscene-{os.getpid()}"
     d = ROOT / "devices" / name
     if d.exists():
         sys.exit(f"{d} is there already")

@@ -108,14 +108,61 @@ class Checks:
         return ok
 
 
+class Pace:
+    """The seconds this script's devices had, by which its limits count. On
+    a PC with more to run than it has CPUs, the emulator's threads wait for
+    one as well as run, and the device is that much slower: a limit in the
+    wall's seconds would measure the PC. The kernel has both times for each
+    thread (/proc/PID/task/TID/schedstat). On an idle PC it is the wall's
+    clock."""
+
+    def __init__(self):
+        self.at = self.wall = time.monotonic()
+        self.share = 1.0
+        self.seen = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def threads():
+        """each thread's time on a CPU and its wait for one (ns), of the
+        devices named for this script's process ID"""
+        now = {}
+        for f in (ROOT / "devices").glob(f"*-{os.getpid()}/qemu.pid"):
+            try:
+                tasks = os.listdir(f"/proc/{int(f.read_text())}/task")
+                for t in tasks:
+                    path = pathlib.Path("/proc", t, "schedstat")
+                    now[t] = [int(n) for n in path.read_text().split()[:2]]
+            except (OSError, ValueError):
+                pass                    # (gone, or a thread of it)
+        return now
+
+    def __call__(self):
+        with self.lock:
+            wall = time.monotonic()
+            if wall - self.wall >= 0.5:
+                now = self.threads()
+                ran, waited = (sum(v[i] - self.seen.get(t, v)[i]
+                                   for t, v in now.items()) for i in (0, 1))
+                self.seen = now
+                self.share = (max(ran / (ran + waited), 0.05)
+                              if ran > 0 and waited > 0 else 1.0)
+                self.at += (wall - self.wall) * self.share
+                self.wall = wall
+            return self.at + (wall - self.wall) * self.share
+
+
+pace = Pace()
+
+
 def log_text(d):
     raw = (d / "mcu.log").read_bytes() if (d / "mcu.log").exists() else b""
     return re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace"))
 
 
 def wait_log(d, pattern, timeout):
-    end = time.time() + timeout
-    while time.time() < end:
+    end = pace() + timeout
+    while pace() < end:
         if re.search(pattern, log_text(d)):
             return True
         time.sleep(0.1)
@@ -123,8 +170,8 @@ def wait_log(d, pattern, timeout):
 
 
 def until(test, timeout, step=0.05):
-    end = time.time() + timeout
-    while time.time() < end:
+    end = pace() + timeout
+    while pace() < end:
         if test():
             return True
         time.sleep(step)
@@ -275,9 +322,9 @@ def cli(d, command, done, timeout, ctrl_c=False, usb=False, need=None):
         time.sleep(0.5)                 # DTR up: the session's banner first
         #                                 (a byte before it: FW-04)
     s.sendall(command.encode() + b"\r")
-    out, end = b"", time.time() + timeout
-    while time.time() < end or (need and time.time() < end + 20 and
-                                not re.search(need, plain(out))):
+    out, end = b"", pace() + timeout
+    while pace() < end or (need and pace() < end + 20 and
+                           not re.search(need, plain(out))):
         try:
             out += s.recv(1 << 16)
         except socket.timeout:
@@ -544,8 +591,8 @@ def body(check, name, d, out, port):
     s.connect(str(d / "cli.sock"))
     s.settimeout(0.2)
     s.sendall(b"input dump\r")
-    dump, end = b"", time.time() + 5
-    while b"Press CTRL+C to stop" not in dump and time.time() < end:
+    dump, end = b"", pace() + 5
+    while b"Press CTRL+C to stop" not in dump and pace() < end:
         try:
             dump += s.recv(1 << 16)
         except socket.timeout:
@@ -554,8 +601,8 @@ def body(check, name, d, out, port):
     panel.tap("up")
     time.sleep(0.3)
     panel.swipe(300, 500, 400)
-    end = time.time() + 2
-    while time.time() < end:
+    end = pace() + 2
+    while pace() < end:
         try:
             dump += s.recv(1 << 16)
         except socket.timeout:
@@ -621,13 +668,13 @@ def body(check, name, d, out, port):
 
         def settled(timeout=6, still=1.0):
             """the box once it has held still for @still seconds"""
-            end = time.time() + timeout
-            a, since = box(), time.time()
-            while time.time() < end:
+            end = pace() + timeout
+            a, since = box(), pace()
+            while pace() < end:
                 time.sleep(0.1)
                 if box() != a:
-                    a, since = box(), time.time()
-                elif time.time() - since >= still:
+                    a, since = box(), pace()
+                elif pace() - since >= still:
                     return a
             return None
 
