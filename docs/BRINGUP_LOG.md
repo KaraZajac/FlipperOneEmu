@@ -6367,7 +6367,7 @@ register headers.
        prevent. Its SDR read asks for 100 packets in 3 s, not a million samples: how
        many come, the PC decides.
      - **The checks:** `linux_check` 964 s (from the kept card, 98 checks), the smoke
-       test 72 s on f2 and 80 s on f1 at a load of 20, `--lora` 225 s: PASS. Before the
-       packet cleared unread was handed over again `--lora` had passed four times in
-       four, two of them held to 5 CPUs and to 3.5 (428 and 502 s), where it had failed
-       both times it was tried without the register's change.
+       test 72 s on f2 and 80 s on f1 at a load of 20, `--lora` 225 s: PASS. `--lora`
+       had passed four times in four before the packet cleared unread was handed over
+       again, too: twice as it is, once held to 5 CPUs (428 s) and once to 3.5 (502 s),
+       where without the register's change it had failed both times.
