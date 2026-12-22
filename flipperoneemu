@@ -183,6 +183,13 @@ def make_module(d, args):
             die("--module: which one? A file that describes it "
                 "(docs/MODULES.md), or its devices: hackrf,proxmark,gnss,"
                 "mcu=FILE.uf2")
+        module = json.loads(out.read_text())
+        mcu = module.get("mcu") or {}
+        for key, name in (("flash", "module-flash.bin"),
+                          ("otp", "module-otp.bin")):
+            if pathlib.Path(mcu.get(key, "")).name == name:
+                mcu[key] = str(d / name)        # (its folder was renamed)
+        out.write_text(json.dumps(module, indent=1) + "\n")
         return out
     if spec.endswith(".json"):
         f = pathlib.Path(spec).resolve()

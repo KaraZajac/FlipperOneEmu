@@ -1417,6 +1417,7 @@ class Air:
         self.modem = {"imsi": "001010123456789"}
         self.sent = []                          # (the modem's SMS, as sent)
         self.logging = bool(qmdl)
+        self.masks = 0                  # the times that changed
         self.buf = b""
         self.s = None
         if path:
@@ -1447,14 +1448,19 @@ class Air:
                     self.logging = bool(msg["modem"].get("logging"))
                 if "diag" in msg:
                     self.logging = bool(msg["diag"].get("logging"))
+                    self.masks += 1
                 if "sms" in msg:
                     self.sent.append(msg["sms"])
             if "modem" in self.modem and time.monotonic() >= end:
                 return
 
     def wait_logging(self):
-        while not self.logging:
-            self.poll(1)
+        """until a DIAG client has its logs on. It sets them one equipment
+        ID's after another's (LTE's last): until two seconds without more"""
+        seen = -1
+        while not self.logging or seen != self.masks:
+            seen = self.masks
+            self.poll(2)
 
     def send(self, msg):
         if self.s:

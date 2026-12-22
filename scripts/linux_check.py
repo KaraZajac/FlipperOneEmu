@@ -672,6 +672,23 @@ DIAG_SCENARIOS = ["catcher", "redirect-2g", "null-cipher", "nr-catcher",
 SMS_FRIEND = "+99955507788"             # (cell_air.py's FRIEND)
 
 
+def friend_listens(d):
+    """the modem's SMS taken and sent back (cell_air.py), until
+    friend_hangs_up(): on a busy PC the device takes minutes to send one"""
+    friend = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts" / "cell_air.py"), "-n", d.name,
+         "--listen", "1800", "--echo"], stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True)
+    friend.said = friend.stdout.readline()          # (connected)
+    return friend
+
+
+def friend_hangs_up(friend):
+    """what it heard"""
+    friend.terminate()
+    return friend.said + friend.communicate()[0]
+
+
 def modem_data_by_itself(con):
     """whether Flipper OS connects the modem's data by itself: from build
     2513 its NetworkManager's gsm profile, `cellular`, has no APN (so the
@@ -722,11 +739,7 @@ def sms_checks(check, con, d, qlog):
                   "(U)SIM data download from +99955501234: the SIM's"],
           f"{got} {log} air {air.returncode}")
     qmark = len(text_of(qlog))
-    listener = subprocess.Popen(
-        [sys.executable, str(ROOT / "scripts" / "cell_air.py"), "-n", d.name,
-         "--listen", "40", "--echo"], stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True)
-    time.sleep(2)                       # (connected)
+    listener = friend_listens(d)
     sent = con.run(
         "P=$(sudo mmcli -m 0 --messaging-create-sms=\"text='Hello from a "
         f"Flipper One',number='{SMS_FRIEND}'\" | grep -o 'SMS/[0-9]*'); "
@@ -735,11 +748,7 @@ def sms_checks(check, con, d, qlog):
         "message-reference/{print $2}' | xargs; for i in $(seq 30); do "
         "[ $(mmcli -m 0 --messaging-list-sms | grep -c received) -ge 2 ] && "
         "break; sleep 1; done", 120) or []
-    try:
-        heard = listener.communicate(timeout=60)[0]
-    except subprocess.TimeoutExpired:
-        listener.kill()
-        heard = listener.communicate()[0]
+    heard = friend_hangs_up(listener)
     (d / "cell-air-listen.log").write_text(heard)
     got = sms_list(con)
     check("... one sent (ModemManager's create and send: WMS Raw Send): "
@@ -794,11 +803,7 @@ def sms_at_checks(check, con, d, qlog, up="registered"):
     tpdu = bytes([0x11, 0, len(SMS_FRIEND) - 1]) + \
         cell_air.sms_digits(SMS_FRIEND) + bytes([0, 0, 0xa7, len(text)]) + \
         cell_air.gsm7(text)
-    listener = subprocess.Popen(
-        [sys.executable, str(ROOT / "scripts" / "cell_air.py"), "-n", d.name,
-         "--listen", "75", "--echo"], stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True)
-    time.sleep(2)                       # (connected)
+    listener = friend_listens(d)
     cmds = ["ATE0", "AT+CMGF=1", "AT+CSCS=\"GSM\"", "AT+CSDH=1",
             "AT+CPMS?", "AT+CMGL=\"ALL\"",
             f"AT+CMGS=\"{SMS_FRIEND}\"", ">Hi from AT", "wait:CMTI:40",
@@ -813,11 +818,7 @@ def sms_at_checks(check, con, d, qlog, up="registered"):
         "ModemManager; for i in $(seq 90); do mmcli "
         f"-m 0 2>/dev/null | grep -q 'state: .*{up}' && break; sleep 1; "
         "done; mmcli -m 0 --messaging-list-sms | tail -1", 300) or []
-    try:
-        heard = listener.communicate(timeout=90)[0]
-    except subprocess.TimeoutExpired:
-        listener.kill()
-        heard = listener.communicate()[0]
+    heard = friend_hangs_up(listener)
     (d / "cell-air-at.log").write_text(heard)
     want = [
         "OK", "OK", "OK", "OK",
@@ -842,6 +843,21 @@ def sms_at_checks(check, con, d, qlog, up="registered"):
           "(TP-MR 2): 'Hi from AT'" in heard and
           "(TP-MR 3): 'PDU mode'" in heard,
           f"{got} {heard[-300:]!r}")
+
+def fetch(con, path):
+    """a small file of the device's, over its console (no network here):
+    again if one of the kernel's messages came in the middle of it"""
+    for _ in range(5):
+        want = con.run(f"sudo sha256sum < {path} | cut -d' ' -f1", 60) or [""]
+        text = "".join(con.run(f"sudo base64 -w 2000 {path}", 90) or [])
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except ValueError:
+            continue
+        if hashlib.sha256(raw).hexdigest() == want[0].strip():
+            return raw
+    return b""
+
 
 def diag_frames(raw):
     """a QMDL's log packets (DIAG's frames, unescaped, their CRCs checked):
@@ -893,11 +909,7 @@ def diag_checks(check, con, d, qlog):
     log = con.run("grep -v '^log ' /tmp/cap.log; grep -c '^log ' "
                   "/tmp/cap.log; grep -E 'Identity Request|TAU Reject|EEA0|"
                   "PCI 37 ' /tmp/cap.log | sort | uniq -c", 60) or []
-    b64 = con.run("base64 -w 2000 /tmp/cap.qmdl", 60) or []
-    try:
-        raw = base64.b64decode("".join(b64))
-    except ValueError:
-        raw = b""
+    raw = fetch(con, "/tmp/cap.qmdl")
     live = diag_frames(raw)
     (d / "cap.qmdl").write_bytes(raw)
     played = d / "played.qmdl"
@@ -1416,7 +1428,13 @@ def pd_checks(check, con, panel, linux):
     panel.send(f"pd {PD_OFFER}")
     panel.send("usb 3")
     st.until(lambda: said(seen, "contract fixed"), 30, 0.5)
-    r = read()
+    r = None
+
+    def settled():                      # (TCPM is done with it a moment
+        nonlocal r                      # after the charger's message)
+        r = read()
+        return isinstance(r, dict) and r["online"] >= 1
+    st.until(settled, 15, 0.5)
     first = (said(seen, "contract fixed") or [""])[0]
     check("a USB PD charger plugged in (60 W, PPS up to 21 V): TCPM asks it "
           "over the FUSB302 for its most power, a fixed 20 V at 3 A; the "
@@ -2551,9 +2569,16 @@ def uboot_rockusb_checks(check, d, port):
     # (the image's bootcmd, but for its `else run bootcmd`: a U-Boot built
     # without its menu says so and comes back to its prompt, where the
     # bootcmd would scan again for ever: OS-12)
-    con.send("bootflow scan -l; if bootflow menu; then cls; bootflow boot; "
-             "fi")
-    time.sleep(1)
+    scan = "bootflow scan -l; if bootflow menu; then cls; bootflow boot; fi"
+    with con.lock:
+        mark = len(con.buf)
+    con.send(scan)
+
+    def taken():                        # (what U-Boot has not read by then
+        with con.lock:                  # goes with the connection)
+            return scan + "\n" in ESC.sub("", con.buf[mark:]).replace("\r",
+                                                                      "")
+    st.until(taken, 60, 0.2)
     con.s.close()                       # (the console takes one at a time)
 
 
@@ -3287,12 +3312,13 @@ def log_checks(check, d):
           ", ".join(sorted(set(bad))))
     # the warnings that were the emulator's own (log 96): the DDR blob's
     # word (the DRAM's kind), the UFS's clock gating wait, the GMACs' CSR
-    # clock
+    # clock; and a DMA channel stopped (log 183)
     mine = re.findall(r"unsupported memory type|Undefined ref clk gating|"
-                      r"clk_csr value out of range", k)
+                      r"clk_csr value out of range|dma-pl330.*Reset Channel",
+                      k)
     check("none of the warnings that were the emulator's (the DRAM's kind, "
-          "the UFS's clock gating wait, the GMACs' CSR clock)", not mine,
-          ", ".join(sorted(set(mine))))
+          "the UFS's clock gating wait, the GMACs' CSR clock, a DMA channel "
+          "reset)", not mine, ", ".join(sorted(set(mine))))
     check("no crash in the MCU's log", not st.CRASH.search(st.log_text(d)))
     late = k.count("Interrupt latency")
     print(f"      (the SD driver's interrupt-latency warnings: {late})")
