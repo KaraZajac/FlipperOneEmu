@@ -64,9 +64,10 @@ log UART (a PIO program on GPIO41).
 | `--speaker FILE.sbc` | What the Bluetooth speaker near it plays (A2DP), as raw SBC: `ffmpeg -f sbc -i FILE.sbc out.wav` |
 | `--nvme [FILE.img]` | An NVMe SSD in the M.2 slot (a blank 256 GB sparse image unless told). Not with `--modem`: the slot holds one card |
 | `--modem` | The 5G modem in the M.2 slot: [RADIOS.md](RADIOS.md#the-5g-modem) |
-| `--gnss LAT,LON[,ALT]` | Where the modem's GNSS receiver is (Greenwich unless told) |
+| `--gnss LAT,LON[,ALT]` | Where the modem's GNSS receiver is, or a module's (Greenwich unless told) |
 | `--lora [FILE.uf2]` | The LoRa module on the GPIO header: [RADIOS.md](RADIOS.md#lora) |
-| `--sdr-scene FILE`, `--sdr-speed SHARE` | What the SDR hears, and how fast its clock runs: [RADIOS.md](RADIOS.md#sdr) |
+| `--module [FILE.json]` | A module of your own there: a USB hub with a HackRF Pro, a Proxmark 5, a GNSS receiver, an RP2350 with your firmware. `--module hackrf,proxmark,gnss` for the devices alone: [MODULES.md](MODULES.md) |
+| `--sdr-scene FILE`, `--sdr-speed SHARE` | What the SDR hears (and a module's HackRF), and how fast its clock runs: [RADIOS.md](RADIOS.md#sdr) |
 
 ## Talking to a running device
 

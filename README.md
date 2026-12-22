@@ -21,6 +21,8 @@ does the same for the Flipper Zero. It is not made by Flipper Devices.
   battery and charger; Flipper OS with FlipCTL on the Flipper's screen.
 - **The radios:** Wi-Fi and Bluetooth, the SDR, a 5G modem and LoRa, with shared airs that
   several emulated Flipper Ones can use at once.
+- **Modules of your own** on the GPIO port, before there is hardware: a USB hub with a
+  HackRF, a Proxmark, a GNSS receiver and a controller that runs your firmware.
 - **Everything around them:** microSD, UFS and NVMe storage, Ethernet, USB and the board's
   hub, a USB PD charger (with PPS) for the USB-C port, HDMI, sound, and booting and
   installing as the device does.
@@ -61,6 +63,7 @@ scripts/fetch_os.py          # a Flipper OS build (2 GB)
 | [Using the launcher](docs/USAGE.md) | Every option and command |
 | [What is emulated](docs/HARDWARE.md) | The hardware, part by part |
 | [Radios](docs/RADIOS.md) | Wi-Fi, Bluetooth, the SDR, the 5G modem and LoRa |
+| [A module of your own](docs/MODULES.md) | USB devices and a controller on the GPIO port, and what its USB carries |
 | [Booting and installing](docs/BOOTING.md) | U-Boot, the MaskROM, the installer, firmware updates |
 | [Making apps](docs/APPS.md) | FlipCTL's apps in the emulator |
 | [Your own MCU firmware](docs/MCU_FIRMWARE.md) | Running a firmware you built |

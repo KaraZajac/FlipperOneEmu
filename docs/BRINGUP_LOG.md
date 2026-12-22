@@ -6371,3 +6371,156 @@ register headers.
        had passed four times in four before the packet cleared unread was handed over
        again, too: twice as it is, once held to 5 CPUs (428 s) and once to 3.5 (502 s),
        where without the register's change it had failed both times.
+182. **A module of one's own on the GPIO header (`run --module`): a USB hub, a HackRF
+     Pro, a Proxmark 5, a GNSS receiver, and an RP2350 that switches them, at the pace
+     of a real USB 2.0 port.** The header took one USB device, the LoRa module. It takes
+     a module as its builder describes it now, so that the module's software, and
+     whether its devices fit through the port, can be tried before there is hardware
+     ([MODULES.md](MODULES.md)).
+     - **The module (`gpio_module.c`):** a JSON file has a hub (a USB2514B, which
+       `sl6341.c` is too: 0424:2514, a transaction translator a port) and up to four
+       devices: the models below, any USB device of QEMU's (a real one of this PC's
+       through `usb-host`), an RP2350 with its builder's firmware. That one's GPIOs
+       switch a port's supply or hold its device in reset; the file has its straps, the
+       voltages at its ADC, and chips on its I2C (an INA3221, `ina3221.c`, that measures
+       the module's supply and its ports'). A device whose supply goes is off the bus
+       and forgets what it was told. The LoRa module's code moved here, as it was.
+     - **USB's time (`usb_wire.c`):** QEMU's USB devices answer as fast as they are
+       asked. These take the time that the specification gives a transfer: 19 packets of
+       64 bytes a frame on a full-speed wire (1.2 MB/s), 13 of 512 a microframe at high
+       speed (53 MB/s), a full-speed device's packets as split transactions on the
+       high-speed bus above the hub, which all share. A HackRF at 20 MSps takes 75 % of
+       it, a Proxmark flat out 7 %, a receiver at 25 Hz 0.2 %. Two HackRFs at 20 MSps,
+       which would need 150 %, got 26.5 and 26.2 MB/s, the bus 98 and 99 % in use. The
+       LoRa module's RP2350 keeps to it too (`fo_usb_dev.c`: 20 us a packet before, 52
+       now).
+     - **HackRF Pro (`usb_hackrf.c`):** its USB protocol, as firmware 2026.01.3 has it
+       (API 1.10): receiving, sending, sweeping. Debian 13's tools (2024.02.1, older
+       than the Pro: "Board ID Number: 5 (unknown)") work with it: `hackrf_info`,
+       `hackrf_transfer` both ways, `hackrf_sweep`. It hears the Wi-Fi chip's scene
+       (`rf_scene.c` now), with a broadcast station and a remote control added for the
+       lower bands. The radio has 64 KB of buffer, 1.6 ms at 20 MSps, and an emulated
+       computer is often later than that: its clock waits then, or, with `lossy`,
+       samples are lost as the firmware counts them. The scene is made on a thread of
+       its own, 32 blocks ahead: on QEMU's main thread it took 69 % of a core at 20
+       MSps, and every device waited for it.
+     - **Proxmark 5 (`usb_proxmark.c`):** a stand-in, its client's frames without its
+       firmware. Iceman's `pm3`, built for arm64 from its source of 10 December
+       (capabilities 13), takes it for a Proxmark 5: `hw version`, `hw status` with its
+       speed test, `hw tune`, `hf search` and `hf mfu` with an NTAG215, `lf search` with
+       an EM4100, whose signal the client demodulates itself.
+     - **u-blox NEO-M9N (`usb_ublox.c`):** its descriptors as a kernel patch's `lsusb`
+       has them, NMEA 4.11 of four systems, and UBX: its version, settings and rates,
+       and thirteen of its navigation messages, each decoded with pyubx2's tables to the
+       right size and values. Debian's `gpsd` (3.25) takes it for a NEO-M9N, SPG 4.04,
+       with a 3D fix where `--gnss` put it and its 32 satellites. In the first version
+       gpsd had a fix and an empty sky: it asks for the satellites in UBX, and sets the
+       port with the old UBX-CFG-PRT.
+     - **How they fare together,** each device with a program of its own: with the
+       HackRF at 20 MSps, 39.8 MB/s of 40 from it, 970 kB/s in the Proxmark's speed test
+       and the receiver's 25 solutions a second, the bus 81 % in use. That is on a calm
+       PC. With the PC at work on other things the emulated CPU is late for the samples:
+       17 to 36 MB/s, the HackRF's clock waiting; at 10 MSps still 18 to 20 of 20.
+     - **What a real port may have less of,** which nobody has measured: the time a host
+       spends asking open serial ports that have nothing; and the RK3576's USB
+       controller, whose device tree turns its park mode off at high speed
+       (`snps,parkmode-disable-hs-quirk`, in mainline's too). By Synopsys's databook, as
+       the kernel's commit d21a797a3eeb quotes it, it then asks for one packet at a
+       time.
+     - **Who may open them:** FlipCTL's apps are in `dialout` and so have the serial
+       ports, but not in `plugdev`, the group that Debian's rule gives the HackRF to; a
+       shell's user is in neither.
+     - **Found on the way, in the RP2350's model,** by MicroPython, the module's
+       firmware in the check (`scripts/fetch_module.py`): it waited for ever for the
+       flash's select in IO_QSPI's status, which read 0; and a pin just set up read as
+       before, because a write to its pad (its isolation, which the Pico SDK lets go
+       last) did not work the pins out again. A module's RP2350 that resets alone lets
+       go of its pins to what they switch.
+     - **The check:** `linux_check --module` starts `examples/module-hub.json`:
+       MicroPython's prompt reads its strap, its ADC and the INA3221, and switches the
+       HackRF and the Proxmark on; `scripts/module_usb.py`, which needs nothing
+       installed, talks to each, then to all at once; a reset of the RP2350 takes both
+       off the bus. A module's kept file follows its device's folder when that is
+       renamed.
+     - **Removed:** Flipper OS build 2512, which entry 180 kept, and the device made
+       from it.
+     - **The checks** are entry 184's.
+183. **The main loop gives way: a frame on its way to the display had stopped every CPU
+     at its devices for up to 70 ms.** Found with entry 182's module: Iceman's `pm3`
+     waits 20 ms at most for the rest of a serial frame, and its speed test failed in 9
+     of 200 runs, on a calm PC too.
+     - **What it was.** The Proxmark's data waited for 15 to 70 ms with no read queued,
+       nine times in twenty runs. A note of where each CPU was at those moments: idle,
+       or at a device access (the xHCI's doorbell, the GIC's end of interrupt, the
+       timer), all of them waiting for the BQL, while the main loop went round and
+       round. It had two things to do: the PL330's transfer of a frame to SPI0, and that
+       frame's bits through the MCU's PIO (`host_spi.c`). Both cut their work into
+       slices so that the CPUs get their turn. But a mutex is not handed over: with work
+       left the main loop's poll does not wait, and it has the BQL again before a CPU
+       that waited is awake. And `host_spi.c`'s pauses were the DMA's turns.
+     - **The main loop (QEMU patch 0034)** owes the others the time that it had the BQL
+       now, 0.5 ms at most. Once that is 0.2 ms it gives way for as long, while somebody
+       waits. It waits awake: a first version slept, whether or not anybody wanted the
+       BQL. That did as well on a calm PC, but on a busy one the thread got its place
+       back late: at a load of 49 a USB PD charger's negotiation was reset 32 times in
+       ten plug-ins, and 21 times before.
+     - **The PL330 (patch 0033)** took each byte through its queues and an address
+       translation, twice: 32 cycles for a burst of sixteen, 35 to 42 ms for a frame of
+       37 KB. A load or a store goes whole now: 9 to 18 ms.
+     - **And an old fault of its:** "dma-pl330 2ab90000.dma-controller: Reset Channel-0
+       CS-400f FTC-80000000", on a loaded PC, the transfer lost with it. Since patch
+       0012 a channel's turn ended after 256 cycles, inside a burst too. Its bytes at
+       the head of the FIFO that all channels share then held up the next one, which the
+       deadlock check stopped. Now a turn ends between bursts, and a channel is locked
+       up only when none can go on. Tried on the controller alone (the Zynq board's,
+       over qtest: random transfers on one to eight channels at once, their request
+       lines toggling, and a pause between the DMAC's runs, since qtest's clock stands
+       still): before, 240 channels stopped in 200 cases of one or two at once; now none
+       in 4,800 cases of up to eight, every byte right.
+     - **What it gives,** the old and the new at work at the same moments on one PC: at
+       a load of 19 to 30 (medians of five rounds) the worst read of an I2C register
+       took 35 ms, not 70, and the worst of 1 ms sleeps was 20 ms late, not 56; on a
+       calm PC 9 ms, not 37, and 7, not 19. `pm3`'s speed test: 40 of 40. What is common
+       is as it was: the medians and the 99 % of both, reads from the card, the network,
+       a process switch, a HackRF's samples, a charger's negotiation on a busy PC.
+     - **Not this:** the SD driver's "Interrupt latency" warnings. In one busy stretch
+       the old one had 249 of them and the new one 267; they come with the PC's load, as
+       earlier entries say.
+     - **The checks on a loaded PC** (load 50 to 70, from other work) failed in five
+       places where they were too early, not the device wrong. TCPM's first contract
+       with a charger was read once, right after the charger's message. `cell_air.py
+       --wait` played as soon as the modem logged anything, but a DIAG client turns its
+       logs on one equipment ID after another, LTE's last: the first four packets were
+       missing, twice the same. The friend that sends the modem's SMS back listened for
+       40 and 75 s, which were over before the device had sent one. U-Boot's scan was
+       typed and the console left a second later, with the last 15 of its 64 characters
+       not read yet, which went with the connection. And a capture read over the console
+       had a kernel message in it. Now they wait for what they need, and the capture
+       comes with its checksum.
+     - **The checks** are entry 184's, which the last of them led to.
+184. **A program ran as what its page of memory had held before.** The U-Boot check of
+     entry 183, on a loaded PC, ended twice with ModemManager killed by a signal at its
+     restart. On the device that happened at every start from some moment on: "*** stack
+     smashing detected ***", as glibc's iconv loaded its UTF-16 converter.
+     - **What it was.** The converter's file was right in the page cache, by its
+       package's checksum. A copy of it worked. And with fresh translations (the
+       monitor's `one-insn-per-tb on`) the file itself worked, and failed again with the
+       old ones back: QEMU ran TBs made from what the page had held earlier.
+     - **Why.** A page with TBs in it is written through a slow path that invalidates
+       them. The vCPU that makes the page's first TB clears the page's dirty flag, then
+       marks each vCPU's TLB entries for it, under that TLB's lock.
+       `tlb_set_page_full()` looked at the flag before it took the lock: if the other
+       vCPU did both in between, the new entry went unmarked, and what was written
+       through it left the TBs alone. The gap is some instructions long, but on a PC
+       with more to do than CPUs the host stops a thread there for milliseconds. This is
+       QEMU's own code (11.1.3).
+     - **Mended (QEMU patch 0035):** the flag is looked at with the lock held, there and
+       before `tlb_set_dirty()`.
+     - **Tried** with the gap stretched to 0.3 ms at every fourth fill of the kernel's
+       linear map, and a page of code rewritten, read and run by three processes at the
+       same moments: before, 8 of 16,000 runs were the page's earlier code; now none of
+       37,000.
+     - **The checks,** all of them, on the build with entries 182 to 184: PASS.
+       `smoke_test` on both boards (52 and 56 s), `linux_check` in full (926 s),
+       `--uboot` (642 s), `--module` (178 s), `--lora` (273 s), `--mcu-update` (294 s),
+       `--maskrom` (16 s), `sdr_scene_check`, `wifi_air_check`, `bt_air_check`.

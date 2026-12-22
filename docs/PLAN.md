@@ -280,7 +280,11 @@ screen and its CLI.
       boot's busy vCPU time halved) (2026-11-27, log 119); a restart's kernel and
       initrd written back by the boot CPU, its translations flushed first: the
       RK3576 restarts at once, where the main loop was held 10 s (2026-11-28, log
-      123)
+      123); after long work the main loop gives way to a CPU that waits for the BQL,
+      and the display's DMA takes a burst at once (patches 0033 and 0034: the worst
+      read of an I2C register, on a calm PC, 9 ms and not 37) (2026-12-22, log 183);
+      a page's TBs no longer outlive its contents (patch 0035, a race of QEMU's own)
+      (2026-12-22, log 184)
 - ☑ Wi-Fi (the MT7921 on USB, its Bluetooth there too, log 99): mt7921u on its
       interface 3, its real firmware through the emulated MCU, the interface
       NetworkManager's and FlipCTL's, scans that complete (2026-11-26, log 101); an
@@ -455,6 +459,14 @@ same modules. The modules, as the Kickstarter (2026-11-17 to 12-17, shipping fro
       a FlipCTL app on it; `linux_check --lora`. Not yet: MeshCore and Reticulum
       (no published build of theirs for this RP2350 and SX1262), Flipper's own
       firmware, the module's I2C (GPS)
+- ☑ A module of one's own (`run --module`, `gpio_module.c`, docs/MODULES.md): a USB hub on
+      the header (a USB2514B) with up to four devices, as a file describes it; an RP2350
+      with its builder's firmware, whose pins switch the others' supplies; a HackRF Pro
+      (`usb_hackrf.c`: libhackrf's protocol, the SDR's scene, 20 MSps), a Proxmark 5
+      (`usb_proxmark.c`: its client's frames, a tag at 13.56 MHz and one at 125 kHz), a
+      u-blox NEO-M9N (`usb_ublox.c`: NMEA, UBX), an INA3221; the time each takes on USB
+      2.0 kept to (`usb_wire.c`); `linux_check --module` (2026-12-22, log 182). Not
+      modelled: the Proxmark's own firmware (an AT32F435), its other tags
 - ☐ The SDR module, once its chip is published
 
 ## Not planned

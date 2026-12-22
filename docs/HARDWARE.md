@@ -77,6 +77,9 @@ firmware's default) and the older F0B0C1 (`run --board f1`).
 - **5G:** a Quectel RM520N-GL in the M.2 slot, on a network of its own: data, SMS, GNSS,
   and its Qualcomm DIAG port, which EFF's Rayhunter reads.
 - **LoRa:** the module on the GPIO header, running Meshtastic's firmware, on a shared air.
+- **A module of your own** on the GPIO header instead: a USB hub with a HackRF Pro, a
+  Proxmark 5, a GNSS receiver and an RP2350 with your firmware behind it, at the pace of a
+  real USB port ([MODULES.md](MODULES.md)).
 
 ## Booting and installing
 

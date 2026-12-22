@@ -71,7 +71,10 @@ the model does not do yet, so these apps start and wait for samples
 The chip hears a scene: noise, carriers at 2425, 2452.5 and 5500 MHz, the access point's
 networks on their channels (`run --wifi`: beacons and traffic), and an analog FPV
 transmitter on F4 (5800 MHz, PAL), whose picture the FPV Receiver of November 2026
-showed. Its samples never come faster than real time. An app whose DSP the emulated CPU
+showed. A HackRF on the GPIO port ([MODULES.md](MODULES.md)) hears the same scene without
+the access point, and below the chip's bands a broadcast station at 100.1 MHz (FM, a 1 kHz
+tone) and a remote control at 433.92 MHz (on-off keyed, pressed for half a second every
+two). The chip's samples never come faster than real time. An app whose DSP the emulated CPU
 cannot keep up with, as that FPV Receiver's video, works with the SDR's clock slowed
 (`run --sdr-speed 0.05`).
 
@@ -85,6 +88,8 @@ cat > scene.txt <<'END'
 tone 2430 -50                         # a carrier
 wifi 2462 -45                         # an 802.11 transmitter on channel 11
 fpv 5740 -50                          # an analog FPV transmitter (F1)
+fm 98.5 -45                           # a broadcast station, for a HackRF
+ook 868.35 -50                        # a remote control: the 24-bit code 0x123458
 iq 2441 -55 drone.cs16 20e6           # a recording at 20 MSps: cs16, cs8, cu8, cf32
 END
 ./flipperoneemu run --linux --net --sdr-scene scene.txt --detach
