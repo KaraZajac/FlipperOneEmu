@@ -58,6 +58,7 @@ arm_common_ss.add(when: 'CONFIG_FLIPPER_ONE', if_true: files(
   'sx1262.c',
   'mt7921.c',
   'mt7921_sdr.c',
+  'rf_scene.c',
   'rm520n.c',
   'rm520n_sms.c',
   'sae.c',
