@@ -944,6 +944,42 @@ static void adc_write(RP2Block *b, hwaddr reg, uint32_t value)
     }
 }
 
+/* ------------------------------------------------------------ PADS_BANK0 */
+
+/* a pad's register: its pulls, its output disabled, its isolation, which the
+ * Pico SDK lets go last as it sets a pin up: the pin's level follows */
+static void pads_bank0_write(RP2Block *b, hwaddr reg, uint32_t value)
+{
+    uint32_t old = b->regs[reg / 4];
+
+    b->regs[reg / 4] = value;
+    if (value != old) {
+        rp2350_pins_update(b->soc, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
+/* --------------------------------------------------------------- IO_QSPI */
+
+/*
+ * The QSPI pins' functions: registers, but for the flash's chip select, whose
+ * STATUS says what QMI drives on it (OUTTOPAD, OETOPAD, INFROMPAD): high
+ * between the flash's transfers, which MicroPython waits for before it
+ * changes QMI's timing.
+ */
+#define QSPI_SS_STATUS      0x18
+#define STATUS_OUTTOPAD     0x00000200
+#define STATUS_OETOPAD      0x00002000
+#define STATUS_INFROMPAD    0x00020000
+
+static uint32_t io_qspi_read(RP2Block *b, hwaddr reg)
+{
+    if (reg == QSPI_SS_STATUS) {
+        return STATUS_OETOPAD | (b->soc->qmi.flash.selected ? 0 :
+                                 STATUS_OUTTOPAD | STATUS_INFROMPAD);
+    }
+    return b->regs[reg / 4];
+}
+
 /* ------------------------------------------------------------------------ */
 
 void rp2350_sys_realize(RP2350State *s)
@@ -981,9 +1017,10 @@ void rp2350_sys_realize(RP2350State *s)
     }
     s->adc_mv[8] = 706;                             /* the sensor: 27 C */
     /* the pads: kept (rp2350_gpio.c reads them); the QSPI pins' blocks too */
-    rp2_block_init(s, &s->io_qspi, "rp2350.io_qspi", 0x40030000, NULL, NULL);
+    rp2_block_init(s, &s->io_qspi, "rp2350.io_qspi", 0x40030000,
+                   io_qspi_read, NULL);
     rp2_block_init(s, &s->pads_bank0, "rp2350.pads_bank0", 0x40038000,
-                   NULL, NULL);
+                   NULL, pads_bank0_write);
     rp2_block_init(s, &s->pads_qspi, "rp2350.pads_qspi", 0x40040000,
                    NULL, NULL);
 }

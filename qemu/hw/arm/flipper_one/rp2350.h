@@ -365,6 +365,8 @@ struct RP2350State {
     uint64_t pin_level;
     uint64_t ext_drive, ext_level;      /* the board: pins it drives, to what */
     uint64_t ext_pullup;                /* ... and pulls up (I2C's resistors) */
+    uint64_t strap_drive, strap_level;  /* ... and always drives, its resets
+                                           through */
     uint32_t gpio_edges[6];             /* INTR's latched edges, 8 pins each */
     RP2PinListener pin_listener[RP2_PINS][2];
     RP2PinUart log_uart;
@@ -466,6 +468,8 @@ void rp2350_gpio_reset(RP2350State *s);
 void rp2350_pins_update(RP2350State *s, int64_t when_ns);
 /* the board drives @pin: 0 low, 1 high, -1 lets go */
 void rp2350_pin_drive(RP2350State *s, int pin, int level);
+/* ... or has it at @level always: a strap */
+void rp2350_pin_strap(RP2350State *s, int pin, bool level);
 /*
  * ... or drives @mask's pins to @levels at @when_ns, which may be ahead of
  * the virtual clock: a fast bus clocked out in bursts (host_spi.c).  The PIO

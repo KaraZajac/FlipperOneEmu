@@ -171,6 +171,13 @@ void rp2350_pin_drive(RP2350State *s, int pin, int level)
     rp2350_pins_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
+void rp2350_pin_strap(RP2350State *s, int pin, bool level)
+{
+    s->strap_drive |= 1ull << pin;
+    s->strap_level = deposit64(s->strap_level, pin, 1, level);
+    rp2350_pin_drive(s, pin, level);
+}
+
 /* whether a core takes an interrupt from @pin (PROCn_INTE or INTF) */
 static bool pin_watched(RP2350State *s, int pin)
 {
@@ -434,8 +441,15 @@ void rp2350_gpio_reset(RP2350State *s)
         CTRL(s, pin) = 0x1f;                        /* FUNCSEL: NULL */
     }
     memset(s->gpio_edges, 0, sizeof(s->gpio_edges));
-    s->ext_drive = s->ext_level = 0;
-    s->pin_level = 0;
+    s->ext_drive = s->strap_drive;
+    s->ext_level = s->strap_level;
     s->log_uart.busy = false;
     s->log_uart.level = true;
+    if (!s->cluster_id) {
+        s->pin_level = 0;                       /* (the board starts too) */
+    } else {
+        /* a module's RP2350 alone: what it switched sees it let go */
+        rp2350_pins_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        memset(s->gpio_edges, 0, sizeof(s->gpio_edges));
+    }
 }
