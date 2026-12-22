@@ -1,0 +1,240 @@
+From: FlipperOneEmu
+Subject: [PATCH] hw/dma/pl330: a burst at once, and turns that end between bursts
+
+A channel's cycle executed an instruction, one beat of a load and one of a
+store. Each beat took both queues' search, the MFIFO's modulo arithmetic
+byte by byte and an address translation, and since a store waits for the
+load before it, a burst of sixteen single bytes, as Linux writes a frame to
+a SPI controller with, took 32 cycles: a frame of 37 KB some 40 ms of the
+host's, the BQL held.
+
+Execute a load, and a store, whole: as far as the MFIFO has room, or holds
+the store's data. What a load reads from RAM comes with one access; a
+device still sees each beat, as wide as it was. That frame takes 9 ms.
+
+And let a channel's turn end between bursts, with the MFIFO empty. Since a
+run is cut into slices (the patch before), a turn could end with a burst
+loaded whose store had not been issued: its bytes at the MFIFO's head kept
+the next channel's stores in the write queue, and once those had filled it,
+nothing could go on. The deadlock check then took that next channel, which
+had done nothing wrong, for locked up (Linux: "dma-pl330 ...: Reset
+Channel-0 ... FTC-80000000"). A channel is locked up now when no channel can
+go on.
+
+---
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -1164,55 +1164,72 @@
+ /* Try to execute 1 instruction in each channel, one instruction from read
+    queue and one instruction from write queue. Number of successfully executed
+    instructions is returned. */
+-static int pl330_exec_cycle(PL330Chan *channel)
++/* How many of @n beats of @len bytes from @addr on one read may take: all of
++ * them in RAM; elsewhere a beat is an access of its own. */
++static int pl330_beats_at_once(PL330State *s, uint32_t addr, int len, int n)
+ {
+-    PL330State *s = channel->parent;
+-    PL330QueueEntry *q;
+-    int i;
+-    int num_exec = 0;
+-    int fifo_res = 0;
+-    uint8_t buf[PL330_MAX_BURST_LEN];
++    hwaddr xlat, size = len * n;
++    MemoryRegion *mr;
+ 
+-    /* Execute one instruction in each channel */
+-    num_exec += pl330_chan_exec(channel);
++    RCU_READ_LOCK_GUARD();
++    mr = address_space_translate(s->mem_as, addr, &xlat, &size, false,
++                                 MEMTXATTRS_UNSPECIFIED);
++    return memory_region_is_ram(mr) ? MAX(size / len, 1) : 1;
++}
+ 
+-    /* Execute one instruction from read queue */
+-    q = pl330_queue_find_insn(&s->read_queue, PL330_UNTAGGED, true);
+-    if (q != NULL && q->len <= pl330_fifo_num_free(&s->fifo)) {
++/* Execute a load: its beats, as long as the MFIFO has room.  Returns how many
++ * there were. */
++static int pl330_exec_load(PL330State *s, PL330QueueEntry *q)
++{
++    uint8_t buf[PL330_MAX_BURST_LEN];
++    int num_exec = 0;
++
++    while (q->n && q->len <= pl330_fifo_num_free(&s->fifo)) {
+         int len = q->len - (q->addr & (q->len - 1));
++        int n = MIN(q->n, MIN(sizeof(buf), pl330_fifo_num_free(&s->fifo)) /
++                          q->len);
+ 
++        if (n > 1) {
++            n = q->inc && len == q->len ?
++                pl330_beats_at_once(s, q->addr, len, n) : 1;
++        }
++        len *= n;
+         dma_memory_read(s->mem_as, q->addr, buf, len,
+                         MEMTXATTRS_UNSPECIFIED);
+         trace_pl330_exec_cycle(q->addr, len);
+         if (trace_event_get_state_backends(TRACE_PL330_HEXDUMP)) {
+             pl330_hexdump(buf, len);
+         }
+-        fifo_res = pl330_fifo_push(&s->fifo, buf, len, q->tag);
+-        if (fifo_res == PL330_FIFO_OK) {
+-            if (q->inc) {
+-                q->addr += len;
+-            }
+-            q->n--;
+-            if (!q->n) {
+-                pl330_queue_remove_insn(&s->read_queue, q);
+-            }
+-            num_exec++;
++        pl330_fifo_push(&s->fifo, buf, len, q->tag);
++        if (q->inc) {
++            q->addr += len;
+         }
++        q->n -= n;
++        num_exec += n;
++    }
++    if (!q->n) {
++        pl330_queue_remove_insn(&s->read_queue, q);
+     }
++    return num_exec;
++}
+ 
+-    /* Execute one instruction from write queue. */
+-    q = pl330_queue_find_insn(&s->write_queue, pl330_fifo_tag(&s->fifo), true);
+-    if (q != NULL) {
++/* Execute a store: its beats, as long as the MFIFO's head is its data.
++ * Returns how many there were. */
++static int pl330_exec_store(PL330State *s, PL330QueueEntry *q)
++{
++    uint8_t buf[PL330_MAX_BURST_LEN];
++    int num_exec = 0;
++
++    do {
+         int len = q->len - (q->addr & (q->len - 1));
++        int fifo_res = PL330_FIFO_OK;
+ 
+         if (q->z) {
+-            for (i = 0; i < len; i++) {
+-                buf[i] = 0;
+-            }
++            memset(buf, 0, len);
+         } else {
+             fifo_res = pl330_fifo_get(&s->fifo, buf, len, q->tag);
+         }
+-        if (fifo_res == PL330_FIFO_OK || q->z) {
++        if (fifo_res == PL330_FIFO_OK) {
+             dma_memory_write(s->mem_as, q->addr, buf, len,
+                              MEMTXATTRS_UNSPECIFIED);
+             trace_pl330_exec_cycle(q->addr, len);
+@@ -1224,49 +1241,68 @@
+             }
+             num_exec++;
+         } else if (fifo_res == PL330_FIFO_STALL) {
+-            pl330_fault(&channel->parent->chan[q->tag],
+-                                PL330_FAULT_FIFOEMPTY_ERR);
++            pl330_fault(&s->chan[q->tag], PL330_FAULT_FIFOEMPTY_ERR);
+         }
+         q->n--;
+-        if (!q->n) {
+-            pl330_queue_remove_insn(&s->write_queue, q);
+-        }
++    } while (q->n && (q->z || pl330_fifo_tag(&s->fifo) == q->tag));
++    if (!q->n) {
++        pl330_queue_remove_insn(&s->write_queue, q);
+     }
++    return num_exec;
++}
++
++/* An instruction of the channel's, a load and a store from the queues.
++ * Returns what was done: the instruction and each beat count one. */
++static int pl330_exec_cycle(PL330Chan *channel)
++{
++    PL330State *s = channel->parent;
++    PL330QueueEntry *q;
++    int num_exec = pl330_chan_exec(channel);
+ 
++    q = pl330_queue_find_insn(&s->read_queue, PL330_UNTAGGED, true);
++    if (q != NULL) {
++        num_exec += pl330_exec_load(s, q);
++    }
++    q = pl330_queue_find_insn(&s->write_queue, pl330_fifo_tag(&s->fifo), true);
++    if (q != NULL) {
++        num_exec += pl330_exec_store(s, q);
++    }
+     return num_exec;
+ }
+ 
+ /*
+- * A run of the DMAC gives each channel (and the manager) at most
+- * PL330_EXEC_SLICE cycles at a turn, and executes at most one slice per
+- * channel in all before the rest of the machine goes on: what is left runs
+- * from the timer, at once.  Without a bound, a transfer to a peripheral
+- * that never holds its request back (tens of kilobytes to a SPI
++ * A run of the DMAC gives each channel (and the manager) about
++ * PL330_EXEC_SLICE instructions and beats at a turn, and executes about one
++ * slice per channel in all before the rest of the machine goes on: what is
++ * left runs from the timer, at once.  Without a bound, a transfer to a
++ * peripheral that never holds its request back (tens of kilobytes to a SPI
+  * controller's TX FIFO) ran whole inside the register write that started
+  * it, with the BQL held for tens of milliseconds.  The first pass of a run
+  * always fits, so every channel has a turn in each.
++ *
++ * A turn ends between bursts, the MFIFO empty (PL330_EXEC_SLICE_MAX: for a
++ * program that never has it so).  Data left at its head would keep the other
++ * channels' stores in the write queue, and once that is full of them, the
++ * store that is to take it out has no place there.
+  */
+ #define PL330_EXEC_SLICE            256
++#define PL330_EXEC_SLICE_MAX        4096
+ 
+ static int pl330_exec_channel(PL330Chan *channel, int *budget)
+ {
+-    int insr_exec = 0;
++    PL330State *s = channel->parent;
++    int insr_exec = 0, n;
+ 
+     /* TODO: Is it all right to execute everything or should we do per-cycle
+        simulation? */
+-    while (insr_exec < PL330_EXEC_SLICE && *budget > 0) {
+-        if (!pl330_exec_cycle(channel)) {
+-            /* Detect deadlock */
+-            if (channel->state == pl330_chan_executing) {
+-                pl330_fault(channel, PL330_FAULT_LOCKUP_ERR);
+-            }
+-            /* Situation when one of the queues has deadlocked but all
+-             * channels have finished their programs should be impossible.
+-             */
++    while ((insr_exec < PL330_EXEC_SLICE && *budget > 0) ||
++           (insr_exec < PL330_EXEC_SLICE_MAX && s->fifo.num)) {
++        n = pl330_exec_cycle(channel);
++        if (!n) {
+             break;
+         }
+-        insr_exec++;
+-        (*budget)--;
++        insr_exec += n;
++        *budget -= n;
+     }
+ 
+     return insr_exec;
+@@ -1285,6 +1321,20 @@
+     } while (insr_exec && budget > 0);
+     if (budget <= 0) {
+         timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++        return;
++    }
++
++    /*
++     * Detect deadlock: no channel can go on.  (One that cannot may only wait
++     * for another's data to leave the MFIFO.)
++     */
++    if (s->manager.state == pl330_chan_executing) {
++        pl330_fault(&s->manager, PL330_FAULT_LOCKUP_ERR);
++    }
++    for (i = 0; i < s->num_chnls; i++) {
++        if (s->chan[i].state == pl330_chan_executing) {
++            pl330_fault(&s->chan[i], PL330_FAULT_LOCKUP_ERR);
++        }
+     }
+ }
+ 

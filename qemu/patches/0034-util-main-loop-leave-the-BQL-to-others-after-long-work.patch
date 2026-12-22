@@ -1,0 +1,181 @@
+From: FlipperOneEmu
+Subject: [PATCH] util/main-loop: leave the BQL to others after long work
+
+The main loop lets go of the BQL around its poll. When it has work left (a
+timer that is due), the poll does not wait, and the thread takes the BQL
+again within a microsecond or two: a pthread mutex goes to the first to
+come, and a vCPU's thread that waited for it is not awake by then. So a
+device that keeps the main loop busy, however thin it slices its work, keeps
+every vCPU waiting at its next device access or interrupt until it is done.
+A frame on its way to the Flipper One's display did that for 40 to 70 ms,
+and a program that waits 20 ms for the rest of a serial port's frame gave
+up.
+
+Have the main loop owe the others the time that it held the BQL, 0.5 ms at
+most, and give way for as long, once that is 0.2 ms: while a thread waits
+for it, or one did until 20 us ago, a CPU being on its way to its next
+device access then. bql_wanted() knows the threads in bql_lock(), and the
+CPUs woken from their halt, which take the BQL as they leave their wait.
+With nobody waiting it costs a look.
+
+It gives way awake. Asleep, the thread got its place back late on a PC with
+more to do than CPUs, and the devices' timers ran late with it.
+
+---
+--- a/include/qemu/main-loop.h
++++ b/include/qemu/main-loop.h
+@@ -384,6 +384,24 @@
+ void bql_unlock(void);
+ 
+ /**
++ * bql_wanted: Whether a thread waits for the Big QEMU Lock (BQL).
++ *
++ * That is one in bql_lock(), or a CPU's that was woken from its halt and
++ * takes the BQL as it leaves its wait.
++ */
++bool bql_wanted(void);
++
++/**
++ * bql_give_way: Let who waits for the Big QEMU Lock (BQL) have it.
++ * @until: get_clock()'s time to be back at, at the latest
++ *
++ * To be called without the BQL, by a thread that is about to take it again:
++ * the BQL goes to the first to come, not to who has waited. Returns once
++ * nobody has wanted it for a moment.
++ */
++void bql_give_way(int64_t until);
++
++/**
+  * BQL_LOCK_GUARD
+  *
+  * Wrap a block of code in a conditional bql_{lock,unlock}.
+--- a/stubs/iothread-lock.c
++++ b/stubs/iothread-lock.c
+@@ -23,6 +23,15 @@
+     assert(!bql_unlock_blocked);
+ }
+ 
++bool bql_wanted(void)
++{
++    return false;
++}
++
++void bql_give_way(int64_t until)
++{
++}
++
+ void bql_block_unlock(bool increase)
+ {
+     uint32_t new_value;
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -572,12 +572,56 @@
+  * The BQL is taken from so many places that it is worth profiling the
+  * callers directly, instead of funneling them all through a single function.
+  */
++static int bql_waiting;                 /* the threads in bql_lock_impl() */
++
++/* a CPU that is on its way from one device access to the next is back at the
++ * BQL within this */
++#define BQL_QUIET_NS    20000
++
++bool bql_wanted(void)
++{
++    CPUState *cpu;
++
++    if (qatomic_read(&bql_waiting)) {
++        return true;
++    }
++    RCU_READ_LOCK_GUARD();
++    CPU_FOREACH(cpu) {
++        if (qatomic_read(&cpu->halted) &&
++            (cpu_has_work(cpu) || !cpu_work_list_empty(cpu))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void bql_give_way(int64_t until)
++{
++    int64_t now = get_clock(), wanted = now;
++
++    /* (awake: a thread that gives up its CPU on a busy host is back late, and
++     * the main loop's timers with it) */
++    while (now < until && now - wanted < BQL_QUIET_NS) {
++        if (bql_wanted()) {
++            wanted = now;
++        }
++        for (int i = 0; i < 20; i++) {
++            cpu_relax();
++        }
++        now = get_clock();
++    }
++}
++
+ void bql_lock_impl(const char *file, int line)
+ {
+     QemuMutexLockFunc bql_lock_fn = qatomic_read(&bql_mutex_lock_func);
+ 
+     g_assert(!bql_locked());
+-    bql_lock_fn(&bql, file, line);
++    if (qemu_mutex_trylock_impl(&bql, file, line)) {
++        qatomic_inc(&bql_waiting);
++        bql_lock_fn(&bql, file, line);
++        qatomic_dec(&bql_waiting);
++    }
+ }
+ 
+ void bql_unlock(void)
+--- a/util/main-loop.c
++++ b/util/main-loop.c
+@@ -295,22 +295,49 @@
+ 
+ #define MAX_MAIN_LOOP_SPIN (1000)
+ 
++/*
++ * The BQL is not handed to a thread that waits for it: the first to come has
++ * it.  With work left to do (a timer that is due, a file descriptor that is
++ * ready) this thread is back from its poll at once, and takes the BQL again
++ * before a CPU's thread that waited for it is awake: a device that keeps the
++ * main loop busy for tens of milliseconds, a slice at a time, keeps every
++ * CPU from its devices and its interrupts for as long.  So this thread owes
++ * the others the time that it had the BQL, BQL_OWED_MAX_NS at most, and
++ * gives way for as long while they want it.
++ */
++#define BQL_OWED_NS     200000                  /* less may wait */
++#define BQL_OWED_MAX_NS 500000
++
+ static int os_host_main_loop_wait(int64_t timeout)
+ {
+     GMainContext *context = g_main_context_default();
++    static int64_t taken, owed;
++    int64_t left;
++    bool wanted = false;
+     int ret;
+ 
+     g_main_context_acquire(context);
+ 
+     glib_pollfds_fill(&timeout);
+ 
++    left = get_clock();
++    owed = MIN(owed + left - taken, BQL_OWED_MAX_NS);
++    if (owed > BQL_OWED_NS) {
++        wanted = bql_wanted();
++    }
+     bql_unlock();
+     replay_mutex_unlock();
+ 
+     ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, timeout);
+ 
++    if (wanted) {
++        bql_give_way(left + owed);
++    }
++    owed = owed > BQL_OWED_NS ? 0 : MAX(owed + left - get_clock(), 0);
++
+     replay_mutex_lock();
+     bql_lock();
++    taken = get_clock();
+ 
+     glib_pollfds_poll();
+ 

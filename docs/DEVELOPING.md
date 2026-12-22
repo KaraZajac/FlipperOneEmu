@@ -64,6 +64,8 @@ afterwards: [TESTING.md](TESTING.md).
 | 0030 | hw/ufs: a written configuration, applied at the device's initialisation (fDeviceInit): its LUs carved anew, their drives sized to their allocation units, LUs disabled; the configuration kept in the device's own state; a capacity of its own, and a device as its maker ships it (the installer's Reprovision UFS) |
 | 0031 | hw/sd/sd: UHS-I: the switch to 1.8 V (CMD11) and the SDR50, SDR104 and DDR50 modes; QEMU's 4-bit tuning block corrected |
 | 0032 | accel/tcg/cputlb: an MMIO region that needs no BQL (memory_region_enable_lockless_io) accessed without it, and once, not twice when it is not its TB's last instruction: the RP2350's SIO, whose CPUID FreeRTOS's SMP port reads 125,000 times a second on the LoRa module |
+| 0033 | hw/dma/pl330: a burst's beats at once, where each took a round through the queues (a frame to the display 9 ms of the host's, not 40); a channel's turn ends between bursts, since one cut inside a burst left its bytes in the way of the next channel, which the deadlock check then stopped |
+| 0034 | util/main-loop: after long work the main loop gives way to who waits for the BQL, for as long as it had it, 0.5 ms at most: with work left to do it took it back before a waiting CPU was awake, and each frame to the display kept every CPU from its devices for 40 to 70 ms |
 
 ## Contributing
 
