@@ -39,11 +39,11 @@ Boots a throwaway device, devices/smoke-PID (removed at the end unless
   battery pack's info from its gauge), `power ship` (off until a charger is
   plugged in);
 - the firmware writes its OTP block 1, the board (`otp program OTP1`, the
-  block built here for this chip), and with it the USB white label, their
-  pages locked; then the same device again with BOOTSEL held: the pages
-  still locked (from their lock rows), and the RP2350's boot ROM's own USB
-  boot, which the computer enumerates as the label has it, its serial the
-  chip's ID.
+  block built here for this chip), and with it the USB white label and, on
+  F0B1C2, the BOOTSEL LED, their pages locked; then the same device again
+  with BOOTSEL held: the pages still locked (from their lock rows), the LED
+  lit, and the RP2350's boot ROM's own USB boot, which the computer
+  enumerates as the label has it, its serial the chip's ID.
 
 Exit status 0 = pass. Screenshots go to --out.
 """
@@ -74,11 +74,13 @@ LCD_W = 256                     # ... and the columns of it that show
 
 CRASH = re.compile(r"furi_check failed|\[CRASH\]|HardFault|Kernel is Dead")
 # errors the firmware logs on any board: a blank OTP; settings not written
-# yet, on a new device; the self-check holding the desktop's slot when the
-# CPU app first asks for it, or the other way round
+# yet, on a new device; a value of the wrong size, which its unit tests ask
+# for; the self-check holding the desktop's slot when the CPU app first asks
+# for it, or the other way round
 KNOWN_ERRORS = re.compile(r"USB white label is not valid|"
                           r"BOOTSEL LED is not valid|"
                           r"\[FuriHalNvm\] Key = \"\w+\", item not found|"
+                          r"\[FuriHalNvm\] Key = \"ut_size\", invalid size|"
                           r"Failed to read \w+ from NVM, defaulting|"
                           r"but self_check is already running|"
                           r"another app is already running: self_check")
@@ -881,13 +883,15 @@ def crc16(data):
     return crc
 
 
-def otp_block1(chip_id):
+def otp_block1(chip_id, target, display):
     """the firmware's OTP block 1, the board, as its scripts/otp.py makes it
     (create-otp1; docs/OTP.md): the header ("F1OT", block 1, version 1, the
-    time), hardware version 1, target 1 (f1), body 1, connect 1, the chip's
-    ID; its CRC over all but the magic"""
+    time), hardware version 1, @target (1: f1, 2: f2), body 1, connect 1,
+    @display's code (1, "default"; None: without one, as before the
+    firmware's #337), the chip's ID; its CRC over all but the magic"""
+    board = [1, target, 1, 1] + ([] if display is None else [display])
     data = (struct.pack("<IHHQ", 0x544F3146, 1, 1, int(time.time())) +
-            struct.pack("<HHHH8s", 1, 1, 1, 1, chip_id))
+            struct.pack(f"<{len(board)}H", *board) + chip_id)
     return data + struct.pack("<H", crc16(data[4:]))
 
 
@@ -919,29 +923,53 @@ def sw_locks(d, pages):
 
 def bootsel(check, name, d):
     """the firmware's OTP block 1, the board, written (`otp program OTP1`,
-    the boot ROM's otp_access over SBPI), and with it the USB white label,
-    their pages locked; then the same device again, BOOTSEL held: the pages
-    still locked, as their lock rows have it, and the boot ROM's own USB
-    boot as the label has it, its serial the chip's ID (its OTP's CHIPID)"""
+    the boot ROM's otp_access over SBPI), and with it the USB white label
+    and F0B1C2's BOOTSEL LED, their pages locked; then the same device
+    again, BOOTSEL held: the pages still locked, as their lock rows have it,
+    the LED lit, and the boot ROM's own USB boot as the label has it, its
+    serial the chip's ID (its OTP's CHIPID)"""
     otp = (d / "mcu-otp.bin").read_bytes()
     chipid = "".join(f"{struct.unpack_from('<I', otp, 4 * r)[0] & 0xffff:04X}"
                      for r in (3, 2, 1, 0))
-    block = otp_block1(bytes.fromhex(chipid))
+    c2 = board_of(d) == "f0b1c2"
     # (the firmware has just started: its other threads' first seconds let by,
     # as one in the boot ROM meanwhile crashes it, FW-08)
     time.sleep(4)
+
+    def device_info():
+        # (its last line: the signatures' key; before #337, their being valid)
+        text = cli(d, "device_info", r"rp2350_otp_(key|valid)\s*:\s*\w+[\r\n]",
+                   20)
+        return dict(re.findall(r"rp2350_(otp\w+)\s*:\s*(\S+)", text))
+    # the layout, by what the firmware has to say of the block: #337 (dev
+    # 23122026) put the display's code in it, and the BOOTSEL LED beside it
+    new = "otp1_mfg_display" in device_info()
+    led = new and c2
+    block = otp_block1(bytes.fromhex(chipid), 2 if c2 else 1,
+                       1 if new else None)
     text = cli(d, f"otp program OTP1 {block.hex()}", r"y/n", 20)
     text += cli(d, "y", r"(Done|[Ff]ail|[Ee]rror)[^\r\n]*[\r\n]", 60)
+    done = "Done, USB white label too"
+    if new:
+        done = ("Done: block 1, the USB white label and the BOOTSEL LED"
+                if led else "Done: block 1 and the USB white label")
     check("otp program OTP1: the firmware writes block 1, the board, for "
-          "this chip, and the USB white label with it",
-          "Done, USB white label too" in text, text[-200:])
-    text = cli(d, "device_info", r"otp_valid\s*:\s*\w+", 20)
-    want = ["true", "1.F1.B1.C1", chipid.lower(), "true"]
-    got = [(re.findall(rf"{k}\s*:\s*(\S+)", text) or [None])[-1] for k in (
-        "rp2350_otp1_valid", "rp2350_otp1_version_code",
-        "rp2350_otp1_chip_id", "rp2350_otp_white_label")]
-    check("... which device_info reads back: block 1 valid (1.F1.B1.C1, the "
-          "chip's ID), the white label too", got == want, str(got))
+          "this chip, and with it the USB white label" +
+          (" and the BOOTSEL LED" if led else ""), done in text, text[-200:])
+    code = f"1.F{2 if c2 else 1}.B1.C1"
+    want = {"otp1_valid": "true", "otp1_version_code": code,
+            "otp1_chip_id": chipid.lower(), "otp_white_label": "true"}
+    if new:
+        want |= {"otp1_locked": "true", "otp1_mfg_display": "default",
+                 "otp_white_label_content": "true",
+                 "otp_white_label_locked": "true",
+                 "otp_bootsel_led": "true" if led else "false"}
+    info = device_info()
+    got = {k: info.get(k) for k in want}
+    check(f"... which device_info reads back: block 1 valid ({code}, the "
+          "chip's ID), the white label too" +
+          (", both locked, and the LED" if led else ", both locked" if new
+           else ""), got == want, str(got))
     subprocess.run([sys.executable, str(LAUNCHER), "stop", "-n", name],
                    stdout=subprocess.DEVNULL)
     if subprocess.run([sys.executable, str(LAUNCHER), "run", "-n", name,
@@ -964,6 +992,14 @@ def bootsel(check, name, d):
     locks = sw_locks(d, (3, 16, 17, 4))
     check("BOOTSEL: the OTP pages written are still locked (from their lock "
           "rows), the others not", locks == [5, 5, 5, 0], str(locks))
+    if c2:
+        # the Power LED: red by its gate's pull-up, as nothing drives it now;
+        # blue by the boot ROM, whose pin for it stays low until data moves
+        lit = "ff00ff" if led else "ff0000"
+        blue = "blue by the boot ROM, as the OTP has it, and " if led else ""
+        check(f"BOOTSEL: the Power LED, {blue}red by its pull-up", until(
+            lambda: panel.leds and panel.leds[4] == lit, 5),
+            str(panel.leds[4:5]))
     panel.s.sendall(b"usb 2\n")
     want = ('flipper-one: USB: 37c1:f102 "Flipper FZCO" "Flipper One MCU '
             f'Bootloader" (serial {chipid})')
