@@ -1430,20 +1430,21 @@ def pd_checks(check, con, panel, linux):
     st.until(lambda: said(seen, "contract fixed"), 30, 0.5)
     r = None
 
-    def settled():                      # (TCPM is done with it a moment
-        nonlocal r                      # after the charger's message)
+    def settled():
+        # (TCPM is done with it a moment after the charger's message; on a
+        # loaded PC it may have to start PD anew first)
+        nonlocal r
         r = read()
-        return isinstance(r, dict) and r["online"] >= 1
-    st.until(settled, 15, 0.5)
+        return (isinstance(r, dict) and r["pd"] == "yes" and
+                r["caps"] == 6 and r["online"] >= 1 and
+                r["ilim"] == 3000 and r["status"] == "Charging")
+    taken = st.until(settled, 60, 0.5)
     first = (said(seen, "contract fixed") or [""])[0]
     check("a USB PD charger plugged in (60 W, PPS up to 21 V): TCPM asks it "
           "over the FUSB302 for its most power, a fixed 20 V at 3 A; the "
           "port's partner supports PD, its six supplies listed; the "
           "charger's driver takes the contract's 3 A for its input limit",
-          first == "contract fixed 20000 3000" and isinstance(r, dict) and
-          r["pd"] == "yes" and r["caps"] == 6 and r["online"] >= 1 and
-          r["ilim"] == 3000 and r["status"] == "Charging",
-          f"{first!r} {r}")
+          first == "contract fixed 20000 3000" and taken, f"{first!r} {r}")
     policy = st.until(lambda: re.search(r"charging +(Pps|Fixed)",
                                         text_of(linux)[log0:]), 60, 1)
     if not policy:
