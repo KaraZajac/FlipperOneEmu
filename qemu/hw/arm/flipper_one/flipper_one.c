@@ -193,9 +193,9 @@ struct FlipperOneState {
  *    input;
  *  - the Power LED, an RGB LED of its own (common anode on 3.3 V): red
  *    through an NMOS whose gate GPIO10 pulls up (27 kΩ), lit while the pin
- *    is high or let go; green on GPIO24 and blue on GPIO35, lit low; each a
- *    PWM's share. It was the first WS2812 of the second chain, which has
- *    six now (the panel's LED 4 either way);
+ *    is high or let go; green on GPIO24 and blue on GPIO35, lit while driven
+ *    low; each a PWM's share. It was the first WS2812 of the second chain,
+ *    which has six now (the panel's LED 4 either way);
  *  - the WS2812s' supply: a boost the MCU enables on GPIO11 (100 kΩ down),
  *    besides each chain's switch on the control expander;
  *  - the trackpad turned half round (the firmware flips its X and Y);
@@ -726,8 +726,8 @@ static int flipper_one_pin_share(FlipperOneState *s, int pin)
 }
 
 /* F0B1C2's Power LED (the panel's LED 4): red while GPIO10 is high or let
- * go (its gate's pull-up), green while GPIO24 is low, blue while GPIO35 is,
- * each its share of the time; dark without the board's supply */
+ * go (its gate's pull-up), green while GPIO24 is driven low, blue while
+ * GPIO35 is, each its share of the time; dark without the board's supply */
 static void flipper_one_power_led(FlipperOneState *s)
 {
     int r, g, b;
@@ -2323,8 +2323,12 @@ static void flipper_one_init(MachineState *ms)
     if (s->c2) {
         static const int led[3] = { C2_LED_RED, C2_LED_GREEN, C2_LED_BLUE };
 
-        s->mcu.ext_pullup |= 1ull << C2_LED_RED;
+        /* let go, all three read high: red's gate by its pull-up (lit), green
+         * and blue by their LEDs to 3.3 V (dark: the pads' own pull-downs
+         * draw microamps). So in the boot ROM's USB boot, which drives none
+         * of them but the BOOTSEL LED its OTP names (the firmware's: blue) */
         for (int i = 0; i < 3; i++) {
+            s->mcu.ext_pullup |= 1ull << led[i];
             rp2350_pin_listen(&s->mcu, led[i], flipper_one_power_led_pin, s);
         }
         rp2350_pin_listen(&s->mcu, C2_LED_BOOST, flipper_one_led_boost, s);
