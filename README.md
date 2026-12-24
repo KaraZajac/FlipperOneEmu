@@ -73,7 +73,7 @@ scripts/fetch_os.py          # a Flipper OS build (2 GB)
 ## Status
 
 It runs Flipper's newest builds, checked as they come out: the MCU firmware
-dev-23122026-37a0fa93 (and the release 0.2.0) and Flipper OS build 2529.
+dev-23122026-37a0fa93 (and the release 0.2.0) and Flipper OS build 2532.
 [Firmware bugs](docs/FIRMWARE_BUGS.md) lists the bugs in them that the emulator turned up.
 
 ## Community

@@ -6582,3 +6582,63 @@ register headers.
        15 V where FlipCTL moves to PPS (3), the Bluetooth speaker did not pair (3), and
        Linux was still on the 5 GHz network at the WPA3 step. The same steps passed on
        the calm PC.
+
+186. **Flipper OS 2532: the HDMI monitor's speakers, and a session that a busy PC kept
+     from starting.** Three nightly builds came after 2529.
+     - **What moved:** the kernel, 7.4.0-gafaeb118335e, is 7.4 itself where 2529's was
+       its rc6 (since 2530). Of the emulated parts' drivers, file against file (Flipper
+       rebases its branch): HDMI's transmitter, its codec and the simple sound card
+       (below, since 2531); the VOP2, which lets its IOMMU go before its reset and takes
+       the HDMI PHY's clock for every TMDS rate; the CRU's table of PLL rates; the
+       DWC3's Rockchip glue, which starts the SuperSpeed link again only from
+       SS.Disabled; PCIe, which unmasks its link-down interrupt; and the stmmac, less
+       its "down" state. The models took all of it as they were, HDMI's sound aside.
+       Flipper's device trees are 2529's, and so is FlipCTL. U-Boot (d799c067, now
+       1da2cdec) moved its load addresses, the ramdisk after the kernel's own room.
+       OP-TEE and Rockchip's own images changed too, and are not run here.
+     - **HDMI's sound:** since 2531 the HDMI sound card has a jack ("HDMI/DP,pcm=0"), by
+       Flipper's patches to `hdmi-codec` and `simple-card-utils`; the transmitter takes
+       a stream while its output is off; and the card's UCM profile, which had the wrong
+       name, is found. So PipeWire has an output for the monitor while it is in, at the
+       speaker's priority, and it can be the default. Here it was, and played to no
+       one: the emulator's monitor was a DVI one, its EDID without a word on sound, and
+       nothing took what SAI6 sent. With `run --hdmi` Flipper OS had no sound then.
+     - **The monitor has speakers now:** its EDID has a CTA-861 extension (720p60,
+       stereo LPCM at 32, 44.1 and 48 kHz, front left and right, HDMI's own block), and
+       SAI6's frames play in QEMU's audio, where `--audio` says, with the codec's. They
+       do while the PHY's PLL is on, the link is HDMI's and not DVI's, the transmitter's
+       audio datapath is on, and the audio samples and their clock (ACR) are among its
+       packets. `fo_voice.c` is the codec's ring and voice, for both. `linux_check`
+       plays a tone to the card and one through PipeWire, whose output goes and comes
+       with the monitor.
+     - **OS-14, a monitor without speakers:** Linux says "plugged in" of the HDMI sound
+       card's jack for any monitor, and not only for one that can play. With the EDID of
+       one that cannot given to Linux (`edid_override`), HDMI was PipeWire's default
+       output after 5 of 5 starts of it, and a tone to it was heard nowhere.
+       docs/FIRMWARE_BUGS.md has it. (On 2529 neither the HDMI nor the DisplayPort card
+       had a jack: PipeWire had an output for DisplayPort with nothing plugged in, and
+       in the one boot looked at it was the default.)
+     - **A busy PC's first boot without sound:** at a load of 25 the user's service
+       manager (`user@1000`) took longer to start than systemd's 90 s, and systemd ended
+       it: a session without PipeWire, so no sound, and no Bluetooth speaker either. The
+       launcher's command line gives services 5 minutes now
+       (`systemd.default_timeout_start_sec=300`), as it did devices.
+     - **The checks on a loaded PC, three more causes:** BlueZ forgets a device 30 s
+       after the scan that found it (`TemporaryTimeout`), and the sensor's step alone
+       took 45, so the speaker was unknown when it was to be paired (log 185's three
+       Bluetooth failures look the same: 31 s there). The check scans again then.
+       The Wi-Fi monitor's listener stopped 3 s after the laptop had joined, before it
+       had read, seconds behind the air, that the laptop went to sleep: it waits for
+       both. And the codec's tone is measured from where the sound file was before it,
+       since the monitor plays into the same one. PipeWire's microphone is asked for
+       wherever the card has its profile: without a PipeWire that step was left out, and
+       nothing said so.
+     - **The checks,** on 2532 with the MCU's dev 37a0fa93: `smoke_test` on both boards,
+       and with 0.2.0 too (about 80 s each, four at once), PASS. The full `linux_check`
+       had 5 of its 100 steps fail on a PC that got busy in its middle, by the three
+       causes above. With the checks corrected all 100 passed (1,150 s, loads 9 to 19),
+       and so did `--uboot` (1,763 s, loads 10 to 36; still no boot menu, OS-12),
+       `--module` (150 s), `--mcu-update` (377 s), `--lora` (360 s), `--maskrom` (16 s),
+       `sdr_scene_check` (272 s), `bt_air_check` (349 s) and `wifi_redblue_check`
+       (311 s). The other six Wi-Fi checks (air, AP, WPA2, WPA3, EAP, portal) had not
+       run yet when this was written.
