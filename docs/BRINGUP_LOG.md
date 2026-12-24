@@ -6639,6 +6639,6 @@ register headers.
        causes above. With the checks corrected all 100 passed (1,150 s, loads 9 to 19),
        and so did `--uboot` (1,763 s, loads 10 to 36; still no boot menu, OS-12),
        `--module` (150 s), `--mcu-update` (377 s), `--lora` (360 s), `--maskrom` (16 s),
-       `sdr_scene_check` (272 s), `bt_air_check` (349 s) and `wifi_redblue_check`
-       (311 s). The other six Wi-Fi checks (air, AP, WPA2, WPA3, EAP, portal) had not
-       run yet when this was written.
+       `sdr_scene_check` (272 s), `bt_air_check` (349 s) and the Wi-Fi checks (air
+       427 s, AP 234, WPA2 175, EAP 285, WPA3 420, portal 155, red and blue 311), two
+       at a time.
