@@ -27,7 +27,8 @@
  *   is looked at every millisecond of virtual time: the frames due since
  *   are taken from the TX FIFO, as TXCR says (16-bit samples two to a
  *   word, low half first; wider ones one to a word), and given to its
- *   sink as S16 stereo (the codec's DAC; with none, they go nowhere). A
+ *   sink as S16 stereo (SAI2's: the codec's DAC; SAI6's: the HDMI
+ *   transmitter; with none, they go nowhere). A
  *   frame the FIFO does not have yet goes when it comes, up to 20 ms late:
  *   the DMAC's ring always has frames, so a short FIFO means only that the
  *   emulation is behind. RX gets the frames due from its source (the
@@ -190,7 +191,7 @@ static int16_t sai_tx_sample(RkSaiState *s, int vdw)
  * those it has not, still to go. (The FIFO runs short only when the
  * emulation does: the DMAC's ring always has frames to give, old ones if
  * the program is late, so a frame missing here is late, not silent.) */
-static int64_t sai_send(RkSaiState *s, int64_t frames)
+static int64_t sai_send(RkSaiState *s, int64_t frames, int hz)
 {
     uint32_t cr = s->regs[R(SAI_TXCR)];
     int slots = ((cr >> 11) & 0x7f) + 1, vdw = (cr & 0x1f) + 1;
@@ -214,13 +215,13 @@ static int64_t sai_send(RkSaiState *s, int64_t frames)
         frames--;
         if (++n == CHUNK) {
             if (s->sink) {
-                s->sink(s->sink_opaque, lr, n);
+                s->sink(s->sink_opaque, lr, n, hz);
             }
             n = 0;
         }
     }
     if (n && s->sink) {
-        s->sink(s->sink_opaque, lr, n);
+        s->sink(s->sink_opaque, lr, n, hz);
     }
     return frames;
 }
@@ -299,8 +300,8 @@ static void sai_tick(void *opaque)
     }
     s->tx_in = 0;
     if (xfer & XFER_TXS) {              /* (late ones wait 20 ms at most) */
-        s->tx_late = MIN(sai_send(s, MIN(frames + s->tx_late, rate / 10)),
-                         rate / 50);
+        s->tx_late = MIN(sai_send(s, MIN(frames + s->tx_late, rate / 10),
+                                  rate), rate / 50);
     } else {
         s->tx_late = 0;
     }

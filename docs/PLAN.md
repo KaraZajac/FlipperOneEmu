@@ -248,7 +248,8 @@ screen and its CLI.
 - ◐ PCIe0 and the M.2 slot, HDMI: QEMU's DesignWare host with Rockchip's registers, an
       NVMe in the slot (`run --nvme`) (2026-11-25); HDMI: the VOP2, its IOMMU, the
       transmitter and a monitor (`run --hdmi`, `shot --hdmi`), Flipper OS's console
-      on it (2026-11-25); DP over the USB-C port, once the MCU firmware's USB-PD
+      on it (2026-11-25), its speakers on SAI6 (2026-12-24, log 186); DP over the
+      USB-C port, once the MCU firmware's USB-PD
       negotiates its alternate mode (its PD service is a stub so far) (the RTC: M3; the
       main bus's chips: M2)
 - ☑ Speed while FlipCTL draws: the display link's bursts go to the MCU's PIO as a

@@ -57,9 +57,9 @@ log UART (a PIO program on GPIO41).
 
 | Option | What it does |
 |---|---|
-| `--hdmi` | A monitor in the HDMI port: Linux lights it at 1280x720 with its console on it |
+| `--hdmi` | A monitor with speakers in the HDMI port: Linux lights it at 1280x720 with its console on it, and Flipper OS (build 2531 on) may play its sound there |
 | `--vnc 5901` | ... and its picture, live, to a VNC viewer at 127.0.0.1:5901 |
-| `--audio FILE.wav` | The sound Flipper OS plays, into a WAV file. `--audio pc`: on this PC's sound, live (PipeWire) |
+| `--audio FILE.wav` | The sound Flipper OS plays, by the codec or the HDMI monitor, into a WAV file. `--audio pc`: on this PC's sound, live (PipeWire) |
 | `--mic FILE.wav` | What its internal microphone hears: a WAV file (16-bit PCM), looped |
 | `--speaker FILE.sbc` | What the Bluetooth speaker near it plays (A2DP), as raw SBC: `ffmpeg -f sbc -i FILE.sbc out.wav` |
 | `--nvme [FILE.img]` | An NVMe SSD in the M.2 slot (a blank 256 GB sparse image unless told). Not with `--modem`: the slot holds one card |

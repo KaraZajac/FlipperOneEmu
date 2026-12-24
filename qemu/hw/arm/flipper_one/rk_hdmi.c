@@ -15,9 +15,13 @@
  *   through, but after a NACK it only resets the master.
  * - MAINUNIT_1's interrupt: OP_DONE and NACK_RCVD, masked by its MASK_N,
  *   cleared by its CLEAR, on the main line.
- * The monitor (rk_hdmi_plug()): its EDID is QEMU's, a 128-byte DVI one
- * that prefers 1280x720 at 60 Hz (an RGB TMDS link: no SCDC, FRL, YUV or
- * audio). Its hotplug line is the IOC GRF's, which the SoC has.
+ * The monitor (rk_hdmi_plug()): its EDID is QEMU's, which prefers 1280x720
+ * at 60 Hz, with a CTA-861 extension that makes it an HDMI one with stereo
+ * speakers (an RGB TMDS link: no SCDC, FRL or YUV). Its hotplug line is the
+ * IOC GRF's, which the SoC has. Its speakers (rk_hdmi_sound()) play in
+ * QEMU's audio (fo_voice.c) what SAI6 sends, while the link is an HDMI one,
+ * not DVI, the audio datapath is on, and the audio samples and their clock
+ * (ACR) are among the packets sent.
  *
  * Copyright (c) 2026, Kara Zajac
  * SPDX-License-Identifier: BSD-3-Clause
@@ -25,9 +29,17 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/display/edid.h"
 #include "rk3576.h"
 
+#define GLOBAL_SWDISABLE    0x44
+#define AUDIO_SWDISABLE     BIT(10)
+#define LINK_CONFIG0        0x968
+#define OPMODE_DVI          BIT(4)
+#define PKTSCHED_PKT_EN     0xaa8
+#define ACR_TX_EN           BIT(1)
+#define AUDS_TX_EN          BIT(2)
 #define I2CM_CONTROL0       0xec
 #define I2CM_INTERFACE_CONTROL0 0xf4
 #define I2CM_REG(v)         (((v) >> 12) & 0xff)
@@ -124,6 +136,17 @@ void rk_hdmi_plug(RkHdmiState *s, bool connected)
     s->connected = connected;
 }
 
+void rk_hdmi_sound(RkHdmiState *s, const int16_t *lr, int frames, int hz)
+{
+    const uint32_t packets = ACR_TX_EN | AUDS_TX_EN;
+
+    if (s->connected && !(s->regs[R(LINK_CONFIG0)] & OPMODE_DVI) &&
+        !(s->regs[R(GLOBAL_SWDISABLE)] & AUDIO_SWDISABLE) &&
+        (s->regs[R(PKTSCHED_PKT_EN)] & packets) == packets) {
+        fo_voice_put(&s->voice, lr, frames, hz);
+    }
+}
+
 static void hdmi_reset(DeviceState *dev)
 {
     RkHdmiState *s = RK_HDMI(dev);
@@ -131,6 +154,18 @@ static void hdmi_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     s->int1 = 0;
     hdmi_irq_update(s);
+    fo_voice_reset(&s->voice);
+}
+
+/* an EDID block's last byte makes its sum 0 */
+static void edid_checksum(uint8_t *block)
+{
+    uint8_t sum = 0;
+
+    for (int i = 0; i < 127; i++) {
+        sum += block[i];
+    }
+    block[127] = -sum;
 }
 
 static void hdmi_realize(DeviceState *dev, Error **errp)
@@ -141,8 +176,16 @@ static void hdmi_realize(DeviceState *dev, Error **errp)
     static const uint8_t dtd_720p[12] = {
         0x01, 0x1d, 0x00, 0x72, 0x51, 0xd0, 0x1e, 0x20, 0x6e, 0x28, 0x55, 0x00,
     };
+    /* the CTA-861 extension, its data blocks to byte 0x14 */
+    static const uint8_t cta[] = {
+        0x02, 0x03, 0x14, 0x41,         /* basic audio; one native timing */
+        0x41, 0x84,                     /* video: 720p60 (VIC 4), native */
+        0x23, 0x09, 0x07, 0x07,         /* audio: LPCM, 2 channels, 32, 44.1
+                                         * and 48 kHz, 16, 20 and 24 bits */
+        0x83, 0x01, 0x00, 0x00,         /* speakers: front left and right */
+        0x65, 0x03, 0x0c, 0x00, 0x10, 0x00,     /* HDMI, at 1.0.0.0 */
+    };
     RkHdmiState *s = RK_HDMI(dev);
-    uint8_t sum = 0;
     qemu_edid_info info = {
         .name = "FlipperOneEmu",
         .serial = "1",
@@ -156,18 +199,23 @@ static void hdmi_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mr);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq_main);
     /* (QEMU's generator counts extensions up from what byte 126 holds:
-     * zeroes first. Past the block, 0xff, as from a bus nothing drives) */
-    memset(s->edid, 0, 128);
-    memset(s->edid + 128, 0xff, sizeof(s->edid) - 128);
+     * zeroes first) */
+    memset(s->edid, 0, sizeof(s->edid));
     qemu_edid_generate(s->edid, 128, &info);
+    s->edid[20] = 0xa2;                 /* digital, 8 bits a colour, HDMI */
     memcpy(s->edid + 54, dtd_720p, sizeof(dtd_720p));
     s->edid[54 + 15] = s->edid[54 + 16] = 0;    /* (no border) */
     s->edid[54 + 17] = 0x1e;            /* digital separate sync, +h +v */
-    for (int i = 0; i < 127; i++) {
-        sum += s->edid[i];
-    }
-    s->edid[127] = -sum;
+    s->edid[126] = 1;                   /* one extension */
+    edid_checksum(s->edid);
+    memcpy(s->edid + 128, cta, sizeof(cta));
+    edid_checksum(s->edid + 128);
+    fo_voice_init(&s->voice, "hdmi.monitor");
 }
+
+static const Property hdmi_properties[] = {
+    DEFINE_AUDIO_PROPERTIES(RkHdmiState, voice.be),
+};
 
 static void hdmi_class_init(ObjectClass *oc, const void *data)
 {
@@ -176,6 +224,7 @@ static void hdmi_class_init(ObjectClass *oc, const void *data)
     dc->desc = "Rockchip RK3576 HDMI transmitter (DW HDMI QP)";
     dc->realize = hdmi_realize;
     device_class_set_legacy_reset(dc, hdmi_reset);
+    device_class_set_props(dc, hdmi_properties);
 }
 
 static const TypeInfo hdmi_types[] = {

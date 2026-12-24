@@ -263,12 +263,12 @@ void fo_usb_dev_pullup(void *opaque, bool on);
 
 /* nau8822.c: the audio codec (I2C6): its frame clock, as the I2S link's
  * master, goes to @lrck (@opaque: the SAI); the frames the SAI sends come
- * to nau8822_dac (@opaque: the codec), S16 stereo, and those it receives
- * from nau8822_adc */
+ * to nau8822_dac (@opaque: the codec), S16 stereo, @hz a second, and those
+ * it receives from nau8822_adc */
 #define TYPE_NAU8822 "nau8822"
 void nau8822_link(DeviceState *dev, void (*lrck)(void *opaque, int hz),
                   void *opaque);
-void nau8822_dac(void *opaque, const int16_t *lr, int frames);
+void nau8822_dac(void *opaque, const int16_t *lr, int frames, int hz);
 void nau8822_adc(void *opaque, int16_t *lr, int frames);
 /* a headset's microphone on its RMICP, or none */
 void nau8822_headset_mic(DeviceState *dev, bool present);

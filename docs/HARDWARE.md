@@ -62,7 +62,9 @@ firmware's default) and the older F0B0C1 (`run --board f1`).
   PPS supply's voltage, or caps a fixed one through the port's capability sets.
 - **Sound:** the NAU8822 codec on SAI2 plays at 48 kHz, to a file or to this PC's sound;
   its microphones (the internal one, a headset's) hear a WAV file.
-- **HDMI:** a monitor at 1280x720, its picture to a file or a VNC viewer.
+- **HDMI:** a monitor with speakers, at 1280x720: its picture to a file or a VNC viewer,
+  its sound where the codec's goes. On Flipper OS 2531 on, PipeWire has an output for it
+  while it is plugged in.
 - **Power:** the MCU switches the RK3576 on and off as on the device. Flipper OS's
   power-off and reboot work, and so does the MCU's own Stop.
 

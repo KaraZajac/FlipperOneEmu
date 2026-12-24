@@ -82,9 +82,10 @@
  *   DP0       0x27e40000: the DP controller as unimplemented registers, but
  *             its CONFIG_REG1 (audio from I2S and S/PDIF)
  *   HDMI      rk_hdmi.c, 0x27da0000, SPI 341: the transmitter, its DDC
- *             master reading the monitor's EDID; the hotplug line in the IOC
- *             GRF (0x2604a400, SPI 367); the HDPTX PHY (0x2b000000) as kept
- *             registers, its GRF (0x26032000) locked while its PLL is on
+ *             master reading the monitor's EDID, SAI6's sound to its
+ *             speakers; the hotplug line in the IOC GRF (0x2604a400, SPI
+ *             367); the HDPTX PHY (0x2b000000) as kept registers, its GRF
+ *             (0x26032000) locked while its PLL is on
  *   IOMMUs    rk_iommu.c: the VOP's (0x27d07e00, 0x27d07f00; SPI 342) and
  *             the video decoder's (0x27b00800, 0x27b00900; SPI 309)
  *   PCIe0     0x22000000 (DBI), 0x2a200000 (Rockchip's registers): the M.2
@@ -708,6 +709,17 @@ static uint32_t hdptx_grf_read(RkBlock *b, hwaddr off)
         return b->regs[0] & BIT(7) ? 0xf : 0;
     }
     return b->regs[off / 4];
+}
+
+/* what SAI6 sends goes to the HDMI transmitter, and out while the PHY has
+ * its PLL on (no TMDS clock without: a display turned off is silent) */
+static void hdmi_sound(void *opaque, const int16_t *lr, int frames, int hz)
+{
+    RK3576State *s = opaque;
+
+    if (s->hdptx_grf.regs[0] & BIT(7)) {
+        rk_hdmi_sound(&s->hdmi, lr, frames, hz);
+    }
 }
 
 /* the DP controller (DW DP), as unimplemented registers but one: its
@@ -1441,6 +1453,7 @@ static void rk3576_realize(DeviceState *dev, Error **errp)
                                     SYS_BUS_DEVICE(&s->hdmi), 0));
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->hdmi), 0,
                        rk3576_spi(s, HDMI_SPI_MAIN));
+    rk_sai_set_sink(rk3576_sai(s, 6), hdmi_sound, s);
     rk_block_init(s, &s->hpd, "rk3576.ioc-grf-hpd", HPD_BASE, 0x100, true);
     s->hpd.read = hpd_read;
     s->hpd.wrote = hpd_wrote;

@@ -13,12 +13,11 @@
  *   × N.K / 4, either divided by MCLKSEL. That rate goes to the SAI on the
  *   link (the board's lrck callback), and Linux sets it to 48 kHz.
  * - Its DAC: the frames the SAI sends (nau8822_dac) go to QEMU's audio, at
- *   that rate, S16 stereo, through a ring of 200 ms. They are silent while
- *   the DAC is soft-muted (R10), powered off (R3) or at volume 0 (R11,
- *   R12), or while neither output it reaches, the headphones (R2, R52,
- *   R53) and the speaker (R3, R54, R55), is on and unmuted; else they have
- *   the DAC's digital volume and the louder output's. The voice is active
- *   while frames come, and for 200 ms after the last.
+ *   that rate, S16 stereo (fo_voice.c). They are silent while the DAC is
+ *   soft-muted (R10), powered off (R3) or at volume 0 (R11, R12), or while
+ *   neither output it reaches, the headphones (R2, R52, R53) and the
+ *   speaker (R3, R54, R55), is on and unmuted; else they have the DAC's
+ *   digital volume and the louder output's.
  * - Its ADC: the frames the SAI receives (nau8822_adc). Both microphones
  *   hear a WAV file (the "mic" property: 16-bit PCM, its first channel, any
  *   rate, looped): the board's internal one on LMICP/LMICN (the left), and
@@ -45,17 +44,13 @@
 #include "qemu/osdep.h"
 #include <math.h>
 #include "qemu/bswap.h"
-#include "qemu/error-report.h"
-#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/i2c/i2c.h"
 #include "hw/core/qdev-properties.h"
-#include "qemu/audio.h"
 #include "flipper_one.h"
+#include "fo_voice.h"
 
 #define NAU_REGS        0x50
-#define RING            9600            /* frames: 200 ms at 48 kHz */
-#define IDLE_NS         200000000       /* the voice stays on, after */
 #define VDDA_MV         3300            /* vcca_3v3_s0 */
 
 #define R_PM1           0x01
@@ -93,13 +88,7 @@ struct Nau8822State {
     int rd;                             /* ... the byte of it next */
     uint32_t mclk;
     int fs;                             /* its frame clock (0: none) */
-    AudioBackend *audio_be;
-    SWVoiceOut *voice;
-    int voice_fs;                       /* the voice's rate */
-    bool active;
-    int16_t ring[2 * RING];             /* frames for QEMU's audio */
-    int head, count;
-    int64_t last_ns;                    /* frames last came */
+    FoVoice voice;                      /* its DAC's, in QEMU's audio */
     void (*lrck)(void *opaque, int hz);
     void *lrck_opaque;
     char *mic_path;                     /* the internal microphone's file */
@@ -154,8 +143,6 @@ static int nau_fs(Nau8822State *s)
     return (f * 10 + div / 2) / div;
 }
 
-static void nau_audio_out(void *opaque, int free_b);
-
 static void nau_clock_update(Nau8822State *s)
 {
     int fs = nau_fs(s);
@@ -164,21 +151,6 @@ static void nau_clock_update(Nau8822State *s)
         return;
     }
     s->fs = fs;
-    if (s->audio_be && fs && fs != s->voice_fs) {
-        struct audsettings as = {
-            .freq = fs, .nchannels = 2, .fmt = AUDIO_FORMAT_S16,
-            .big_endian = false,
-        };
-
-        if (s->voice && s->active) {
-            audio_be_set_active_out(s->audio_be, s->voice, false);
-        }
-        s->active = false;
-        s->head = s->count = 0;
-        s->voice = audio_be_open_out(s->audio_be, s->voice, "nau8822.dac",
-                                     s, nau_audio_out, &as);
-        s->voice_fs = fs;
-    }
     if (s->lrck) {
         s->lrck(s->lrck_opaque, fs);
     }
@@ -235,58 +207,23 @@ static int nau_gain(Nau8822State *s, bool right)
     return lround(65536.0 * pow(10.0, ((dac - 255) * 0.5 + out - 0x39) / 20));
 }
 
-void nau8822_dac(void *opaque, const int16_t *lr, int frames)
+void nau8822_dac(void *opaque, const int16_t *lr, int frames, int hz)
 {
     Nau8822State *s = opaque;
     int gain[2] = { nau_gain(s, false), nau_gain(s, true) };
 
-    if (!s->voice) {
-        return;
-    }
-    for (int i = 0; i < frames; i++) {
-        int at;
-
-        if (s->count == RING) {         /* (no one takes them: the oldest
-                                           go) */
-            s->head = (s->head + 1) % RING;
-            s->count--;
-        }
-        at = (s->head + s->count++) % RING;
-        for (int c = 0; c < 2; c++) {
-            int64_t v = ((int64_t)lr[2 * i + c] * gain[c]) >> 16;
-
-            s->ring[2 * at + c] = MIN(MAX(v, INT16_MIN), INT16_MAX);
-        }
-    }
-    s->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    if (!s->active) {
-        s->active = true;
-        audio_be_set_active_out(s->audio_be, s->voice, true);
-    }
-}
-
-/* QEMU's audio has room for @free_b bytes */
-static void nau_audio_out(void *opaque, int free_b)
-{
-    Nau8822State *s = opaque;
-    int frames = MIN(free_b / 4, s->count);
-
     while (frames > 0) {
-        int chunk = MIN(frames, RING - s->head);
-        int got = audio_be_write(s->audio_be, s->voice,
-                                 &s->ring[2 * s->head], chunk * 4) / 4;
+        int16_t out[2 * 256];
+        int n = MIN(frames, 256);
 
-        s->head = (s->head + got) % RING;
-        s->count -= got;
-        frames -= got;
-        if (got < chunk) {
-            break;
+        for (int i = 0; i < 2 * n; i++) {
+            int64_t v = ((int64_t)lr[i] * gain[i % 2]) >> 16;
+
+            out[i] = MIN(MAX(v, INT16_MIN), INT16_MAX);
         }
-    }
-    if (!s->count && s->active &&
-        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->last_ns > IDLE_NS) {
-        s->active = false;              /* (nothing played for a while) */
-        audio_be_set_active_out(s->audio_be, s->voice, false);
+        fo_voice_put(&s->voice, out, n, hz);
+        lr += 2 * n;
+        frames -= n;
     }
 }
 
@@ -490,11 +427,7 @@ static void nau_reset(DeviceState *dev)
     Nau8822State *s = NAU8822(dev);
 
     s->n = s->rd = s->ptr = 0;
-    if (s->voice && s->active) {
-        audio_be_set_active_out(s->audio_be, s->voice, false);
-    }
-    s->active = false;
-    s->head = s->count = 0;
+    fo_voice_reset(&s->voice);
     s->mic_pos = 0;
     nau_reset_regs(s);
 }
@@ -502,19 +435,15 @@ static void nau_reset(DeviceState *dev)
 static void nau_realize(DeviceState *dev, Error **errp)
 {
     Nau8822State *s = NAU8822(dev);
-    Error *err = NULL;
 
-    if (!audio_be_check(&s->audio_be, &err)) {
-        warn_report_err(err);           /* (no sound, but it runs) */
-        s->audio_be = NULL;
-    }
+    fo_voice_init(&s->voice, "nau8822.dac");
     if (s->mic_path && *s->mic_path) {
         nau_mic_load(s, errp);
     }
 }
 
 static const Property nau_properties[] = {
-    DEFINE_AUDIO_PROPERTIES(Nau8822State, audio_be),
+    DEFINE_AUDIO_PROPERTIES(Nau8822State, voice.be),
     DEFINE_PROP_UINT32("mclk", Nau8822State, mclk, 12288000),
     DEFINE_PROP_STRING("mic", Nau8822State, mic_path),
 };

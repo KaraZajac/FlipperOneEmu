@@ -55,6 +55,7 @@ arm_common_ss.add(when: 'CONFIG_FLIPPER_ONE', if_true: files(
   'rp2350_usb.c',
   'usb_host.c',
   'fo_usb_dev.c',
+  'fo_voice.c',
   'usb_wire.c',
   'usb_acm.c',
   'usb_ublox.c',

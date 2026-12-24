@@ -15,6 +15,7 @@
 #include "net/net.h"
 #include "hw/usb/hcd-xhci-sysbus.h"
 #include "target/arm/cpu.h"
+#include "fo_voice.h"
 
 #define TYPE_RK3576 "rk3576"
 OBJECT_DECLARE_SIMPLE_TYPE(RK3576State, RK3576)
@@ -274,14 +275,15 @@ void rk_maskrom_loader(RkMaskrom *m, BlockBackend *ufs, BlockBackend *sd);
 /* rk_sai.c: a SAI (serial audio interface): FIFOs between its DMAC and an
  * I2S link. As the link's master its frame clock is its own; as a slave
  * (SAI2, the codec's) the codec gives it (rk_sai_lrck). The frames it sends
- * go to its sink, the codec's DAC; those it receives come from its source,
- * the codec's ADC (silence without one). */
+ * go to its sink, the codec's DAC or (SAI6's) the HDMI transmitter; those it
+ * receives come from its source, the codec's ADC (silence without one). */
 #define TYPE_RK_SAI "rk-sai"
 OBJECT_DECLARE_SIMPLE_TYPE(RkSaiState, RK_SAI)
 #define RK_SAI_FIFO     1024            /* words, each way */
 
-/* what takes the frames a SAI sends: @frames of them, S16 stereo */
-typedef void RkSaiSink(void *opaque, const int16_t *lr, int frames);
+/* what takes the frames a SAI sends: @frames of them, S16 stereo, @hz a
+ * second (the link's frame clock) */
+typedef void RkSaiSink(void *opaque, const int16_t *lr, int frames, int hz);
 /* what gives the frames a SAI receives: @frames of them into @lr */
 typedef void RkSaiSource(void *opaque, int16_t *lr, int frames);
 
@@ -374,7 +376,7 @@ struct RkVop2State {
 };
 
 /* rk_hdmi.c: the HDMI transmitter (DW HDMI QP), its DDC master answering
- * with the monitor's EDID */
+ * with the monitor's EDID, and the monitor's speakers */
 #define TYPE_RK_HDMI "rk-hdmi"
 OBJECT_DECLARE_SIMPLE_TYPE(RkHdmiState, RK_HDMI)
 #define RK_HDMI_SIZE    0x20000
@@ -387,10 +389,14 @@ struct RkHdmiState {
     qemu_irq irq_main;
     bool connected;                     /* a monitor at the cable's end */
     uint8_t edid[256];
+    FoVoice voice;                      /* its speakers, in QEMU's audio */
 };
 
 /* a monitor plugged in, or not: what the DDC master finds */
 void rk_hdmi_plug(RkHdmiState *s, bool connected);
+/* sound for the transmitter, from its SAI (an RkSaiSink's frames), while
+ * its PHY sends: to the monitor's speakers as the driver has set it up */
+void rk_hdmi_sound(RkHdmiState *s, const int16_t *lr, int frames, int hz);
 
 /* rk_gmac.c: an Ethernet MAC (DWC Ethernet QoS 4.20a), with the board's
  * RTL8211F PHY on its MDIO bus */
