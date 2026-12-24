@@ -4,12 +4,12 @@
 """What a Wi-Fi monitor interface hears, summed up: run in Flipper OS (root,
 standard library only) by linux_check.py, sent in over the console.
 
-    wifi_sniff.py IFACE SECONDS [ADDR KIND MOST]
+    wifi_sniff.py IFACE SECONDS [ADDR KIND[,KIND...] MOST]
 
 It reads every frame off a packet socket on IFACE, as the Wi-Fi Scanner app
 does, for SECONDS (with ADDR, KIND and MOST, on past them until 3 s after
-ADDR's first frame of that kind, for MOST seconds at most), and prints one
-line per finding, "key value...":
+it has a frame of each KIND from ADDR, for MOST seconds at most), and prints
+one line per finding, "key value...":
 
     listening IFACE              at once, its socket open: SECONDS from now
     frames N                     all of them
@@ -147,7 +147,8 @@ def who(body):
 
 def main():
     iface, secs = sys.argv[1], float(sys.argv[2])
-    want = tuple(sys.argv[3:5])             # (none: just SECONDS)
+    want = [(sys.argv[3], kind) for kind in sys.argv[4].split(",")] \
+        if len(sys.argv) > 5 else []        # (none: just SECONDS)
     most = float(sys.argv[5]) if want else secs
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
     s.bind((iface, 0))
@@ -161,8 +162,8 @@ def main():
     seen = {"dhcp": {}, "dns": set(), "http": set(), "post": set()}
     end, last = time.time() + secs, time.time() + most
     while time.time() < end or (want and time.time() < last):
-        if want and sent[want]:
-            want, end = None, max(end, time.time() + 3)
+        if want and all(sent[w] for w in want):
+            want, end = [], max(end, time.time() + 3)
         try:
             pkt = s.recv(65536)
         except socket.timeout:

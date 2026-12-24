@@ -95,7 +95,9 @@ Boots a throwaway device with Flipper OS on its RK3576, devices/linux-PID
   Linux sees the computer go;
 - Flipper OS's sound card (the NAU8822 codec on SAI2) plays a tone of 2 s
   at 1 kHz, and the codec gives it out: the device's audio.wav, from QEMU's
-  wav backend (`run --audio`), has 2 s of 1 kHz; its internal microphone
+  wav backend (`run --audio`), has 2 s of 1 kHz; so do the HDMI monitor's
+  speakers, by their card on SAI6 and (build 2531 on) by PipeWire's output
+  for them, which goes and comes with the monitor; its internal microphone
   hears the device's mic.wav (`run --mic`), 440 Hz, and arecord gets that
   at its level, as does PipeWire's own source for it (build 2529 on); so
   does a headset's, plugged in on the panel link (and pulled out: silence),
@@ -426,15 +428,16 @@ def tone_hz(pcm):
     return round(48000 / times[len(times) // 2], 1) if times else 0
 
 
-def wav_tone(path):
+def wav_tone(path, after=0):
     """the sound in a WAV file from QEMU's wav backend (S16 stereo, its data
-    after a 44-byte header that is finished only at the end): (its seconds,
-    from the first sample above silence to the last; the left channel's
-    frequency), or None"""
+    after a 44-byte header that is finished only at the end), past the
+    file's first @after bytes: (its seconds, from the first sample above
+    silence to the last; the left channel's frequency), or None"""
     try:
         data = path.read_bytes()
     except OSError:
         return None
+    data = data[max(0, after - 44):]    # (whole frames: the header's too)
     n = (len(data) - 44) // 4
     if n <= 0:
         return None
@@ -1529,6 +1532,47 @@ def pd_checks(check, con, panel, linux):
     panel.send(f"pd {PD_OFFER}")
 
 
+def hdmi_sound_checks(check, con, panel, d):
+    """the HDMI monitor's speakers: a tone through the kernel's card for
+    them (SAI6, and the transmitter's audio packets), out of the device's
+    audio.wav; and, where that card has a jack (build 2531 on: a UCM
+    profile of its own), PipeWire's output for it, which is there while the
+    monitor is in (and the default one when it came before the speaker's)"""
+    wav = d / "audio.wav"
+    out = "alsa_output.platform-hdmi-sound.HiFi__HDMI__sink"
+    outs = ("pw-dump 2>/dev/null | sed -n 's/.*\"node.name\": "
+            "\"\\(alsa_output.platform-hdmi[^\"]*\\)\".*/\\1/p'")
+
+    def played(command):
+        at = wav.stat().st_size if wav.exists() else 44
+        said = con.run(f"{command} && echo played", 90)
+        time.sleep(2)                   # (the last of it, to the file)
+        return said, wav_tone(wav, at)
+
+    def heard(said, got, most=2.1):
+        return (said or [""])[-1] == "played" and got is not None and \
+            1.9 <= got[0] <= most and 594 <= got[1] <= 606
+    con.run("sox -n -r 48000 -c 2 -b 16 /tmp/hdmi.wav synth 2 sine 600 vol "
+            "0.5", 60)
+    said, got = played("aplay -q -D hw:HDMI /tmp/hdmi.wav")
+    check("HDMI's sound: the monitor's speakers play a tone (its card on "
+          "SAI6): 2 s of 600 Hz", heard(said, got), f"{said} {got}")
+    if con.run("amixer -c HDMI controls | grep -c 'HDMI/DP,pcm=0 Jack'",
+               30) != ["1"]:
+        print("      (its card has no jack: a Flipper OS before 2531)")
+        return
+    said, got = played(f"timeout 20 pw-play --target {out} /tmp/hdmi.wav")
+    panel.s.sendall(b"hdmi 0\n")
+    gone = st.until(lambda: con.run(outs, 30) == [], 60, 1)
+    panel.s.sendall(b"hdmi 1\n")
+    back = st.until(lambda: con.run(outs, 30) == [out], 60, 1)
+    check("... PipeWire has an output for it while the monitor is in: the "
+          "same tone through it; gone with the monitor, and back",
+          # (PipeWire's buffers are short: on a busy PC the sound has gaps)
+          heard(said, got, 3) and gone and back,
+          f"{said} {got} {gone} {back}")
+
+
 def copy_card(src, dst):
     subprocess.run(["cp", "--reflink=auto", "--sparse=always", str(src),
                     str(dst)], check=True)
@@ -1841,11 +1885,16 @@ def checks(check, d, out, first_boot, off, net):
           "its battery read (87 %), and disconnects",
           sensor == ["5", "Battery Percentage: 0x57", "0"], str(sensor))
     # the speaker: SSP's pairing, Just Works (it has no input or output, so
-    # the kernel accepts it without an agent), then SDP: its A2DP sink
-    speaker = con.run("A=C0:FE:46:4F:42:03; timeout 40 bluetoothctl pair $A "
-                      "2>&1 | grep -c 'Pairing successful'; bluetoothctl info "
+    # the kernel accepts it without an agent), then SDP: its A2DP sink.
+    # (BlueZ forgets a device 30 s after the scan that found it, which on a
+    # loaded PC the sensor's step alone takes: one more scan then)
+    speaker = con.run("A=C0:FE:46:4F:42:03; for i in 1 2 3; do P=$(timeout 40 "
+                      "bluetoothctl pair $A 2>&1); case \"$P\" in *'not "
+                      "available'*) timeout 30 bluetoothctl --timeout 10 scan "
+                      "on >/dev/null 2>&1;; *) break;; esac; done; echo \"$P\" "
+                      "| grep -c 'Pairing successful'; bluetoothctl info "
                       "$A | grep -E 'Paired:|LegacyPairing:|Audio Sink' | "
-                      "xargs", 150) or []
+                      "xargs", 300) or []
     check("... and pairs with the speaker: SSP (no PIN), its A2DP sink found "
           "by SDP",
           len(speaker) == 2 and speaker[0] == "1" and
@@ -2002,11 +2051,12 @@ def checks(check, d, out, first_boot, off, net):
         # a scan's): the networks' beacons only, and group frames. Cleared,
         # as the claim does: the clients at their work (the laptop joins 15 s
         # after the monitor comes up, so it goes down and up again just
-        # before; listened to until then, or on a loaded PC until its next
-        # round, two minutes on; each client probes every 10 s). Then 5 GHz
-        # at 80 MHz; mon0 gone, the sniffer off, and the interface
-        # NetworkManager's again, the networks joined forgotten (for a card
-        # kept after this run)
+        # before, and is asleep a second later; listened to until both are
+        # heard, on a loaded PC in its next round, two minutes on, or some
+        # time after they were on the air; each client probes every 10 s).
+        # Then 5 GHz at 80 MHz; mon0 gone, the sniffer off, and the
+        # interface NetworkManager's again, the networks joined forgotten
+        # (for a card kept after this run)
         blob = base64.b64encode((ROOT / "scripts" / "wifi_sniff.py")
                                 .read_bytes()).decode()
         con.run("rm -f /tmp/sniff.b64", 30)
@@ -2044,8 +2094,8 @@ def checks(check, d, out, first_boot, off, net):
                       f"sudo iw dev mon0 set channel 6; v=$(sudo cat "
                       f"{dbg}/regval); echo $((v & ~0x40000)) | sudo tee "
                       f"{dbg}/regval >/dev/null; sudo python3 "
-                      f"/tmp/wifi_sniff.py mon0 15 {laptop} assoc 140",
-                      200) or []
+                      f"/tmp/wifi_sniff.py mon0 15 {laptop} assoc,asleep "
+                      "140", 200) or []
         air, got = sniffed(out), {}
         for a, v in ((ap + "0", -42), (phone, -55), (laptop, -63),
                      (speaker, -71)):
@@ -2227,7 +2277,10 @@ def checks(check, d, out, first_boot, off, net):
                    ["not attached"], 30))
 
     # the audio codec on SAI2: Flipper OS's sound card, and a tone through
-    # it, as QEMU's wav backend takes what the codec plays
+    # it, as QEMU's wav backend takes what the codec plays (after what was
+    # played before, by the HDMI monitor too)
+    wav = d / "audio.wav"
+    size = wav.stat().st_size if wav.exists() else 44
     card = con.run("cat /proc/asound/NAU8822/id")
     tone = con.run("sox -n -r 48000 -c 2 -b 16 /tmp/tone.wav synth 2 sine "
                    "1000 vol 0.5 && aplay -q -D hw:NAU8822 /tmp/tone.wav && "
@@ -2236,10 +2289,11 @@ def checks(check, d, out, first_boot, off, net):
           "tone", card == ["NAU8822"] and bool(tone) and tone[-1] == "played",
           f"{card} {tone}")
     time.sleep(2)                       # (the last of it, to the file)
-    got = wav_tone(d / "audio.wav")
+    got = wav_tone(wav, size)
     check("... and the codec gives it out: 2 s of 1 kHz",
           got is not None and 1.9 <= got[0] <= 2.1 and
           990 <= got[1] <= 1010, str(got))
+    hdmi_sound_checks(check, con, panel, d)
     # its internal microphone hears mic.wav (MIC_HZ at MIC_PEAK), which
     # comes out of the ADC as it is at the codec's default gains; the
     # headset's microphone hears nothing. (Since build 2529 the codec's
@@ -2280,8 +2334,7 @@ def checks(check, d, out, first_boot, off, net):
     # PipeWire's own (since build 2529, by the card's UCM profile: each
     # microphone a mono source, its side of the ADC)
     mono = "alsa_input.platform-sound.HiFi__Mic__source"
-    if con.run("pw-dump 2>/dev/null | grep -c "
-               f"'\"node.name\": \"{mono}\"'") == ["1"]:
+    if con.run("grep -c 'Flipper One NAU8822' /proc/asound/cards") != ["0"]:
         tones, rec = recorded(
             f"(pw-record --target {mono} --channels 1 --rate 48000 --format "
             "s16 /tmp/rec.wav & p=$!; for i in $(seq 100); do [ $(stat -c %s "
