@@ -6524,3 +6524,61 @@ register headers.
        `smoke_test` on both boards (52 and 56 s), `linux_check` in full (926 s),
        `--uboot` (642 s), `--module` (178 s), `--lora` (273 s), `--mcu-update` (294 s),
        `--maskrom` (16 s), `sdr_scene_check`, `wifi_air_check`, `bt_air_check`.
+185. **MCU firmware dev 37a0fa93: the OTP's final layout and its BOOTSEL LED, FW-01
+     fixed, and a fix for FW-08 tried.** Four changes came to Flipper's `dev` after
+     0.2.0's source: #368 (the main bus's driver), #362 (`power consumption` frees its
+     memory), #348 (the settings' store) and #337 (the OTP).
+     - **The OTP (#337):** block 1 has a field more, the display's code, and is 36
+       bytes; the firmware takes no other. It writes the USB white label first, then the
+       BOOTSEL LED, then the block, and `device_info` has a line for each and for its
+       lock. `smoke_test` makes the block for the layout the firmware's `device_info`
+       shows, and for the board (F0B1C2's said target 1 until now), so it passes on this
+       build and on 0.2.0.
+     - **The BOOTSEL LED:** with block 1, F0B1C2's OTP gets a pin for the boot ROM's
+       activity light, the Power LED's blue (GPIO35). The emulator could not show it:
+       that LED was white in the ROM's USB boot, whatever the OTP had. The model took a
+       pin that nothing drives for a low one, and a low pin lights the LED's green and
+       blue. They light only while driven low now, as their anodes are on 3.3 V. With a
+       blank OTP the LED is red in USB boot, by its gate's pull-up; with block 1 written
+       it is red and blue, and the blue goes out while data moves (the firmware sets the
+       pin active high: "active low is broken in the bootrom", its docs/OTP.md says).
+       `smoke_test` checks it.
+     - **The settings (#348):** the store has a new format, so an MCU updated to this
+       build starts once with its settings at their defaults, as #348 says; so does one
+       taken back to 0.2.0. Between two starts, or two loads of the same build, they
+       stay (the link LEDs' brightness, each way, over PICOBOOT). The unit tests ask for
+       a value of a wrong size, which logs an error that `smoke_test` knows now.
+     - **FW-01 is fixed (#368),** the bus a NACK could lose. It did not come up by
+       itself any more, on this build or on 0.2.0, in 461 searches of the bus: the CPU's
+       register accesses are slow here, and the NACK comes before the words behind it
+       are queued. So gdb gave the driver eight times the clock it divides by
+       (`configured_freq`), which slows the bus as much: 0.2.0 lost it in each of 7
+       searches, at the first empty address, and this build in none of 191.
+     - **FW-08 is not,** but a fix is proposed: #384, by a contributor without a Flipper
+       One, who ran the report's steps in this emulator (13 of 32 devices crashed
+       without it, none of 32 with it). Built here from its source with Flipper's
+       toolchain (a build of `dev` made the same way is Flipper's own, byte for byte):
+       with the host writing 0x0300 while blocks 1, 2 and 3 were programmed, 17 of 17
+       devices crashed on `dev`, and none of 18 on #384. The flood of writes also keeps
+       the CLI from running (a setting is saved above its priority), so blocks 2 and 3
+       were written with the next write sent only once the last had arrived.
+     - **The charger's check** read the port at the first moment TCPM had it online,
+       which on a busy PC could be in the middle of a PD reset: no partner yet, 5 V. It
+       waits for the whole contract now. The new firmware has no part in the resets:
+       side by side, five plug-ins each, TCPM reset PD as often with 0.2.0 (15 soft
+       resets, 11 hard) as with this build (11 and 6), and took a contract each time.
+       Once, at a load of 45, the port stayed without its charger after the charger's
+       third hard reset in a row (VBUS and the Rp there, the FUSB302's receiver off, "no
+       PD" at the charger), for twenty minutes, until it was plugged in anew. Not
+       understood, and not seen again.
+     - **The checks,** on this build with Flipper OS 2529: PASS. `smoke_test` on both
+       boards, and with 0.2.0 too (about 80 s each, four at once). One at a time on a
+       calm PC (loads up to 7): `linux_check` in full (98 checks, 832 s), `--uboot`
+       (566 s), `--lora` (211 s), `--maskrom` (17 s), `sdr_scene_check` (118 s), the
+       Wi-Fi checks (air 174 s, AP 127, WPA2 149, EAP 160, WPA3 192, portal 161, red and
+       blue 201) and `bt_air_check` (229 s). `--mcu-update` (1,239 s) and `--module`
+       (1,174 s) passed before that, at loads of 31 and 45. The full `linux_check` at a
+       load of 30 had 7 of its 98 steps fail: the charger's contract stayed at a fixed
+       15 V where FlipCTL moves to PPS (3), the Bluetooth speaker did not pair (3), and
+       Linux was still on the 5 GHz network at the WPA3 step. The same steps passed on
+       the calm PC.

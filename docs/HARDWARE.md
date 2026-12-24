@@ -16,7 +16,8 @@ firmware's default) and the older F0B0C1 (`run --board f1`).
 - **The screen:** the JD9853 panel, driven over HSTX and DMA, and its backlight.
 - **Input:** the buttons (through the control bus's I2C expander), the touchpad (IQS7211E)
   and the haptic driver (DRV2605L: the window shakes).
-- **LEDs:** all 17, lit in the window as the firmware drives them.
+- **LEDs:** all 17, lit in the window as the firmware drives them; in the boot ROM's USB
+  boot, F0B1C2's Power LED as the ROM does.
 - **Power:** the main bus (I2C from a PIO program) reaches the main board's expander, which
   powers the Linux side, the battery's gauge (BQ28Z620, with the battery info of
   Flipper's packs), its charger (BQ25798, or BQ25792 on F0B0C1), the system rail's

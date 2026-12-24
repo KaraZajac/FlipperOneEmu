@@ -22,14 +22,14 @@ keeps its row, with the build that fixed it.
 
 | No. | What happens | Builds | Kind | Reported |
 | --- | --- | --- | --- | --- |
-| FW-01 | After a NACK on the main board's bus, that bus's state machine runs off its program, and every later transfer on the bus times out until the MCU restarts | dev 87f6cca3 | bus lost | no |
+| FW-01 | After a NACK on the main board's bus, that bus's state machine runs off its program, and every later transfer on the bus times out until the MCU restarts | dev 87f6cca3 to d3422c98 (0.2.0); fixed upstream (c9eeb398, 2026-12-22), fixed on dev 37a0fa93 | bus lost | no |
 | FW-02 | The RPC's screen stream loses a frame drawn while it is still sending the one before; when the screen then stays as it is, the computer's view of it stays stale until the next change | dev 2e3290e4; fixed upstream (d357c3dd, 2026-11-30), fixed on dev 61fa6126 | stale screen over RPC | no |
 | FW-03 | An RPC session over the CLI does not end on its close request: the CLI's prompt does not come back until another byte comes, and that byte is lost | dev 2e3290e4 | RPC session left open | no |
 | FW-04 | Bytes that reach the USB serial port before its CLI session is up are never read, and the port takes no more input until the MCU restarts | dev 2e3290e4 | USB CLI deaf | no |
 | FW-05 | The USB serial port closed while the firmware is still sending leaves every later session there mute (no banner, no answers) until the MCU restarts | dev 2e3290e4 | USB CLI mute | no |
 | FW-06 | An RPC session that ends while a message is half received logs "Received empty message (tag=0)": the cut-off message is decoded as a whole, empty one | dev 2e3290e4 | false error in the log | no |
-| FW-07 | The CLI's `power consumption` sets up the five INA4230s anew, with full scales of its own, while Flipper OS's driver, which set them up from the device tree's, goes on reading them: two of Linux's channels then read on another scale (`vcc_3v3_control` at two thirds of its current), with nothing logged | dev d3422c98, with Flipper OS 2522 | wrong readings in Linux | no |
-| FW-08 | `otp program` can crash the MCU partway, block written and white label not, when another thread writes the flash meanwhile (a setting saved): both use the boot ROM, which counts its steps in one counter a core | 0.2.0 (dev d3422c98) | crash, OTP left half written | [#367](https://github.com/flipperdevices/flipperone-mcu-firmware/issues/367) |
+| FW-07 | The CLI's `power consumption` sets up the five INA4230s anew, with full scales of its own, while Flipper OS's driver, which set them up from the device tree's, goes on reading them: two of Linux's channels then read on another scale (`vcc_3v3_control` at two thirds of its current), with nothing logged | dev d3422c98 to 37a0fa93, with Flipper OS 2522 and 2529 | wrong readings in Linux | no |
+| FW-08 | `otp program` can crash the MCU partway, what it was writing left unfinished, when another thread writes the flash meanwhile (a setting saved): both use the boot ROM, which counts its steps in one counter a core | 0.2.0 (dev d3422c98), dev 37a0fa93; a fix proposed upstream (#384) | crash, OTP left half written | [#367](https://github.com/flipperdevices/flipperone-mcu-firmware/issues/367) |
 | OS-01 | Past a thermal zone's last trip, Linux cannot set the TSADC's alarm ("Failed to set trips: -34") and leaves it armed below the temperature, so it goes off at every sample until the chip is off | Flipper OS 2501 | log errors, alarm left on | no |
 | OS-02 | With no computer on the USB gadget, the getty on its serial port (flipserial0) blocks while holding the console's lock, and now and then the debug UART's and tty1's gettys never start: no login | Flipper OS 2501 | no console login | no |
 | OS-03 | The image's boot entries for the 6.1.172 kernel (one per profile) cannot boot: their `vmlinuz` is the kernel's configuration, and their device-tree directory has no Flipper One tree. U-Boot lists them in its boot menu, and picking one fails ("Bad Linux ARM64 Image magic!") | Flipper OS 2501 | four of nine boot entries do not boot | no |
@@ -72,9 +72,9 @@ keeps its row, with the build that fixed it.
   register accesses are slow, and often the NACK comes first, with nothing queued;
   then the recovery works. So here it shows now and then: about one run of the CLI's
   `i2c search main` (106 empty addresses) in ten or twenty.
-- **To see it:** `./flipperoneemu cli 'i2c search main'` a number of times; once it has
-  happened, a search finds nothing, and the MCU's log fills with errors from the
-  charger, the gauge and the expander.
+- **To see it** (in the emulator as it was then): `./flipperoneemu cli 'i2c search main'`
+  a number of times; once it has happened, a search finds nothing, and the MCU's log
+  fills with errors from the charger, the gauge and the expander.
 - **Seen on:** dev 87f6cca3 (2026-11-23), in the emulator, with a trace of the state
   machine's last 64 instructions. Not tried on a real Flipper One. It rests on the
   OSR's refill as the datasheet gives it: a chip that refilled only when an OUT
@@ -82,7 +82,19 @@ keeps its row, with the build that fixed it.
   examples' own I2C program recovers the same way.
 - **A fix, for the firmware:** one more forced `out null, 32` after the drain, which
   empties the OSR with nothing left to refill it from.
-- **Log:** entry 53.
+- **Fixed upstream:** the firmware's #368 (commit c9eeb398, 2026-12-22) restarts the state
+  machine after the drain, which empties the OSR too. Tried here with the main bus at an
+  eighth of its speed, so that all of a probe's words are queued before its NACK, as they
+  should be on the chip: on 0.2.0 each search lost the bus at its first empty address (7
+  of 7), on dev 37a0fa93 none did (191 of 191 found all 11 chips). At its own speed the
+  bus was not lost any more in either (247 and 214 searches): in the emulator as it is
+  now, the NACK comes first.
+- **On a real one,** #368 says, "`i2c search main` finds the same devices". If that is
+  with and without the fix, a real chip's search did not lose the bus, and its OSR was
+  empty after the drain. Flipper's own emulator of the MCU has a test of this case since
+  ("after the first address nobody answers the state machine must take the next probe,
+  not time out").
+- **Log:** entries 53 and 185.
 
 ### FW-02: the RPC's screen stream loses a frame drawn while it sends
 
@@ -142,7 +154,7 @@ keeps its row, with the build that fixed it.
   stream buffer read with that timeout), so that the loop looks at the flag every
   50 ms as meant. A computer can meanwhile send one byte after the request, half a
   second on: scripts/fo_rpc.py does, and reads to the prompt.
-- **A fix proposed upstream:** the firmware's #278 (approved, not merged as of 21
+- **A fix proposed upstream:** the firmware's #278 (approved, not merged as of 23
   December) reads the pipe from an event loop of the session's own, with the same
   cause found.
 - **Log:** entries 84 and 180.
@@ -207,7 +219,7 @@ keeps its row, with the build that fixed it.
 - **A fix, for the firmware:** clear the flag in the `Disconnected` handler, and
   where `cli_vcp_maybe_send_data()` finds no pipe.
 - **A fix proposed upstream:** the firmware's #351 (open since 12 December, not
-  merged as of 14 December) clears the flag in the `Connected` handler, with the same
+  merged as of 23 December) clears the flag in the `Connected` handler, with the same
   cause: a late TxDone after `Disconnected`, or a transfer that never completes.
   Tested by its author in Flipper's own MCU emulator. When it is in a build, this
   entry gets that build.
@@ -273,17 +285,20 @@ keeps its row, with the build that fixed it.
   and take the device tree's full scales. In the driver, compare its cached
   calibration with the chip's, not only with 0.
 - **Seen on:** MCU firmware dev-09122026-d3422c98 with Flipper OS 2522 (its `ina4230`
-  driver as build 2517's), in the emulator.
-- **Log:** entry 179.
+  driver as build 2517's), in the emulator; and dev-23122026-37a0fa93 with 2529
+  (`vcc_3v3_control` 40 mA before the command, 27 after). Its #362 frees the command's
+  memory at its end, and leaves the chips as the command set them up.
+- **Log:** entries 179 and 185.
 
 ### FW-08: a setting saved while the OTP is programmed crashes the MCU
 
 - **What happens:** the CLI's `otp program` prints "Programming OTP..." and the MCU
   crashes: a UsageFault in the boot ROM, at 0x7ff6, in the task `otp`. The log has the
   registers and "System halted"; the CLI is silent until a restart. The OTP is left
-  as far as it came, each row for good: in the runs seen, block 1 was written and its
-  page locked, and the USB white label not. (The same command again after a restart is
-  there to finish one cut short.)
+  as far as it came, each row for good: in the runs seen on 0.2.0, block 1 was written
+  and its page locked, and the USB white label not. The same command again after a
+  restart finishes one cut short: on dev 37a0fa93, which writes the white label first
+  and block 1 last, it did for 12 of 12.
 - **Why:** the boot ROM guards itself with the RP2350's redundancy coprocessor, which
   has one step counter a core. `s_varm_otp_wait_sbpi_done` (its `varm_otp.c`), which
   waits for the OTP's programmer at each command, sets the counter before it waits and
@@ -307,14 +322,22 @@ keeps its row, with the build that fixed it.
   length of the wait: the model's OTP is done at once, so the window here is a few
   instructions wide. A real one takes its time over each row, so it should be wider
   there. Not tried on a real Flipper One.
+- **On dev 37a0fa93,** whose #337 reworked the OTP and calls the ROM as 0.2.0 does: with
+  the host writing 0x0300 while blocks 1, 2 and 3 were programmed, 17 of 17 devices
+  crashed, on both boards: 12 in block 1, 3 in block 2, 2 in block 3. 4 of them were at
+  0x86, in the ROM's lookup of a function, which the SDK does before each call to it.
 - **A fix, for the firmware:** keep the ROM's calls apart: one mutex for the OTP and
   the flash store (and the other ROM calls), or the scheduler suspended around
-  `rom_func_otp_access`. The firmware's open #337, which reworks the OTP, calls it as
-  0.2.0 does.
-- **Seen on:** MCU firmware 0.2.0 (the same source as dev-09122026-d3422c98), on both
-  boards, in the emulator.
+  `rom_func_otp_access`.
+- **A fix proposed upstream:** the firmware's #384 (open since 23 December) suspends the
+  scheduler around each OTP call. Built from its source (84ce2fd) and tried in the same
+  way, none of 18 devices crashed, and their blocks were valid and locked after a
+  restart. Its author had the same from this emulator: 13 of 32 crashed without it,
+  none of 32 with it. Other calls to the ROM can still meet a flash write, as it says.
+- **Seen on:** MCU firmware 0.2.0 (the same source as dev-09122026-d3422c98) and
+  dev-23122026-37a0fa93, on both boards, in the emulator.
 - **Reported:** 21 December 2026, flipperdevices/flipperone-mcu-firmware#367.
-- **Log:** entries 179 (the hang, not understood then) and 180.
+- **Log:** entries 179 (the hang, not understood then), 180 and 185.
 
 ### OS-01: the TSADC's alarm, past the last trip, with a sensor's trim
 
